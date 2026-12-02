@@ -1,14 +1,1 @@
 {
-  "name": "rob-knight",
-  "description": "Rob Knight's agent runs for Claude Code.",
-  "owner": {
-    "name": "Rob Knight"
-  },
-  "plugins": [
-    {
-      "name": "agent-workflows",
-      "source": "./plugins/agent-workflows",
-      "description": "Run mode: a root session works a goal or the ready GitHub issues through pinned subagent lanes, lands each pull request on its own and writes a closeout."
-    }
-  ]
-}
