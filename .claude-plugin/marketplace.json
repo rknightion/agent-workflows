@@ -1,4 +1,5 @@
 {
+  "d18FixtureWarning": true,
   "name": "rob-knight",
   "description": "Rob Knight's agent runs for Claude Code.",
   "owner": {
