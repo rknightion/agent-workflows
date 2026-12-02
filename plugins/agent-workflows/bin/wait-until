@@ -127,7 +127,7 @@ def kill_group(process: subprocess.Popen) -> None:
     """SIGKILL the try's whole process group, whatever is left in it, and reap the leader."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError, PermissionError:
+    except (ProcessLookupError, PermissionError):
         pass
     try:
         process.wait(timeout=1.0)
@@ -154,7 +154,7 @@ def run_try(command: list, limit: float):
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError, PermissionError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 process.wait(timeout=TERM_GRACE)
