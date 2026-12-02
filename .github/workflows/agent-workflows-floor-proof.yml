@@ -18,21 +18,41 @@ jobs:
           ref: 00ee7f2a8eabd028aeed0655391e94c291145350
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.0.0
-        with:
-          python-version: '3.8.20'
       - name: Exercise the direct interpreter path on exact old and repaired revisions
         shell: bash
+        env:
+          # Official python:3.8.20-slim-bookworm, Linux amd64 image manifest.
+          PROOF_IMAGE: docker.io/library/python@sha256:314bc2fb0714b7807bf5699c98f0c73817e579799f2d91567ab7e9510f5601a5
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 00ee7f2a8eabd028aeed0655391e94c291145350
-          test "$(python --version)" = 'Python 3.8.20'
+          old=7e7da8092304db80304a3d3b47d773a1c0dfa01c
+          repaired=00ee7f2a8eabd028aeed0655391e94c291145350
+          test "$(git rev-parse HEAD)" = "$repaired"
           p=plugins/agent-workflows/bin/wait-until
-          git show "7e7da8092304db80304a3d3b47d773a1c0dfa01c:$p" > "$RUNNER_TEMP/old-wait"
+          proof=$(mktemp -d "$RUNNER_TEMP/wait-until-proof.XXXXXX")
+          git show "$old:$p" > "$proof/old-wait"
+          git show "$repaired:$p" > "$proof/repaired-wait"
+          test "$(git hash-object --no-filters "$proof/old-wait")" = f8323e1700efababb97b083f484b41cc7a0496e2
+          test "$(git hash-object --no-filters "$proof/repaired-wait")" = cc15c1198601dca2aa2b28aa7a89467363f6a660
+          chmod 0444 "$proof/old-wait" "$proof/repaired-wait"
+
+          docker pull --platform linux/amd64 "$PROOF_IMAGE"
+          sandbox=(--rm --platform linux/amd64 --pull never --network none --read-only
+                   --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges=true)
+          version=$(docker run "${sandbox[@]}" --entrypoint /usr/local/bin/python3.8 "$PROOF_IMAGE" --version)
+          test "$version" = 'Python 3.8.20'
+          printf '%s from %s\n' "$version" "$PROOF_IMAGE"
+
+          direct_run() {
+            docker run "${sandbox[@]}" \
+              --mount "type=bind,source=$1,target=/wait-until,readonly" \
+              --entrypoint /usr/bin/timeout "$PROOF_IMAGE" 5s \
+              /usr/local/bin/python3.8 /wait-until --timeout 1s --what check -- /bin/true
+          }
           old_status=0
-          timeout 5s python "$RUNNER_TEMP/old-wait" --timeout 1s --what check -- /bin/true > "$RUNNER_TEMP/old-result" 2>&1 || old_status=$?
+          direct_run "$proof/old-wait" > "$proof/old-out" 2> "$proof/old-err" || old_status=$?
           test "$old_status" = 1
-          grep -F 'SyntaxError' "$RUNNER_TEMP/old-result" >/dev/null
-          timeout 5s python "$p" --timeout 1s --what check -- /bin/true > "$RUNNER_TEMP/repaired-result" 2>&1
-          grep -F 'check: done' "$RUNNER_TEMP/repaired-result" >/dev/null
-          echo 'Direct Python 3.8.20: exact old head fails with SyntaxError; exact repaired head runs and exits 0.'
+          grep '^SyntaxError:' "$proof/old-err"
+          direct_run "$proof/repaired-wait" > "$proof/repaired-out" 2> "$proof/repaired-err"
+          grep -F 'check: done' "$proof/repaired-err"
+          printf 'Old %s exited 1 with SyntaxError; repaired %s exited 0.\n' "$old" "$repaired"
