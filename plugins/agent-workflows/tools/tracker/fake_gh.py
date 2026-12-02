@@ -7,6 +7,7 @@ against "METHOD /path?query"; each match consumes the next response, the last on
 so a missing route fails a test loudly. An error answer goes to stderr as gh writes it ("gh: <message> (HTTP <n>)")
 with exit 1.
 """
+
 import json
 import os
 import re
@@ -30,8 +31,14 @@ def main(argv):
         else:
             path, index = arg, index + 1
     stdin = sys.stdin.read() if use_input else None
-    record = {"method": method, "path": path, "body": json.loads(stdin) if stdin else None, "argv": argv,
-              "gh_token": os.environ.get("GH_TOKEN"), "tracker_app_token": os.environ.get("TRACKER_APP_TOKEN")}
+    record = {
+        "method": method,
+        "path": path,
+        "body": json.loads(stdin) if stdin else None,
+        "argv": argv,
+        "gh_token": os.environ.get("GH_TOKEN"),
+        "tracker_app_token": os.environ.get("TRACKER_APP_TOKEN"),
+    }
     with open(os.path.join(root, "calls.jsonl"), "a", encoding="utf-8") as log:
         log.write(json.dumps(record) + "\n")
     routes_path = os.path.join(root, "routes.json")

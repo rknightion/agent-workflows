@@ -61,8 +61,11 @@ def unattended_runs(payload):
             continue
         for name in names:
             run = os.path.join(codex, name)
-            if (RUN_DIR.match(name) and os.path.isfile(os.path.join(run, "UNATTENDED"))
-                    and not os.path.exists(os.path.join(run, "CLOSEOUT.md"))):
+            if (
+                RUN_DIR.match(name)
+                and os.path.isfile(os.path.join(run, "UNATTENDED"))
+                and not os.path.exists(os.path.join(run, "CLOSEOUT.md"))
+            ):
                 runs.append(run)
     return runs
 
@@ -113,12 +116,21 @@ def ask(payload):
         "carry on with everything it does not block. Remove UNATTENDED only when the owner says they are back, "
         "then put the parked questions to them in one batch."
     )
-    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                   "permissionDecisionReason": reason}}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
 
 
 def waiting(message):
-    lines = [line for line in (message or "").splitlines() if line.strip()] if isinstance(message, str) else []
+    lines = (
+        [line for line in (message or "").splitlines() if line.strip()]
+        if isinstance(message, str)
+        else []
+    )
     return bool(lines) and WAITING.match(lines[-1]) is not None
 
 
@@ -137,7 +149,7 @@ def stop(payload):
         try:
             with open(path, encoding="utf-8") as fh:
                 count = int(json.load(fh).get("count", 0))
-        except (OSError, ValueError, AttributeError, TypeError):
+        except OSError, ValueError, AttributeError, TypeError:
             count = 0
     if count >= MAX_CONTINUATIONS:
         return None

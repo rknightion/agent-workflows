@@ -39,12 +39,20 @@ class Manifests(unittest.TestCase):
 
     def test_hook_commands_name_scripts_that_exist(self):
         hooks = json.loads(read(PLUGIN, "hooks", "hooks.json"))["hooks"]
-        commands = [h["command"] for event in hooks.values() for group in event for h in group["hooks"]]
+        commands = [
+            h["command"] for event in hooks.values() for group in event for h in group["hooks"]
+        ]
         # The run gate, the lane-return record and the tmux session lifecycle hook must all ship.
         # The Python hooks name the launcher first, then their script.
-        self.assertEqual({s for c in commands for s in re.findall(r'scripts/[^"]+', c)},
-                         {"scripts/py3", "scripts/run_gate.py", "scripts/lane_return.py",
-                          "scripts/tmux_title_state.sh"})
+        self.assertEqual(
+            {s for c in commands for s in re.findall(r'scripts/[^"]+', c)},
+            {
+                "scripts/py3",
+                "scripts/run_gate.py",
+                "scripts/lane_return.py",
+                "scripts/tmux_title_state.sh",
+            },
+        )
         for command in commands:
             for script in re.findall(r'"\$\{CLAUDE_PLUGIN_ROOT\}/([^"]+)"', command):
                 self.assertTrue(os.path.isfile(os.path.join(PLUGIN, script)), script)
@@ -60,8 +68,13 @@ class Programs(unittest.TestCase):
 
     def run_program(self, name, *args):
         with tempfile.TemporaryDirectory() as elsewhere:
-            return subprocess.run([sys.executable, os.path.join(BIN, name), *args], cwd=elsewhere,
-                                  capture_output=True, text=True, timeout=60)
+            return subprocess.run(
+                [sys.executable, os.path.join(BIN, name), *args],
+                cwd=elsewhere,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
 
     def test_run_check_and_run_drive_start(self):
         for name, verb in (("run-check", "land"), ("run-drive", "sweep")):
@@ -75,7 +88,9 @@ class Programs(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wait_until_times_out_with_124(self):
-        result = self.run_program("wait-until", "--timeout", "1s", "--every", "0.2", "--what", "x", "--", "false")
+        result = self.run_program(
+            "wait-until", "--timeout", "1s", "--every", "0.2", "--what", "x", "--", "false"
+        )
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertIn("TIMED OUT", result.stderr)
 
@@ -98,7 +113,9 @@ class WaitUntilStart(unittest.TestCase):
         launcher = read(PLUGIN, "scripts", "py3")
         for candidate in self.HOMEBREW:
             self.assertIn(candidate, launcher)
-        launcher = launcher.replace(self.HOMEBREW[0], self.brew).replace(self.HOMEBREW[1], self.brew + "-absent")
+        launcher = launcher.replace(self.HOMEBREW[0], self.brew).replace(
+            self.HOMEBREW[1], self.brew + "-absent"
+        )
         self.write("plugin/scripts/py3", launcher)
         self.program = self.write("plugin/bin/wait-until", read(BIN, "wait-until"))
 
@@ -114,9 +131,24 @@ class WaitUntilStart(unittest.TestCase):
         return self.write(rel, f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
 
     def run_it(self, *test_command, program=None, path=None):
-        return subprocess.run([program or self.program, "--timeout", "2s", "--every", "0.2", "--what", "a b", "--",
-                               *test_command], cwd=self.root, capture_output=True, text=True, timeout=30,
-                              env={"PATH": path or self.path})
+        return subprocess.run(
+            [
+                program or self.program,
+                "--timeout",
+                "2s",
+                "--every",
+                "0.2",
+                "--what",
+                "a b",
+                "--",
+                *test_command,
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={"PATH": path or self.path},
+        )
 
     def assert_exit_codes_are_exact(self):
         for script, code in (("exit 0", 0), ("exit 2", 3)):
@@ -135,9 +167,26 @@ class WaitUntilStart(unittest.TestCase):
 
     def test_a_timeout_still_exits_124(self):
         self.python_at("brew/python3.15")
-        result = subprocess.run([self.program, "--timeout", "1s", "--every", "0.2", "--what", "x", "--", "/bin/sh", "-c",
-                                 "exit 1"], cwd=self.root, capture_output=True, text=True, timeout=30,
-                                env={"PATH": self.path})
+        result = subprocess.run(
+            [
+                self.program,
+                "--timeout",
+                "1s",
+                "--every",
+                "0.2",
+                "--what",
+                "x",
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 1",
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={"PATH": self.path},
+        )
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
 
     def test_a_symlink_to_it_still_finds_the_launcher(self):
@@ -158,7 +207,9 @@ class WaitUntilStart(unittest.TestCase):
         os.symlink(self.program, link)
         for program in (self.program, link):
             with self.subTest(program=program):
-                result = self.run_it("/bin/sh", "-c", "exit 0", program=program, path=f".:{self.path}")
+                result = self.run_it(
+                    "/bin/sh", "-c", "exit 0", program=program, path=f".:{self.path}"
+                )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(os.path.exists(marker))
 

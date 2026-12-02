@@ -1,10 +1,13 @@
 #!/bin/sh
+# Keep the shell launcher valid in both languages.
+# fmt: off
 ''''unset d
 case "$0" in */*) d=${0%/*} ;; *) d=. ;; esac
 if [ -L "$0" ]; then d=$(/usr/bin/readlink -f -- "$0") && d=${d%/*}; fi
 [ -r "$d/../scripts/py3" ] && exec /bin/sh "$d/../scripts/py3" "$0" "$@"
 echo "wait-until: cannot find scripts/py3 from $d" >&2
 exit 127 # '''
+# fmt: on
 """wait-until: a bounded wait that cannot hang silently.
 
     wait-until --timeout <duration> --what "<description>" [--every <seconds>] -- <test command>
@@ -52,7 +55,9 @@ def parse_duration(text: str) -> float:
     else:
         parts = PART.findall(text)
         if not parts or "".join(number + unit for number, unit in parts) != text:
-            raise argparse.ArgumentTypeError(f"not a duration: {text!r} (use 90, 30s, 5m, 2h or 1h30m)")
+            raise argparse.ArgumentTypeError(
+                f"not a duration: {text!r} (use 90, 30s, 5m, 2h or 1h30m)"
+            )
         seconds = sum(float(number) * UNITS[unit] for number, unit in parts)
     if not math.isfinite(seconds) or seconds <= 0:
         raise argparse.ArgumentTypeError("a duration must be a finite number above zero")
@@ -87,16 +92,31 @@ def build_parser() -> argparse.ArgumentParser:
         prog="wait-until",
         usage='wait-until --timeout <duration> --what "<description>" [--every <seconds>] -- <test command>',
         description="Run a test command until it exits 0, for at most --timeout. "
-                    "A test command that exits 2 means 'cannot tell' and ends the wait with exit 3, "
-                    "so a probe that exits 2 on 'not yet' (grep -q on a missing file) must be wrapped, "
-                    "or use test -e. The command runs without a shell: use sh -c '...' for shell syntax.",
-        epilog="Exit codes: 0 done, 3 cannot tell (test exit 2, 126 or 127), 124 timed out, 2 usage.")
-    parser.add_argument("--timeout", required=True, type=parse_duration, metavar="DURATION",
-                        help="how long to wait in total: 90, 30s, 5m, 2h, 1h30m (required)")
-    parser.add_argument("--what", required=True, type=described,
-                        help="what is being waited for, named in the timeout message (required)")
-    parser.add_argument("--every", type=positive_seconds, default=DEFAULT_EVERY, metavar="SECONDS",
-                        help=f"seconds between tries, and the most one try may run (default {DEFAULT_EVERY:g})")
+        "A test command that exits 2 means 'cannot tell' and ends the wait with exit 3, "
+        "so a probe that exits 2 on 'not yet' (grep -q on a missing file) must be wrapped, "
+        "or use test -e. The command runs without a shell: use sh -c '...' for shell syntax.",
+        epilog="Exit codes: 0 done, 3 cannot tell (test exit 2, 126 or 127), 124 timed out, 2 usage.",
+    )
+    parser.add_argument(
+        "--timeout",
+        required=True,
+        type=parse_duration,
+        metavar="DURATION",
+        help="how long to wait in total: 90, 30s, 5m, 2h, 1h30m (required)",
+    )
+    parser.add_argument(
+        "--what",
+        required=True,
+        type=described,
+        help="what is being waited for, named in the timeout message (required)",
+    )
+    parser.add_argument(
+        "--every",
+        type=positive_seconds,
+        default=DEFAULT_EVERY,
+        metavar="SECONDS",
+        help=f"seconds between tries, and the most one try may run (default {DEFAULT_EVERY:g})",
+    )
     return parser
 
 
@@ -107,7 +127,7 @@ def kill_group(process: subprocess.Popen) -> None:
     """SIGKILL the try's whole process group, whatever is left in it, and reap the leader."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError, PermissionError:
         pass
     try:
         process.wait(timeout=1.0)
@@ -123,8 +143,10 @@ def run_try(command: list, limit: float):
     try:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
-        print(f"wait-until: cannot run the test command {command[0]!r}: {error.strerror or error}",
-              file=sys.stderr)
+        print(
+            f"wait-until: cannot run the test command {command[0]!r}: {error.strerror or error}",
+            file=sys.stderr,
+        )
         return "error"
     try:
         try:
@@ -132,7 +154,7 @@ def run_try(command: list, limit: float):
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
+            except ProcessLookupError, PermissionError:
                 pass
             try:
                 process.wait(timeout=TERM_GRACE)
@@ -149,8 +171,10 @@ def say(message: str) -> None:
 
 def main(argv: list) -> int:
     split = argv.index("--") if "--" in argv else len(argv)
-    args = build_parser().parse_args(argv[:split])  # first, so --help and a missing --timeout speak for themselves
-    command = argv[split + 1:]
+    args = build_parser().parse_args(
+        argv[:split]
+    )  # first, so --help and a missing --timeout speak for themselves
+    command = argv[split + 1 :]
     if not command:
         build_parser().error("the test command is required after `--`")
     what = args.what
@@ -174,11 +198,17 @@ def main(argv: list) -> int:
             say(f"{what}: done after {elapsed} ({tries} {'try' if tries == 1 else 'tries'})")
             return 0
         if outcome == "error" or outcome in (CANNOT_TELL, 126, 127):
-            reason = ("could not be started" if outcome == "error" else
-                      f"exited {outcome} (could not run)" if outcome in (126, 127) else
-                      f"exited {CANNOT_TELL} (cannot tell)")
-            say(f"CANNOT TELL after {elapsed}: the test command {reason}, so the wait for {what} "
-                f"stops here. Check by hand.")
+            reason = (
+                "could not be started"
+                if outcome == "error"
+                else f"exited {outcome} (could not run)"
+                if outcome in (126, 127)
+                else f"exited {CANNOT_TELL} (cannot tell)"
+            )
+            say(
+                f"CANNOT TELL after {elapsed}: the test command {reason}, so the wait for {what} "
+                f"stops here. Check by hand."
+            )
             return EXIT_CANNOT_TELL
         now = time.monotonic()
         if now >= deadline:
@@ -187,9 +217,11 @@ def main(argv: list) -> int:
         time.sleep(max(0.0, min(tick + args.every, deadline) - now))
         if time.monotonic() >= deadline:
             break
-    say(f"TIMED OUT after {humanize(min(time.monotonic() - started, args.timeout))} (limit {humanize(args.timeout)}, "
+    say(
+        f"TIMED OUT after {humanize(min(time.monotonic() - started, args.timeout))} (limit {humanize(args.timeout)}, "
         f"{tries} {'try' if tries == 1 else 'tries'}) waiting for: {what}. "
-        f"The wait ended, not necessarily the thing: check by hand whether {what} is still running.")
+        f"The wait ended, not necessarily the thing: check by hand whether {what} is still running."
+    )
     return EXIT_TIMEOUT
 
 

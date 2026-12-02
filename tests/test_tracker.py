@@ -1,10 +1,21 @@
 """The tracker shim's commands, run in-process against a fake gh."""
+
 import sys as _sys
 from pathlib import Path as _Path
 
 # The tracker's modules sit beside each other in tools/tracker, in this source tree or a published one.
-_TOOL = next(p for p in (_Path(__file__).resolve().parent.parent / "tools" / "tracker",
-                         _Path(__file__).resolve().parent.parent / "plugins" / "agent-workflows" / "tools" / "tracker") if p.is_dir())
+_TOOL = next(
+    p
+    for p in (
+        _Path(__file__).resolve().parent.parent / "tools" / "tracker",
+        _Path(__file__).resolve().parent.parent
+        / "plugins"
+        / "agent-workflows"
+        / "tools"
+        / "tracker",
+    )
+    if p.is_dir()
+)
 if str(_TOOL) not in _sys.path:
     _sys.path.insert(0, str(_TOOL))
 
@@ -19,7 +30,9 @@ from harness import REPO, FakeGh, comment, issue
 
 I = f"/repos/{REPO}/issues"
 L = f"/repos/{REPO}/labels"
-SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # a token shape the shipped identifier patterns refuse
+SECRET = (
+    "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+)  # a token shape the shipped identifier patterns refuse
 
 
 class Base(unittest.TestCase):
@@ -31,8 +44,14 @@ class Base(unittest.TestCase):
 
     def run_cmd(self, *argv, stdin="", env=None, cwd=None):
         out, err = io.StringIO(), io.StringIO()
-        code = tracker.main(list(argv), env=env or self.gh.env(), stdin=io.StringIO(stdin), out=out, err=err,
-                            cwd=cwd or str(self.gh.root))
+        code = tracker.main(
+            list(argv),
+            env=env or self.gh.env(),
+            stdin=io.StringIO(stdin),
+            out=out,
+            err=err,
+            cwd=cwd or str(self.gh.root),
+        )
         text = out.getvalue()
         try:
             data = json.loads(text) if text.strip() else None
@@ -48,8 +67,13 @@ class NoAppNoProject(Base):
     def test_no_call_carries_an_app_token_or_reaches_a_project(self):
         self.gh.route(rf"GET {I}/5", issue(5, labels=["ready"]))
         self.gh.route(rf"DELETE {I}/5/labels/ready", [])
-        env = self.gh.env(TRACKER_APP_TOKEN="app-token-fixture", TRACKER_PROJECT="7", TRACKER_PROJECT_OWNER="example-org",
-                          TRACKER_ISSUE_IDENTITY="app", TRACKER_PROJECT_IDENTITY="user")
+        env = self.gh.env(
+            TRACKER_APP_TOKEN="app-token-fixture",
+            TRACKER_PROJECT="7",
+            TRACKER_PROJECT_OWNER="example-org",
+            TRACKER_ISSUE_IDENTITY="app",
+            TRACKER_PROJECT_IDENTITY="user",
+        )
         code, data, err = self.run_cmd("claim", "5", "--lane", "L1", "--project", "7", env=env)
         self.assertEqual(code, 0, err)
         for call in self.gh.calls():
@@ -66,26 +90,38 @@ class NoAppNoProject(Base):
 
 class Queue(Base):
     def test_queue_lists_open_issues_labelled_ready_and_skips_pull_requests(self):
-        self.gh.route(rf"GET {I}\?state=open&labels=ready&per_page=100&page=1",
-                      [issue(3, "Three", labels=["ready", "p1"]), issue(4, "A PR", labels=["ready"], pull_request={})])
+        self.gh.route(
+            rf"GET {I}\?state=open&labels=ready&per_page=100&page=1",
+            [
+                issue(3, "Three", labels=["ready", "p1"]),
+                issue(4, "A PR", labels=["ready"], pull_request={}),
+            ],
+        )
         code, data, err = self.run_cmd("queue")
         self.assertEqual(code, 0, err)
         self.assertEqual(data["count"], 1)
         self.assertEqual(data["truncated"], False)
         row = data["items"][0]
-        self.assertEqual((row["repo"], row["number"], row["title"], row["priority"]), (REPO, 3, "Three", "p1"))
+        self.assertEqual(
+            (row["repo"], row["number"], row["title"], row["priority"]), (REPO, 3, "Three", "p1")
+        )
         self.assertEqual(self.gh.writes(), [])
 
     def test_queue_adds_each_label_and_reads_every_page(self):
         first = [issue(n, labels=["ready", "docs"]) for n in range(1, 101)]
         self.gh.route(rf"GET {I}\?state=open&labels=ready%2Cdocs&per_page=100&page=1", first)
-        self.gh.route(rf"GET {I}\?state=open&labels=ready%2Cdocs&per_page=100&page=2", [issue(101, labels=["ready"])])
+        self.gh.route(
+            rf"GET {I}\?state=open&labels=ready%2Cdocs&per_page=100&page=2",
+            [issue(101, labels=["ready"])],
+        )
         code, data, err = self.run_cmd("queue", "--label", "docs")
         self.assertEqual(code, 0, err)
         self.assertEqual(data["count"], 101)
 
     def test_limit_marks_a_cut_short_listing(self):
-        self.gh.route(rf"GET {I}\?state=open&labels=ready&per_page=100&page=1", [issue(1), issue(2), issue(3)])
+        self.gh.route(
+            rf"GET {I}\?state=open&labels=ready&per_page=100&page=1", [issue(1), issue(2), issue(3)]
+        )
         code, data, _ = self.run_cmd("queue", "--limit", "2")
         self.assertEqual((code, data["count"], data["truncated"]), (0, 2, True))
         code, data, _ = self.run_cmd("queue", "--limit", "3")
@@ -100,11 +136,15 @@ class Queue(Base):
         self.gh.route(r"GET /users/example-org", {"type": "Organization"})
         found = issue(9)
         found["html_url"] = "https://github.com/example-org/other/issues/9"
-        self.gh.route(r"GET /search/issues\?q=is%3Aissue%20is%3Aopen%20org%3Aexample-org%20label%3A%22ready%22&per_page=100&page=1",
-                      {"total_count": 1, "items": [found]})
+        self.gh.route(
+            r"GET /search/issues\?q=is%3Aissue%20is%3Aopen%20org%3Aexample-org%20label%3A%22ready%22&per_page=100&page=1",
+            {"total_count": 1, "items": [found]},
+        )
         code, data, err = self.run_cmd("queue", "--all-repos")
         self.assertEqual(code, 0, err)
-        self.assertEqual((data["items"][0]["repo"], data["items"][0]["number"]), ("example-org/other", 9))
+        self.assertEqual(
+            (data["items"][0]["repo"], data["items"][0]["number"]), ("example-org/other", 9)
+        )
 
     def test_a_listing_that_is_not_a_list_is_an_error(self):
         self.gh.route(rf"GET {I}\?.*", {"message": "odd"})
@@ -116,11 +156,20 @@ class Queue(Base):
 class View(Base):
     def test_view_returns_the_issue_and_the_last_human_comments(self):
         self.gh.route(rf"GET {I}/5", issue(5, "Five", labels=["ready"], body="b"))
-        self.gh.route(rf"GET {I}/5/comments\?per_page=100&page=1",
-                      [comment(1, "first"), comment(2, "bot", login="ci[bot]", kind="Bot"), comment(3, "second")])
+        self.gh.route(
+            rf"GET {I}/5/comments\?per_page=100&page=1",
+            [
+                comment(1, "first"),
+                comment(2, "bot", login="ci[bot]", kind="Bot"),
+                comment(3, "second"),
+            ],
+        )
         code, data, err = self.run_cmd("view", "5", "--comments", "1")
         self.assertEqual(code, 0, err)
-        self.assertEqual((data["number"], data["title"], data["labels"], data["body"]), (5, "Five", ["ready"], "b"))
+        self.assertEqual(
+            (data["number"], data["title"], data["labels"], data["body"]),
+            (5, "Five", ["ready"], "b"),
+        )
         self.assertEqual([c["body"] for c in data["comments"]], ["second"])
 
     def test_edges(self):
@@ -140,8 +189,21 @@ class Create(Base):
 
     def test_create_posts_one_issue_with_its_labels_and_no_project(self):
         self.gh.route(rf"POST {I}", {"status": 201, "body": issue(12)})
-        code, data, err = self.run_cmd("create", "--title", "New", "--body-file", str(self.body), "--label", "docs",
-                                       "--status", "Ready", "--priority", "high", "--project", "7")
+        code, data, err = self.run_cmd(
+            "create",
+            "--title",
+            "New",
+            "--body-file",
+            str(self.body),
+            "--label",
+            "docs",
+            "--status",
+            "Ready",
+            "--priority",
+            "high",
+            "--project",
+            "7",
+        )
         self.assertEqual(code, 0, err)
         self.assertEqual(data["number"], 12)
         (post,) = [c for c in self.gh.writes() if c["path"] == I]
@@ -151,8 +213,19 @@ class Create(Base):
 
     def test_field_status_and_priority_become_labels_and_other_fields_are_noted(self):
         self.gh.route(rf"POST {I}", {"status": 201, "body": issue(12)})
-        code, _, err = self.run_cmd("create", "--title", "New", "--body-stdin", "--field", "Status=Ready", "--field", "Priority=p2",
-                                    "--field", "Lane=x", stdin="body")
+        code, _, err = self.run_cmd(
+            "create",
+            "--title",
+            "New",
+            "--body-stdin",
+            "--field",
+            "Status=Ready",
+            "--field",
+            "Priority=p2",
+            "--field",
+            "Lane=x",
+            stdin="body",
+        )
         self.assertEqual(code, 0, err)
         self.assertIn("--field Lane is ignored", err)
         (post,) = self.gh.writes()
@@ -163,7 +236,9 @@ class Create(Base):
         self.gh.route(rf"GET {L}/ready", {"status": 404, "body": {"message": "Not Found"}})
         self.gh.route(rf"POST {L}", {"status": 201, "body": {"name": "ready"}})
         self.gh.route(rf"POST {I}", {"status": 201, "body": issue(12)})
-        code, _, err = self.run_cmd("create", "--title", "New", "--body-stdin", "--status", "ready", stdin="body")
+        code, _, err = self.run_cmd(
+            "create", "--title", "New", "--body-stdin", "--status", "ready", stdin="body"
+        )
         self.assertEqual(code, 0, err)
         self.assertEqual(self.write_paths(), [("POST", L), ("POST", I)])
 
@@ -172,24 +247,42 @@ class Create(Base):
         self.gh.route(rf"POST {I}/3/sub_issues", {"status": 201, "body": {}})
         self.gh.route(rf"GET {I}/4", issue(4))
         self.gh.route(rf"POST {I}/12/dependencies/blocked_by", {"status": 201, "body": {}})
-        code, _, err = self.run_cmd("create", "--title", "New", "--body-stdin", "--parent", "3", "--blocked-by", "4", stdin="b")
+        code, _, err = self.run_cmd(
+            "create",
+            "--title",
+            "New",
+            "--body-stdin",
+            "--parent",
+            "3",
+            "--blocked-by",
+            "4",
+            stdin="b",
+        )
         self.assertEqual(code, 0, err)
-        self.assertEqual([c["body"] for c in self.gh.writes()[1:]], [{"sub_issue_id": 1012}, {"issue_id": 1004}])
+        self.assertEqual(
+            [c["body"] for c in self.gh.writes()[1:]], [{"sub_issue_id": 1012}, {"issue_id": 1004}]
+        )
 
     def test_a_failed_link_still_names_the_new_issue(self):
         self.gh.route(rf"POST {I}", {"status": 201, "body": issue(12)})
         self.gh.route(rf"POST {I}/3/sub_issues", {"status": 422, "body": {"message": "nope"}})
-        code, data, _ = self.run_cmd("create", "--title", "New", "--body-stdin", "--parent", "3", stdin="b")
+        code, data, _ = self.run_cmd(
+            "create", "--title", "New", "--body-stdin", "--parent", "3", stdin="b"
+        )
         self.assertEqual((code, data["number"], data["failed"]), (4, 12, "parent"))
 
     def test_a_secret_in_the_body_is_refused_before_any_write(self):
-        code, _, err = self.run_cmd("create", "--title", "New", "--body-stdin", stdin=f"token {SECRET}")
+        code, _, err = self.run_cmd(
+            "create", "--title", "New", "--body-stdin", stdin=f"token {SECRET}"
+        )
         self.assertEqual(code, 3)
         self.assertNotIn(SECRET, err)
         self.assertEqual(self.gh.writes(), [])
 
     def test_a_bad_priority_is_a_usage_error(self):
-        code, _, _ = self.run_cmd("create", "--title", "New", "--body-stdin", "--priority", "whenever", stdin="b")
+        code, _, _ = self.run_cmd(
+            "create", "--title", "New", "--body-stdin", "--priority", "whenever", stdin="b"
+        )
         self.assertEqual(code, 2)
         self.assertEqual(self.gh.calls(), [])
 
@@ -215,8 +308,14 @@ class Labels(Base):
         self.gh.route(rf"DELETE {I}/5/labels/.*", [])
         code, data, err = self.run_cmd("status", "5", "needs-owner")
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.write_paths(), [("POST", f"{I}/5/labels"), ("DELETE", f"{I}/5/labels/ready"),
-                                              ("DELETE", f"{I}/5/labels/blocked")])
+        self.assertEqual(
+            self.write_paths(),
+            [
+                ("POST", f"{I}/5/labels"),
+                ("DELETE", f"{I}/5/labels/ready"),
+                ("DELETE", f"{I}/5/labels/blocked"),
+            ],
+        )
         self.assertEqual(self.gh.writes()[0]["body"], {"labels": ["needs-owner"]})
 
     def test_status_text_that_is_a_state_word_sets_the_label(self):
@@ -246,8 +345,20 @@ class Labels(Base):
         self.gh.route(rf"POST {I}/5/labels", [])
         self.gh.route(rf"DELETE {I}/5/labels/ready", [])
         self.gh.route(rf"POST {I}/5/comments", {"status": 201, "body": {"html_url": "c"}})
-        code, data, err = self.run_cmd("handoff", "5", "--scope", "s", "--verified", "v", "--blockers", "b", "--next", "n",
-                                       "--status", "Needs input")
+        code, data, err = self.run_cmd(
+            "handoff",
+            "5",
+            "--scope",
+            "s",
+            "--verified",
+            "v",
+            "--blockers",
+            "b",
+            "--next",
+            "n",
+            "--status",
+            "Needs input",
+        )
         self.assertEqual(code, 0, err)
         self.assertEqual(data["added"], ["needs-owner"])
         text = self.gh.writes()[-1]["body"]["body"]
@@ -285,7 +396,11 @@ class Tick(Base):
         self.assertEqual(self.run_cmd("tick", "5", "AC9")[0], 3)
 
     def test_a_body_edited_since_it_was_read_is_not_overwritten(self):
-        self.gh.route(rf"GET {I}/5", issue(5, body=self.BODY), issue(5, body=self.BODY + "\nedited meanwhile\n"))
+        self.gh.route(
+            rf"GET {I}/5",
+            issue(5, body=self.BODY),
+            issue(5, body=self.BODY + "\nedited meanwhile\n"),
+        )
         self.gh.route(rf"PATCH {I}/5", issue(5, body=self.BODY))
         code, _, err = self.run_cmd("tick", "5", "AC1")
         self.assertEqual(code, 3, err)
@@ -308,7 +423,9 @@ class Close(Base):
 
     def test_close_posts_the_evidence_then_closes(self):
         self.routes()
-        code, data, err = self.run_cmd("close", "5", "--pr", "12", "--why", "Merged in PR 12; the gate passed.")
+        code, data, err = self.run_cmd(
+            "close", "5", "--pr", "12", "--why", "Merged in PR 12; the gate passed."
+        )
         self.assertEqual(code, 0, err)
         comment_call, close_call = self.gh.writes()
         text = comment_call["body"]["body"]
@@ -320,9 +437,13 @@ class Close(Base):
 
     def test_close_needs_no_merged_pull_request_and_reads_no_pull_request(self):
         self.routes()
-        code, _, err = self.run_cmd("close", "5", "--reason", "not-planned", "--why", "Superseded by the label model.")
+        code, _, err = self.run_cmd(
+            "close", "5", "--reason", "not-planned", "--why", "Superseded by the label model."
+        )
         self.assertEqual(code, 0, err)
-        self.assertFalse([c for c in self.gh.calls() if "/pulls" in c["path"] or "check-runs" in c["path"]])
+        self.assertFalse(
+            [c for c in self.gh.calls() if "/pulls" in c["path"] or "check-runs" in c["path"]]
+        )
         self.assertEqual(self.gh.writes()[-1]["body"]["state_reason"], "not_planned")
 
     def test_close_reads_the_evidence_from_a_file(self):
@@ -339,7 +460,9 @@ class Close(Base):
         self.assertEqual(code, 0, err)
         text = self.gh.writes()[0]["body"]["body"]
         self.assertIn("Closed by pull request #12.", text)
-        self.assertEqual((data["state"], self.gh.writes()[1]["body"]["state"]), ("closed", "closed"))
+        self.assertEqual(
+            (data["state"], self.gh.writes()[1]["body"]["state"]), ("closed", "closed")
+        )
 
     def test_close_refuses_empty_evidence_before_any_call(self):
         for argv in (["close", "5"], ["close", "5", "--why", "   "]):
@@ -366,13 +489,26 @@ class PullRequests(Base):
     """Issues and pull requests share numbers: a writing verb aimed at a pull request writes nothing."""
 
     def test_every_writing_verb_refuses_a_pull_request_before_any_write(self):
-        self.gh.route(rf"GET {I}/7", issue(7, labels=["ready"], body="## Acceptance criteria\n\n- [ ] AC1 x\n",
-                                           pull_request={"url": "u"}))
+        self.gh.route(
+            rf"GET {I}/7",
+            issue(
+                7,
+                labels=["ready"],
+                body="## Acceptance criteria\n\n- [ ] AC1 x\n",
+                pull_request={"url": "u"},
+            ),
+        )
         self.gh.route(r"(POST|PATCH|DELETE|PUT) .*", {"status": 201, "body": {}})
-        for argv in (["close", "7", "--pr", "12"], ["close", "7", "--why", "done"], ["tick", "7", "AC1"],
-                     ["status", "7", "blocked"], ["status", "7", "--text", "a note"], ["claim", "7", "--lane", "L1"],
-                     ["handoff", "7", "--scope", "s", "--verified", "v", "--blockers", "b", "--next", "n"],
-                     ["priority", "7", "p1"]):
+        for argv in (
+            ["close", "7", "--pr", "12"],
+            ["close", "7", "--why", "done"],
+            ["tick", "7", "AC1"],
+            ["status", "7", "blocked"],
+            ["status", "7", "--text", "a note"],
+            ["claim", "7", "--lane", "L1"],
+            ["handoff", "7", "--scope", "s", "--verified", "v", "--blockers", "b", "--next", "n"],
+            ["priority", "7", "p1"],
+        ):
             with self.subTest(argv=argv):
                 code, _, err = self.run_cmd(*argv)
                 self.assertEqual(code, 3, err)
@@ -389,16 +525,32 @@ class OldCommandLines(Base):
         self.gh.route(rf"PATCH {I}/5", issue(5, state="closed"))
         code, _, err = self.run_cmd("close", "5", "--reason", "not-planned", "--why", "Superseded.")
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.gh.writes()[-1]["body"], {"state": "closed", "state_reason": "not_planned"})
+        self.assertEqual(
+            self.gh.writes()[-1]["body"], {"state": "closed", "state_reason": "not_planned"}
+        )
 
     def test_handoff_with_needs_input(self):
         self.gh.route(rf"GET {I}/5", issue(5, labels=["ready"]))
         self.gh.route(rf"POST {I}/5/labels", [])
         self.gh.route(rf"DELETE {I}/5/labels/ready", [])
         self.gh.route(rf"POST {I}/5/comments", {"status": 201, "body": {"html_url": "c"}})
-        code, data, err = self.run_cmd("handoff", "5", "--scope", "s", "--verified", "v", "--blockers", "b", "--next", "n",
-                                       "--status", "Needs input")
-        self.assertEqual((code, data["added"], data["removed"]), (0, ["needs-owner"], ["ready"]), err)
+        code, data, err = self.run_cmd(
+            "handoff",
+            "5",
+            "--scope",
+            "s",
+            "--verified",
+            "v",
+            "--blockers",
+            "b",
+            "--next",
+            "n",
+            "--status",
+            "Needs input",
+        )
+        self.assertEqual(
+            (code, data["added"], data["removed"]), (0, ["needs-owner"], ["ready"]), err
+        )
 
     def test_a_leading_project_option_and_claim_force(self):
         self.gh.route(rf"GET {I}/5", issue(5, labels=["ready"]))
@@ -409,7 +561,9 @@ class OldCommandLines(Base):
     def test_status_with_text_alone(self):
         self.gh.route(rf"GET {I}/5", issue(5))
         self.gh.route(rf"POST {I}/5/comments", {"status": 201, "body": {"html_url": "u"}})
-        code, data, err = self.run_cmd("status", "5", "--text", "Lane L1 is on it; gate green locally.")
+        code, data, err = self.run_cmd(
+            "status", "5", "--text", "Lane L1 is on it; gate green locally."
+        )
         self.assertEqual((code, data["comment"]), (0, "u"), err)
         self.assertEqual(self.write_paths(), [("POST", f"{I}/5/comments")])
 
@@ -428,7 +582,18 @@ class Settings(Base):
         checkout = Path(self.gh.root, "checkout")
         checkout.mkdir()
         subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-        subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", "git@github.com:other-owner/other-repo.git"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(checkout),
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:other-owner/other-repo.git",
+            ],
+            check=True,
+        )
         self.gh.route(r"GET /repos/other-owner/other-repo/issues/5", issue(5))
         env = self.gh.env()
         env.pop("TRACKER_REPO")
@@ -451,7 +616,9 @@ class Legacy(Base):
         checkout = Path(self.gh.root, "checkout")
         (checkout / ".github/tracker").mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-        (checkout / ".github/tracker/id-map.json").write_text(json.dumps({"schema": 1, "repo": REPO, "issues": {"ABC-0001": {"number": 7}}}))
+        (checkout / ".github/tracker/id-map.json").write_text(
+            json.dumps({"schema": 1, "repo": REPO, "issues": {"ABC-0001": {"number": 7}}})
+        )
         code, data, err = self.run_cmd("legacy", "abc-0001", cwd=str(checkout))
         self.assertEqual(code, 0, err)
         self.assertEqual(data["number"], 7)

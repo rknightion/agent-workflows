@@ -15,7 +15,9 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-PLUGIN = HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
+PLUGIN = (
+    HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
+)
 SCRIPT = "scripts/run_gate.py"
 RUN = "run-20261123-1"
 
@@ -26,21 +28,36 @@ def registry():
 
 
 def registered(event, matcher=None):
-    commands = [h["command"] for group in registry().get(event, []) for h in group["hooks"]
-                if SCRIPT in h["command"] and (matcher is None or group.get("matcher") == matcher)]
+    commands = [
+        h["command"]
+        for group in registry().get(event, [])
+        for h in group["hooks"]
+        if SCRIPT in h["command"] and (matcher is None or group.get("matcher") == matcher)
+    ]
     return commands
 
 
 def assistant_tool_use(name, tool_input, ts="2026-11-23T18:00:00.000Z"):
-    return {"type": "assistant", "isSidechain": False, "timestamp": ts,
-            "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "toolu_1", "name": name, "input": tool_input}]}}
+    return {
+        "type": "assistant",
+        "isSidechain": False,
+        "timestamp": ts,
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": name, "input": tool_input}],
+        },
+    }
 
 
 def tool_result(text):
-    return {"type": "user", "isSidechain": False,
-            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
-                                                     "content": text}]}}
+    return {
+        "type": "user",
+        "isSidechain": False,
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": text}],
+        },
+    }
 
 
 def human(text):
@@ -60,10 +77,13 @@ class GateCase(unittest.TestCase):
         self.state = self.tmp / "state"
         self.transcript = self.tmp / "root.jsonl"
         # The root wrote its run files from code mode, then carried on.
-        self.say(human("/loop clear the parser issues"),
-                 assistant_tool_use("REPL", {"code": "await write('" + str(self.run_dir) +
-                                             "/AUTHORITY.md', text)"}),
-                 tool_result("wrote 412 bytes"))
+        self.say(
+            human("/loop clear the parser issues"),
+            assistant_tool_use(
+                "REPL", {"code": "await write('" + str(self.run_dir) + "/AUTHORITY.md', text)"}
+            ),
+            tool_result("wrote 412 bytes"),
+        )
 
     def say(self, *entries):
         with open(self.transcript, "a") as fh:
@@ -77,39 +97,66 @@ class GateCase(unittest.TestCase):
         (self.run_dir / "CLOSEOUT.md").write_text("# Closeout: repo " + RUN + "\nprotocol: v5\n")
 
     def invoke(self, command, payload, env=None, raw=None):
-        result = subprocess.run(command, shell=True, input=raw if raw is not None else json.dumps(payload),
-                                text=True, capture_output=True, timeout=20,
-                                env={**{k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"},
-                                     "CLAUDE_PLUGIN_ROOT": str(PLUGIN), "AGENT_LOOPS_STATE_DIR": str(self.state),
-                                     **(env or {})})
+        result = subprocess.run(
+            command,
+            shell=True,
+            input=raw if raw is not None else json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=20,
+            env={
+                **{k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"},
+                "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
+                "AGENT_LOOPS_STATE_DIR": str(self.state),
+                **(env or {}),
+            },
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout) if result.stdout.strip() else None
 
     def base(self, **extra):
-        payload = {"session_id": "root-1", "transcript_path": str(self.transcript), "cwd": str(self.repo),
-                   "permission_mode": "default"}
+        payload = {
+            "session_id": "root-1",
+            "transcript_path": str(self.transcript),
+            "cwd": str(self.repo),
+            "permission_mode": "default",
+        }
         payload.update(extra)
         return payload
 
 
 class AskGate(GateCase):
-    QUESTIONS = {"questions": [{"question": "Merge the parser change?", "header": "Merge",
-                                "options": [{"label": "Yes"}, {"label": "No"}], "multiSelect": False}]}
+    QUESTIONS = {
+        "questions": [
+            {
+                "question": "Merge the parser change?",
+                "header": "Merge",
+                "options": [{"label": "Yes"}, {"label": "No"}],
+                "multiSelect": False,
+            }
+        ]
+    }
 
     def command(self):
         (command,) = registered("PreToolUse", "AskUserQuestion")
         return command
 
     def ask(self, env=None, **extra):
-        payload = self.base(hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input=self.QUESTIONS,
-                            tool_use_id="toolu_9")
+        payload = self.base(
+            hook_event_name="PreToolUse",
+            tool_name="AskUserQuestion",
+            tool_input=self.QUESTIONS,
+            tool_use_id="toolu_9",
+        )
         payload.update(extra)
         return self.invoke(self.command(), payload, env=env)
 
     def assertDenied(self, out):
         self.assertIsNotNone(out, "the question prompt was let through")
         decision = out["hookSpecificOutput"]
-        self.assertEqual((decision["hookEventName"], decision["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertEqual(
+            (decision["hookEventName"], decision["permissionDecision"]), ("PreToolUse", "deny")
+        )
         reason = decision["permissionDecisionReason"]
         self.assertIn(str(self.run_dir / "PARKED.md"), reason)
         self.assertIn("UNATTENDED", reason)
@@ -147,14 +194,23 @@ class AskGate(GateCase):
     def test_a_handover_session_that_read_the_run_files_is_the_root(self):
         self.leave()
         fresh = self.tmp / "fresh.jsonl"
-        fresh.write_text(json.dumps(assistant_tool_use("Read", {"file_path": str(self.run_dir / "RESUME.md")})) + "\n")
+        fresh.write_text(
+            json.dumps(assistant_tool_use("Read", {"file_path": str(self.run_dir / "RESUME.md")}))
+            + "\n"
+        )
         self.assertDenied(self.ask(session_id="fresh", transcript_path=str(fresh)))
 
     def test_a_longer_run_number_is_a_different_run(self):
         self.leave()
         other = self.tmp / "other.jsonl"
-        other.write_text(json.dumps(assistant_tool_use("Read", {"file_path": str(self.repo / "codex" / (RUN + "2") /
-                                                                                 "PLAN.md")})) + "\n")
+        other.write_text(
+            json.dumps(
+                assistant_tool_use(
+                    "Read", {"file_path": str(self.repo / "codex" / (RUN + "2") / "PLAN.md")}
+                )
+            )
+            + "\n"
+        )
         self.assertIsNone(self.ask(session_id="other", transcript_path=str(other)))
 
     def test_from_a_subdirectory_or_through_the_project_dir(self):
@@ -168,7 +224,9 @@ class AskGate(GateCase):
         self.leave()
         worktree = self.tmp / "wt" / "L1"
         (worktree).mkdir(parents=True)
-        (worktree / ".git").write_text("gitdir: " + str(self.repo / ".git" / "worktrees" / "L1") + "\n")
+        (worktree / ".git").write_text(
+            "gitdir: " + str(self.repo / ".git" / "worktrees" / "L1") + "\n"
+        )
         self.assertIsNone(self.ask(cwd=str(worktree)))
 
     def test_a_nested_checkout_stops_the_search(self):
@@ -192,7 +250,9 @@ class StopGate(GateCase):
         return command
 
     def stop(self, active=False, last="Lanes are running.", **extra):
-        payload = self.base(hook_event_name="Stop", stop_hook_active=active, last_assistant_message=last)
+        payload = self.base(
+            hook_event_name="Stop", stop_hook_active=active, last_assistant_message=last
+        )
         payload.update(extra)
         return self.invoke(self.command(), payload)
 
@@ -202,7 +262,9 @@ class StopGate(GateCase):
         self.assertIn("CLOSEOUT.md", out["reason"])
         self.assertIn("WAITING:", out["reason"])
         self.assertIn(f"continuation {n} of 3", out["reason"])
-        self.assertIn("If the owner is back, remove " + str(self.run_dir / "UNATTENDED"), out["reason"])
+        self.assertIn(
+            "If the owner is back, remove " + str(self.run_dir / "UNATTENDED"), out["reason"]
+        )
 
     def test_attended_the_turn_ends(self):
         self.assertIsNone(self.stop())
@@ -219,7 +281,9 @@ class StopGate(GateCase):
 
     def test_a_waiting_line_ends_the_turn(self):
         self.leave()
-        self.assertIsNone(self.stop(last="Three lanes are building.\n\nWAITING: lanes L1 to L3 and PR 12 checks"))
+        self.assertIsNone(
+            self.stop(last="Three lanes are building.\n\nWAITING: lanes L1 to L3 and PR 12 checks")
+        )
         self.assertIsNone(self.stop(last="**WAITING:** the gate run"))
         self.assertHeld(self.stop(last="WAITING: for nothing\nmore text after it"), 1)
 
@@ -230,8 +294,11 @@ class StopGate(GateCase):
 
     def test_a_subagent_is_never_held(self):
         self.leave()
-        self.assertIsNone(self.stop(agent_id="a1b2", agent_type="agent-workflows:worker",
-                                    hook_event_name="SubagentStop"))
+        self.assertIsNone(
+            self.stop(
+                agent_id="a1b2", agent_type="agent-workflows:worker", hook_event_name="SubagentStop"
+            )
+        )
 
     def test_another_session_is_never_held(self):
         self.leave()

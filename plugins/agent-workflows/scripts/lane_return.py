@@ -15,11 +15,15 @@ import os
 import re
 import sys
 
-ROLES = {"agent-workflows:" + role for role in
-         ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout")}
+ROLES = {
+    "agent-workflows:" + role
+    for role in ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout")
+}
 STATE_DIR_ENV = "AGENT_LOOPS_STATE_DIR"
 SCAN_CHARS = 65536
-STATUS = re.compile(r"^[\s>*_`#-]*status[*_`]*\s*:[*_`\s]*(complete|partial|blocked|failed)\b", re.I | re.M)
+STATUS = re.compile(
+    r"^[\s>*_`#-]*status[*_`]*\s*:[*_`\s]*(complete|partial|blocked|failed)\b", re.I | re.M
+)
 FULL_SHA = re.compile(r"(?<![0-9a-fA-F])([0-9a-f]{40})(?![0-9a-fA-F])")
 SHORT_SHA = re.compile(r"\bcommit(?:ted)?\b[\s:`*]*(?:as\s+|at\s+)?([0-9a-f]{7,40})\b", re.I)
 SHORT_SHA_BEFORE = re.compile(r"\bcommit(?:ted)?\s+`?([0-9a-f]{7,40})\b", re.I)
@@ -44,9 +48,16 @@ def record(payload):
         return
     if payload.get("hook_event_name") not in (None, "SubagentStop"):
         return
-    entry = {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
-             "agent_id": agent_id, "agent_type": agent_type, **extract(payload.get("last_assistant_message"))}
-    session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "unknown")).lstrip(".") or "unknown"
+    entry = {
+        "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
+        "agent_id": agent_id,
+        "agent_type": agent_type,
+        **extract(payload.get("last_assistant_message")),
+    }
+    session = (
+        re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "unknown")).lstrip(".")
+        or "unknown"
+    )
     base = os.environ.get(STATE_DIR_ENV) or os.path.expanduser("~/.local/state/agent-loops")
     directory = os.path.join(base, "lane-returns")
     os.makedirs(directory, exist_ok=True)
