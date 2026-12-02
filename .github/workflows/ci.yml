@@ -44,3 +44,74 @@ jobs:
 
       - name: just check
         run: just check
+
+  plugin-validation:
+    name: Validate Claude Code marketplace and plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      # renovate: datasource=npm depName=@anthropic-ai/claude-code
+      CLAUDE_CODE_VERSION: '2.1.334'
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+      CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1'
+    steps:
+      # Install before checkout so repo files cannot affect npm configuration.
+      - name: Install pinned Claude Code
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/claude-code"
+          export CLAUDE_CONFIG_DIR="$RUNNER_TEMP/claude-config"
+          npm install --global --prefix "$prefix" --registry=https://registry.npmjs.org --no-audit --no-fund \
+            "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+          version=$("$prefix/bin/claude" --version)
+          printf '%s\n' "$version"
+          test "${version%% *}" = "$CLAUDE_CODE_VERSION"
+          printf '%s\n' "$prefix/bin" >> "$GITHUB_PATH"
+          printf 'CLAUDE_CONFIG_DIR=%s\n' "$CLAUDE_CONFIG_DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate marketplace
+        run: claude plugin validate --strict .
+
+      - name: Validate plugin
+        run: claude plugin validate --strict plugins/agent-workflows
+
+  actionlint:
+    permissions:
+      contents: read
+    uses: rknightion/.github/.github/workflows/actionlint.yml@bd1afed34c6e9f33f4d91b4ec90ba1ebbe6bc5b0 # v1.42.0
+
+  zizmor:
+    permissions:
+      contents: read
+      actions: read
+      security-events: write # Required by the reusable even with SARIF upload off.
+    uses: rknightion/.github/.github/workflows/zizmor.yml@bd1afed34c6e9f33f4d91b4ec90ba1ebbe6bc5b0 # v1.42.0
+    with:
+      enforce: true
+      upload-sarif: false
+
+  ci-success:
+    name: ci-success
+    if: ${{ always() }}
+    needs: [check, plugin-validation, actionlint, zizmor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require all CI jobs to pass
+        env:
+          CHECK: ${{ needs.check.result }}
+          PLUGIN_VALIDATION: ${{ needs.plugin-validation.result }}
+          ACTIONLINT: ${{ needs.actionlint.result }}
+          ZIZMOR: ${{ needs.zizmor.result }}
+        run: |
+          printf 'check=%s plugin-validation=%s actionlint=%s zizmor=%s\n' \
+            "$CHECK" "$PLUGIN_VALIDATION" "$ACTIONLINT" "$ZIZMOR"
+          test "$CHECK" = success && test "$PLUGIN_VALIDATION" = success &&
+            test "$ACTIONLINT" = success && test "$ZIZMOR" = success
