@@ -1,7 +1,7 @@
 """Resolve the actual plugin manifest and hook registry, then invoke the lane-return hook over Claude JSON on stdin.
 
-The hook never blocks a lane over the shape of its return. It reads the status line, a branch and a commit
-from the text and appends them to a record. The same file runs from the public tree's tests/ directory;
+The hook never blocks a lane over the shape of its return. It records the v3 or legacy status and the
+branch and commit from prose. The same file runs from the public tree's tests/ directory;
 no provider or live session is used.
 """
 
@@ -13,12 +13,44 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-PLUGIN = HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
+PLUGIN = (
+    HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
+)
 ROLES = ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout")
 SCRIPT = "scripts/lane_return.py"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
-# A v5 return as a worker writes it.
+BASE_SHA = "a" * 40
+
+
+def v3_return(status="candidate", prose=""):
+    block = {
+        "v": 3,
+        "lane": "example",
+        "task": "parser",
+        "status": status,
+        "base": BASE_SHA,
+        "worktree": "/tmp/parser",
+        "patch": "/tmp/parser.patch",
+        "patch_sha256": "b" * 64,
+        "check": "just check",
+        "exit": 0,
+        "tail": "branch not a report; commit deadbee",
+        "questions": [],
+        "followups": [
+            {
+                "title": "Status: failed",
+                "finding": "Later proof",
+                "unmet": ["AC1 proof"],
+                "priority": "p3",
+                "refs": [],
+            }
+        ],
+    }
+    return "```lane-return\n" + json.dumps(block) + "\n```\n\n" + prose
+
+
+# A legacy prose return as a worker wrote it.
 GOOD = (
     "Status: complete\n\n"
     "Outcome: the parser accepts empty input. Branch v5/parser-empty, commit " + SHA + ".\n"
@@ -59,10 +91,19 @@ class LaneReturnHook(unittest.TestCase):
         return hook["command"]
 
     def run_raw(self, stdin):
-        return subprocess.run(self.registered_command(), shell=True, input=stdin, text=True,
-                              capture_output=True, timeout=10,
-                              env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
-                                   "AGENT_LOOPS_STATE_DIR": str(self.state)})
+        return subprocess.run(
+            self.registered_command(),
+            shell=True,
+            input=stdin,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            env={
+                **os.environ,
+                "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
+                "AGENT_LOOPS_STATE_DIR": str(self.state),
+            },
+        )
 
     def run_hook(self, payload):
         result = self.run_raw(json.dumps(payload))
@@ -72,11 +113,16 @@ class LaneReturnHook(unittest.TestCase):
         return result
 
     def lane(self, message, role="worker", **extra):
-        payload = {"hook_event_name": "SubagentStop", "session_id": "root-1", "agent_id": "lane-1",
-                   "agent_type": "agent-workflows:" + role, "stop_hook_active": False,
-                   "transcript_path": os.path.join(self.tmp.name, "root.jsonl"),
-                   "agent_transcript_path": os.path.join(self.tmp.name, "lane.jsonl"),
-                   "last_assistant_message": message}
+        payload = {
+            "hook_event_name": "SubagentStop",
+            "session_id": "root-1",
+            "agent_id": "lane-1",
+            "agent_type": "agent-workflows:" + role,
+            "stop_hook_active": False,
+            "transcript_path": os.path.join(self.tmp.name, "root.jsonl"),
+            "agent_transcript_path": os.path.join(self.tmp.name, "lane.jsonl"),
+            "last_assistant_message": message,
+        }
         payload.update(extra)
         return self.run_hook(payload)
 
@@ -94,15 +140,66 @@ class LaneReturnHook(unittest.TestCase):
     def test_a_v5_return_is_recorded_with_status_branch_and_commit(self):
         self.lane(GOOD)
         (record,) = self.records()
-        self.assertEqual((record["status"], record["branch"], record["commit"]),
-                         ("complete", "v5/parser-empty", SHA))
-        self.assertEqual((record["agent_id"], record["agent_type"]), ("lane-1", "agent-workflows:worker"))
+        self.assertEqual(
+            (record["status"], record["branch"], record["commit"]),
+            ("complete", "v5/parser-empty", SHA),
+        )
+        self.assertEqual(
+            (record["agent_id"], record["agent_type"]), ("lane-1", "agent-workflows:worker")
+        )
         self.assertIn("at", record)
 
+    def test_v3_statuses_do_not_treat_metadata_as_branch_or_commit(self):
+        for status in ("candidate", "complete", "partial", "blocked", "failed"):
+            with self.subTest(status=status):
+                self.lane(
+                    v3_return(
+                        status, f"Outcome: prepared a patch against base commit `{BASE_SHA}`."
+                    )
+                )
+                record = self.records()[-1]
+                self.assertEqual(
+                    (record["status"], record["branch"], record["commit"]), (status, None, None)
+                )
+
+    def test_v3_uses_the_prose_branch_and_commit_not_the_base(self):
+        for commit in (SHA, "abc1234"):
+            with self.subTest(commit=commit):
+                self.lane(
+                    v3_return(
+                        prose=f"Status: partial\nBase commit `{BASE_SHA}`.\n"
+                        f"Branch `fix/parser`\nCommit: `{commit}`"
+                    )
+                )
+                record = self.records()[-1]
+                self.assertEqual(
+                    (record["status"], record["branch"], record["commit"]),
+                    ("candidate", "fix/parser", commit),
+                )
+
+    def test_malformed_leading_block_falls_back_to_prose_not_metadata(self):
+        self.lane(
+            f'```lane-return\n{{"base":"{BASE_SHA}",\n```\nStatus: blocked\nBranch fix/parser.'
+        )
+        record = self.records()[-1]
+        self.assertEqual(
+            (record["status"], record["branch"], record["commit"]), ("blocked", "fix/parser", None)
+        )
+
+    def test_legacy_prose_still_accepts_an_unmarked_full_sha(self):
+        self.lane(f"Status: complete\nOutcome: {SHA} on branch fix/parser.")
+        record = self.records()[-1]
+        self.assertEqual(
+            (record["status"], record["branch"], record["commit"]), ("complete", "fix/parser", SHA)
+        )
+
     def test_status_line_forms(self):
-        for message, status in (("**Status:** partial\nrest", "partial"), ("status: BLOCKED on creds", "blocked"),
-                                ("Outcome first\nStatus: failed\n", "failed"),
-                                ("  Status:   complete  ", "complete")):
+        for message, status in (
+            ("**Status:** partial\nrest", "partial"),
+            ("status: BLOCKED on creds", "blocked"),
+            ("Outcome first\nStatus: failed\n", "failed"),
+            ("  Status:   complete  ", "complete"),
+        ):
             with self.subTest(message=message):
                 self.lane(message)
                 self.assertEqual(self.records()[-1]["status"], status)
@@ -127,15 +224,37 @@ class LaneReturnHook(unittest.TestCase):
         self.lane("no status", stop_hook_active=True)
 
     def test_a_root_or_an_unrelated_agent_is_a_no_op(self):
-        self.run_hook({"hook_event_name": "Stop", "session_id": "root-1", "last_assistant_message": GOOD})
-        self.run_hook({"hook_event_name": "SubagentStop", "session_id": "root-1", "agent_id": "x",
-                       "agent_type": "general-purpose", "last_assistant_message": GOOD})
-        self.run_hook({"hook_event_name": "SubagentStop", "session_id": "root-1", "agent_id": "",
-                       "agent_type": "agent-workflows:worker", "last_assistant_message": GOOD})
+        self.run_hook(
+            {"hook_event_name": "Stop", "session_id": "root-1", "last_assistant_message": GOOD}
+        )
+        self.run_hook(
+            {
+                "hook_event_name": "SubagentStop",
+                "session_id": "root-1",
+                "agent_id": "x",
+                "agent_type": "general-purpose",
+                "last_assistant_message": GOOD,
+            }
+        )
+        self.run_hook(
+            {
+                "hook_event_name": "SubagentStop",
+                "session_id": "root-1",
+                "agent_id": "",
+                "agent_type": "agent-workflows:worker",
+                "last_assistant_message": GOOD,
+            }
+        )
         self.assertEqual(self.records(), [])
 
     def test_malformed_input_never_blocks(self):
-        for stdin in ("", "not json", "[]", '{"agent_type": 5}', '{"last_assistant_message": null}'):
+        for stdin in (
+            "",
+            "not json",
+            "[]",
+            '{"agent_type": 5}',
+            '{"last_assistant_message": null}',
+        ):
             with self.subTest(stdin=stdin):
                 result = self.run_raw(stdin)
                 self.assertEqual(result.returncode, 0, result.stderr)

@@ -10,7 +10,10 @@ run's root while it is unattended when all of these hold:
   - the checkout holding the session's cwd, or `$CLAUDE_PROJECT_DIR`, has a run folder with an
     `UNATTENDED` file and no `CLOSEOUT.md`;
   - the session's transcript names that run folder (the root wrote or read its run files), so another
-    session in the same checkout is left alone.
+    session in the same checkout is left alone;
+  - the session is not the run's coordinator: `coordinator.json` in the run folder does not list its id
+    under `sessions` (the owner's side session, which reads the run files too and may ask);
+  - the run's root is not in another harness: no `Root: pi` or `Root: agy` line heads `AUTHORITY.md`.
 
 `ask` refuses the question prompt for that root and tells it to park the question in PARKED.md.
 `stop` sends that root back to work when it ends a turn, at most three times in a row, unless its
@@ -26,6 +29,8 @@ import sys
 
 RUN_DIR = re.compile(r"^run-\d{8}-\d+$")
 STATE_DIR_ENV = "AGENT_LOOPS_STATE_DIR"
+ROOT_LINE = re.compile(r"^Root:[ \t]*(.*)", re.I | re.M)
+OTHER_ROOT = re.compile(r"(?:pi|agy)(?![\w/-])", re.I)
 MAX_CONTINUATIONS = 3
 MAX_LEVELS = 64
 CHUNK = 8 << 20
@@ -61,10 +66,47 @@ def unattended_runs(payload):
             continue
         for name in names:
             run = os.path.join(codex, name)
-            if (RUN_DIR.match(name) and os.path.isfile(os.path.join(run, "UNATTENDED"))
-                    and not os.path.exists(os.path.join(run, "CLOSEOUT.md"))):
+            if (
+                RUN_DIR.match(name)
+                and os.path.isfile(os.path.join(run, "UNATTENDED"))
+                and not os.path.exists(os.path.join(run, "CLOSEOUT.md"))
+            ):
                 runs.append(run)
     return runs
+
+
+def read_head(path):
+    """The start of a regular file as text, or "" (a FIFO would block the hook)."""
+    if not os.path.isfile(path):
+        return ""
+    with open(path, encoding="utf-8") as fh:
+        return fh.read(65536)
+
+
+def other_harness(run):
+    """Whether the first Root: line of AUTHORITY.md, above its first section, names pi or agy. A fault says no."""
+    try:
+        head = re.split(
+            r"^##", read_head(os.path.join(run, "AUTHORITY.md")), maxsplit=1, flags=re.M
+        )[0]
+        root = ROOT_LINE.search(head)
+        return root is not None and OTHER_ROOT.match(root[1]) is not None
+    except Exception:  # whatever is wrong with the file, the gate stays as it was
+        return False
+
+
+def coordinates(run, session):
+    """Whether the run records this Claude session as its coordinator's. A fault says no."""
+    try:
+        sessions = json.loads(read_head(os.path.join(run, "coordinator.json")))["sessions"]
+        return (
+            isinstance(session, str)
+            and session != ""
+            and isinstance(sessions, list)
+            and session in sessions
+        )
+    except Exception:  # RecursionError included
+        return False
 
 
 def transcript_names(transcript, names):
@@ -90,7 +132,12 @@ def unattended_root(payload):
     transcript = payload.get("transcript_path")
     if not isinstance(transcript, str) or not transcript:
         return None
-    runs = unattended_runs(payload)
+    session = payload.get("session_id")
+    runs = [
+        run
+        for run in unattended_runs(payload)
+        if not other_harness(run) and not coordinates(run, session)
+    ]
     if not runs:
         return None
     by_name = {}
@@ -113,12 +160,21 @@ def ask(payload):
         "carry on with everything it does not block. Remove UNATTENDED only when the owner says they are back, "
         "then put the parked questions to them in one batch."
     )
-    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                   "permissionDecisionReason": reason}}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
 
 
 def waiting(message):
-    lines = [line for line in (message or "").splitlines() if line.strip()] if isinstance(message, str) else []
+    lines = (
+        [line for line in (message or "").splitlines() if line.strip()]
+        if isinstance(message, str)
+        else []
+    )
     return bool(lines) and WAITING.match(lines[-1]) is not None
 
 
@@ -137,7 +193,7 @@ def stop(payload):
         try:
             with open(path, encoding="utf-8") as fh:
                 count = int(json.load(fh).get("count", 0))
-        except (OSError, ValueError, AttributeError, TypeError):
+        except OSError, ValueError, AttributeError, TypeError:
             count = 0
     if count >= MAX_CONTINUATIONS:
         return None

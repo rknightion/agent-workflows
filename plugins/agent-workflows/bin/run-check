@@ -1,4 +1,5 @@
 #!/bin/sh
+# fmt: off
 ''''unset py u found
 ok() {
   case "$1" in
@@ -47,34 +48,17 @@ case "${u-}" in
 esac
 echo "${0##*/}: needs Python 3.15 or newer and found none. Install it with 'brew install python@3.15', or install uv (https://docs.astral.sh/uv/) and run this again." >&2
 exit 2 # '''
+# fmt: on
 # The block above is a shell launcher that is also a Python string: sh starts the tool on Python 3.15 before
 # Python parses the file, and Python reads the block as a string and ignores it. Keep it identical in every
 # bin/ Python tool and self-contained: no import and no sibling file. uv only resolves an interpreter, from /
 # with the environment and config cleared, and the tool then runs the path it gave back. Neither uv nor PATH
 # is allowed to reach into the caller's directory (a repository's .venv, or a ./python3.15 through a relative
 # or empty PATH element would run that repository's own files): PATH is walked by hand, absolute entries only.
-__doc__ = """run-check: the three things a run must not get wrong, checked from git and gh with no state.
-
-  run-check land  --repo <dir> --pr <n> --head <sha> [--signed-off "<who and why>"]
-  run-check reap  --run <run folder> [--apply]      (or --root <dir>, or --repo <dir>... --prefix P)
-  run-check close --run <run folder> [--prefix P] [--repo <dir>]... [--root <dir>]
-
---run names the run folder, <checkout>/codex/run-<YYYYMMDD>-<n>: the checkout holding it is always
-one of the run's repositories (--repo adds others) and --prefix defaults to the folder's name, the
-run's branch prefix.
-
-A run's worktrees are the linked worktrees of each --repo whose branch is the prefix or under
-<prefix>/, wherever they live, plus every linked worktree under --root (the folder holding the lane
-worktrees). --prefix matches whole branch path segments: run-20261123-1 never matches
-run-20261123-10/x.
-
-land exits 0 clear, 3 refused (hits one per line), 4 not ready, 2 usage or tool error. It never
-merges. reap lists the run's worktrees whose pull request merged; with --apply it removes them and
-their local branches. close exits 0 only when no worktree of the run is left and every unmerged
-branch under the prefix is an open draft pull request or has a patch under <run>/patches/;
-otherwise 3. close refuses to run without a prefix: it would judge every local branch.
-"""
+__doc__ = """run-check: check a pull request, worktrees or a run folder."""
 import argparse
+from collections import Counter
+from datetime import UTC, date, datetime, timedelta
 import fnmatch
 import json
 import os
@@ -83,136 +67,204 @@ import subprocess
 import sys
 
 if sys.version_info < (3, 15):
-    print(f'run-check: needs Python 3.15 or newer, found {sys.version.split()[0]}. '
-          "Install it with 'brew install python@3.15' or 'uv python install 3.15' and run this again.",
-          file=sys.stderr)
+    print(
+        f"run-check: needs Python 3.15 or newer, found {sys.version.split()[0]}. "
+        "Install it with 'brew install python@3.15' or 'uv python install 3.15' and run this again.",
+        file=sys.stderr,
+    )
     sys.exit(2)
 
 CLEAR, ERROR, REFUSED, NOT_READY = 0, 2, 3, 4
-HANDBACK = {'return.md', 'PR.md', 'candidate.patch'}
+HANDBACK = {"return.md", "PR.md", "candidate.patch"}
 # Ignored directories reap may delete with a worktree: regenerable caches.
-REGEN = {'node_modules', '.terraform', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+REGEN = {"node_modules", ".terraform", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 
-TEST_FILE = re.compile(r'(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$'
-                       r'|\.(test|spec)\.[cm]?[jt]sx?$')
+TEST_FILE = re.compile(
+    r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$"
+    r"|\.(test|spec)\.[cm]?[jt]sx?$"
+)
 SKIP_MARKERS = [
-    (('.py',), re.compile(r'pytest\.mark\.(skip|skipif|xfail)\b|pytest\.(skip|xfail)\(|unittest\.skip|\.skipTest\(')),
-    (('.go',), re.compile(r'\b[tb]\.Skip(f|Now)?\(')),
-    (('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts'),
-     re.compile(r'\b(it|test|describe)\.skip\b|\bx(it|test|describe)\s*\(')),
-    (('.rs',), re.compile(r'#\[ignore\b')),
+    (
+        (".py",),
+        re.compile(
+            r"pytest\.mark\.(skip|skipif|xfail)\b|pytest\.(skip|xfail)\(|unittest\.skip|\.skipTest\("
+        ),
+    ),
+    ((".go",), re.compile(r"\b[tb]\.Skip(f|Now)?\(")),
+    (
+        (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"),
+        re.compile(r"\b(it|test|describe)\.skip\b|\bx(it|test|describe)\s*\("),
+    ),
+    ((".rs",), re.compile(r"#\[ignore\b")),
 ]
-SNAPSHOT = re.compile(r'snapshot|golden|baseline|\.snap$', re.I)
-ALLOWLIST = re.compile(r'allow[-_.]?list|whitelist|safe[-_]?list', re.I)
+SNAPSHOT = re.compile(r"snapshot|golden|baseline|\.snap$", re.I)
+ALLOWLIST = re.compile(r"allow[-_.]?list|whitelist|safe[-_]?list", re.I)
 
 
 class Fail(Exception):
-    """A usage or tool error: exit 2."""
+    """A coded refusal, including usage and tool errors."""
+
+    def __init__(self, text, code="tool-error", status=ERROR):
+        super().__init__(text)
+        self.code, self.status = code, status
 
 
-def run(cmd, cwd=None, check=True):
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Fail(message, "usage")
+
+
+def run(cmd, cwd=None, check=True, input_text=None):
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
-    except OSError as e:
-        raise Fail(f'{cmd[0]}: {e}')
+        r = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            input=input_text,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(f"{cmd[0]}: {e}")
     if check and r.returncode != 0:
-        raise Fail(f'{" ".join(cmd[:3])} failed: {(r.stderr or r.stdout).strip()[:300]}')
+        raise Fail(f"{' '.join(cmd[:3])} failed: {(r.stderr or r.stdout).strip()[:300]}")
     return r
 
 
 def git(cwd, *args, check=True):
-    return run(['git', '-C', str(cwd), *args], check=check)
+    return run(["git", "-C", str(cwd), *args], check=check)
 
 
 def gh_json(cwd, *args):
-    out = run(['gh', *args], cwd=cwd).stdout
+    out = run(["gh", *args], cwd=cwd).stdout
     try:
         return json.loads(out)
     except ValueError:
-        raise Fail(f'gh {" ".join(args[:2])} returned invalid JSON')
+        raise Fail(f"gh {' '.join(args[:2])} returned invalid JSON")
+
+
+def gh_pages(cwd, endpoint):
+    pages = gh_json(cwd, "api", endpoint, "--paginate", "--slurp", "--hostname", "github.com")
+    if not isinstance(pages, list) or any(not isinstance(p, list) for p in pages):
+        raise Fail(f"gh api {endpoint} did not return arrays of rows")
+    return [row for page in pages for row in page]
 
 
 def loop_keys(repo):
     """The key: value lines of LOOP.md at the tip of origin's default branch, freshly fetched.
 
     Never the checkout: a pull request branch checked out there could unguard itself."""
-    m = re.search(r'^ref: refs/heads/(\S+)\tHEAD$', git(repo, 'ls-remote', '--symref', 'origin', 'HEAD').stdout, re.M)
+    m = re.search(
+        r"^ref: refs/heads/(\S+)\tHEAD$",
+        git(repo, "ls-remote", "--symref", "origin", "HEAD").stdout,
+        re.M,
+    )
     if not m:
         raise Fail("cannot read origin's default branch")
-    ref = f'refs/remotes/origin/{m.group(1)}'
-    git(repo, 'fetch', '-q', 'origin', f'+refs/heads/{m.group(1)}:{ref}')
-    shown = git(repo, 'show', f'{ref}:LOOP.md', check=False)
+    ref = f"refs/remotes/origin/{m.group(1)}"
+    git(repo, "fetch", "-q", "origin", f"+refs/heads/{m.group(1)}:{ref}")
+    shown = git(repo, "show", f"{ref}:LOOP.md", check=False)
     keys = {}
-    for line in (shown.stdout if shown.returncode == 0 else '').splitlines():
-        m = re.match(r'^([a-z][a-z0-9-]*):\s*(.*)$', line.strip())
+    for line in (shown.stdout if shown.returncode == 0 else "").splitlines():
+        m = re.match(r"^([a-z][a-z0-9-]*):\s*(.*)$", line.strip())
         if m:
             keys.setdefault(m.group(1), m.group(2).strip())
     return keys
 
 
 def globs(value):
-    items = [g.strip() for g in (value or '').split(',') if g.strip()]
-    return [] if items in ([], ['none']) else items
+    items = [g.strip() for g in (value or "").split(",") if g.strip()]
+    return [] if items in ([], ["none"]) else items
 
 
 def guarded(path, patterns):
-    return any(fnmatch.fnmatchcase(path, g) or ('/' not in g and fnmatch.fnmatchcase(os.path.basename(path), g))
-               for g in patterns)
+    return any(
+        fnmatch.fnmatchcase(path, g)
+        or ("/" not in g and fnmatch.fnmatchcase(os.path.basename(path), g))
+        for g in patterns
+    )
+
+
+def diff_path(text):
+    """Decode Git's double-quoted path syntax (including octal UTF-8 bytes)."""
+    if not text.startswith('"') or not text.endswith('"'):
+        return text
+    escapes = dict(zip(b'abfnrtv\\"', b'\a\b\f\n\r\t\v\\"', strict=True))
+    raw = re.sub(
+        rb"\\([0-7]{3}|.)",
+        lambda m: bytes([int(m[1], 8) if len(m[1]) == 3 else escapes.get(m[1][0], m[1][0])]),
+        text[1:-1].encode("utf-8", errors="surrogateescape"),
+    )
+    return raw.decode("utf-8", errors="surrogateescape")
 
 
 def parse_diff(text):
     """Per file of a unified diff: its paths, the old and new path (None for the side that does not exist),
     whether deleted, and its added and removed lines."""
-    files, cur = [], None
-    for line in text.splitlines():
-        if line.startswith('diff --git '):
-            body = line[len('diff --git '):].replace('"', '')
-            same = body[2:2 + (len(body) - 5) // 2]
-            cur = {'paths': {same} if body == f'a/{same} b/{same}' else set(),
-                   'old': same if body == f'a/{same} b/{same}' else None,
-                   'new': same if body == f'a/{same} b/{same}' else None,
-                   'deleted': False, 'added': [], 'removed': []}
+    files, cur, hunk = [], None, False
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            body = line[len("diff --git ") :]
+            mid = len(body) // 2
+            left, right = diff_path(body[:mid]), diff_path(body[mid + 1 :])
+            same = left[2:] if left.startswith("a/") and right == "b/" + left[2:] else None
+            cur = {
+                "paths": {same} if same is not None else set(),
+                "old": same,
+                "new": same,
+                "deleted": False,
+                "added": [],
+                "removed": [],
+            }
             files.append(cur)
+            hunk = False
         elif cur is None:
             continue
-        elif line.startswith('deleted file mode'):
-            cur['deleted'] = True
-        elif line.startswith(('rename from ', 'rename to ')):
-            cur['paths'].add(line.split(' ', 2)[2])
-            cur['old' if line.startswith('rename from ') else 'new'] = line.split(' ', 2)[2]
-        elif line.startswith(('--- a/', '+++ b/')):
-            cur['paths'].add(line[6:].replace('"', ''))
-            side = 'old' if line.startswith('--- ') else 'new'
-            cur[side] = cur[side] or line[6:].replace('"', '')
-        elif line.startswith('+') and not line.startswith('+++ '):
-            cur['added'].append(line[1:])
-        elif line.startswith('-') and not line.startswith('--- '):
-            cur['removed'].append(line[1:])
+        elif line.startswith("@@ "):
+            hunk = True
+        elif hunk:
+            if line.startswith("+"):
+                cur["added"].append(line[1:])
+            elif line.startswith("-"):
+                cur["removed"].append(line[1:])
+        elif line.startswith("deleted file mode"):
+            cur["deleted"] = True
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            _, side, path = line.split(" ", 2)
+            path = diff_path(path)
+            cur["paths"].add(path)
+            cur["old" if side == "from" else "new"] = path
+        elif line.startswith(("--- ", "+++ ")):
+            path = diff_path(line[4:].removesuffix("\t"))
+            if path.startswith(("a/", "b/")):
+                cur["paths"].add(path[2:])
+                cur["old" if line.startswith("--- ") else "new"] = path[2:]
     return files
 
 
 def refusals(diff_text, guard_globs):
     hits = []
     for f in parse_diff(diff_text):
-        for path in sorted(f['paths']):
+        for path in sorted(f["paths"]):
             if guarded(path, guard_globs):
-                hits.append(f'guarded-path: {path}')
+                hits.append(f"guarded-path: {path}")
             if SNAPSHOT.search(path):
-                hits.append(f'snapshot-or-baseline: {path}')
+                hits.append(f"snapshot-or-baseline: {path}")
             if ALLOWLIST.search(os.path.basename(path)):
-                hits.append(f'allowlist: {path}')
-            if f['deleted'] and TEST_FILE.search(path):
-                hits.append(f'test-deleted: {path}')
+                hits.append(f"allowlist: {path}")
+            if f["deleted"] and TEST_FILE.search(path):
+                hits.append(f"test-deleted: {path}")
             for exts, marker in SKIP_MARKERS:
-                if path.endswith(exts) and not f['deleted']:
-                    new = sum(bool(marker.search(l)) for l in f['added'])
-                    old = sum(bool(marker.search(l)) for l in f['removed'])
+                if path.endswith(exts) and not f["deleted"]:
+                    new = sum(bool(marker.search(l)) for l in f["added"])
+                    old = sum(bool(marker.search(l)) for l in f["removed"])
                     if new > old:
-                        hits.append(f'test-skipped: {path} ({new - old} new skip marker(s))')
+                        hits.append(f"test-skipped: {path} ({new - old} new skip marker(s))")
         # A rename arrives as a rename, not a deletion: out of test discovery it still removes the test.
-        old, new = f['old'], f['new']
+        old, new = f["old"], f["new"]
         if old and new and old != new and TEST_FILE.search(old) and not TEST_FILE.search(new):
-            hits.append(f'test-deleted: {old} (renamed out of test discovery to {new})')
+            hits.append(f"test-deleted: {old} (renamed out of test discovery to {new})")
     return list(dict.fromkeys(hits))
 
 
@@ -220,77 +272,196 @@ def pr_checks(repo, pr, required):
     """Check rows, whatever they say: land classifies them. gh exits 8 while checks are pending and 1
     when one failed (releases that apply those codes with --json too); either is a reading, not an
     error, when the rows came back as JSON."""
-    r = run(['gh', 'pr', 'checks', str(pr), '--json', 'name,state,bucket'] + (['--required'] if required else []),
-            cwd=repo, check=False)
+    r = run(
+        ["gh", "pr", "checks", str(pr), "--json", "name,state,bucket"]
+        + (["--required"] if required else []),
+        cwd=repo,
+        check=False,
+    )
     if r.returncode in (0, 1, 8):
         try:
             rows = json.loads(r.stdout)
         except ValueError:
             rows = None
-        if isinstance(rows, list):
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
             return rows
-    if r.returncode != 0 and ('no required checks reported' in r.stderr or 'no checks reported' in r.stderr):
+    if r.returncode != 0 and (
+        "no required checks reported" in r.stderr or "no checks reported" in r.stderr
+    ):
         return []
     if r.returncode != 0:
-        raise Fail(f'gh pr checks failed: {(r.stderr or r.stdout).strip()[:300]}')
-    raise Fail('gh pr checks returned invalid JSON')
+        raise Fail(f"gh pr checks failed: {(r.stderr or r.stdout).strip()[:300]}")
+    raise Fail("gh pr checks returned invalid JSON")
+
+
+def gate_rows(repo, pr, named):
+    """The checks the landing gate waits on: the ruleset's required checks plus those LOOP.md ci-required names."""
+    required = pr_checks(repo, pr, True)
+    return required + (
+        [c for c in pr_checks(repo, pr, False) if c.get("name") in named and c not in required]
+        if named
+        else []
+    )
+
+
+SHA = re.compile(r"[0-9a-f]{40}")
+SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def oversized_diff(repo, number, pr):
+    """Reconstruct GitHub's three-dot PR diff, never using a moving branch or the working tree."""
+    base, head = pr.get("baseRefOid"), pr["headRefOid"]
+    url = re.fullmatch(
+        r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)", pr.get("url") or ""
+    )
+    try:
+        if not isinstance(base, str) or not SHA.fullmatch(base) or not url or int(url[2]) != number:
+            raise Fail("missing exact base SHA or GitHub pull request identity")
+        for sha in dict.fromkeys((base, head)):
+            if git(
+                repo, "--no-replace-objects", "cat-file", "-e", f"{sha}^{{commit}}", check=False
+            ).returncode:
+                git(repo, "fetch", "--no-tags", "origin", sha)
+            if git(repo, "--no-replace-objects", "cat-file", "-t", sha).stdout.strip() != "commit":
+                raise Fail(f"{sha} is not a commit")
+        # If the base advanced, its new changes are not the PR. Refuse ambiguous histories rather than
+        # guessing which merge base GitHub used. A shallow boundary cannot prove that base either.
+        if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+            raise Fail("a shallow checkout cannot prove the merge base")
+        bases = git(
+            repo, "--no-replace-objects", "merge-base", "--all", base, head
+        ).stdout.splitlines()
+        if len(bases) != 1:
+            raise Fail("no unique merge base for the exact base and head")
+        rows = gh_pages(repo, f"repos/{url[1]}/pulls/{number}/files?per_page=100")
+        if pr.get("changedFiles") != len(rows):
+            raise Fail("REST file list does not match the pull request file count")
+        expected = []
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("filename"), str)
+                or not row["filename"]
+            ):
+                raise Fail("invalid REST filename")
+            names = {row["filename"]}
+            if row.get("status") in ("renamed", "copied"):
+                old = row.get("previous_filename")
+                if not isinstance(old, str) or not old or old in names:
+                    raise Fail("missing distinct previous filename in REST file list")
+                names.add(old)
+            expected.append(frozenset(names))
+        patch = git(
+            repo,
+            "--no-replace-objects",
+            "diff",
+            "--patch",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--word-diff=none",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "--submodule=short",
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+            "--output-indicator-context= ",
+            "--find-renames=50%",
+            "-l0",
+            bases[0],
+            head,
+            "--",
+        ).stdout
+        if Counter(frozenset(f["paths"]) for f in parse_diff(patch)) != Counter(expected):
+            raise Fail("local diff path sets do not match the paginated REST file list")
+        return patch
+    except Fail as e:
+        raise Fail(f"HTTP 406; cannot verify the local diff: {e}", "diff-too-large", REFUSED) from e
 
 
 def land(a):
     repo = os.path.abspath(a.repo)
-    view = lambda: gh_json(repo, 'pr', 'view', str(a.pr), '--json', 'headRefOid,state')
+
+    def view():
+        row = gh_json(
+            repo, "pr", "view", str(a.pr), "--json", "headRefOid,baseRefOid,state,changedFiles,url"
+        )
+        if not isinstance(row, dict) or not isinstance(row.get("state"), str):
+            raise Fail("gh pr view did not return a pull request")
+        return row
+
     pr = view()
-    if pr.get('state') != 'OPEN':
-        print(f'not ready: pull request #{a.pr} is {pr.get("state")}')
-        return NOT_READY
-    if pr.get('headRefOid') != a.head:
-        print(f'not ready: head is {pr.get("headRefOid")}, not {a.head}')
-        return NOT_READY
+    if pr.get("state") != "OPEN":
+        raise Fail(f"pull request #{a.pr} is {pr.get('state')}", "pr-not-open", NOT_READY)
+    if pr.get("headRefOid") != a.head:
+        raise Fail(
+            f"not ready: head is {pr.get('headRefOid')}, not {a.head}", "head-mismatch", NOT_READY
+        )
     keys = loop_keys(repo)
-    hits = refusals(run(['gh', 'pr', 'diff', str(a.pr), '--color', 'never'], cwd=repo).stdout,
-                    globs(keys.get('guarded-paths')))
-    waiting, seen, named = [], set(), globs(keys.get('ci-required'))
-    required = pr_checks(repo, a.pr, True)
-    for c in required + [c for c in pr_checks(repo, a.pr, False) if c.get('name') in named and c not in required]:
-        seen.add(c.get('name'))
-        if c.get('bucket') not in ('pass', 'skipping'):
-            waiting.append(f'check {c.get("name")}: {c.get("bucket")} ({c.get("state")})')
+    gate = keys.get("local-gate")
+    if gate not in (None, "", "none") and a.local_checked != f"{a.head}:{gate}":
+        raise Fail(
+            "run the current LOOP.md local-gate on this head; attest --local-checked HEAD:GATE",
+            "local-gate-unverified",
+            REFUSED,
+        )
+    result = run(["gh", "pr", "diff", str(a.pr), "--color", "never"], cwd=repo, check=False)
+    fallback = result.returncode != 0 and re.search(r"\(HTTP 406\)\s*$", result.stderr)
+    if result.returncode and not fallback:
+        raise Fail(f"gh pr diff failed: {(result.stderr or result.stdout).strip()[:300]}")
+    patch = oversized_diff(repo, a.pr, pr) if fallback else result.stdout
+    hits = refusals(patch, globs(keys.get("guarded-paths")))
+    waiting, seen, named = [], set(), globs(keys.get("ci-required"))
+    for c in gate_rows(repo, a.pr, named):
+        seen.add(c.get("name"))
+        if c.get("bucket") not in ("pass", "skipping"):
+            waiting.append(f"check {c.get('name')}: {c.get('bucket')} ({c.get('state')})")
     for name in named:
         if name not in seen:
-            waiting.append(f'check {name}: not reported (named by LOOP.md ci-required)')
-    if view().get('headRefOid') != a.head:
-        print('not ready: the head moved while checking')
-        return NOT_READY
-    for h in hits:
-        print(h)
+            waiting.append(f"check {name}: not reported (named by LOOP.md ci-required)")
+    latest = view()
+    if latest.get("headRefOid") != a.head:
+        raise Fail("the head moved while checking", "head-mismatch", NOT_READY)
+    if latest.get("state") != "OPEN":
+        raise Fail(f"pull request #{a.pr} is {latest.get('state')}", "pr-not-open", NOT_READY)
+    if fallback and latest.get("baseRefOid") != pr["baseRefOid"]:
+        raise Fail("the base moved while checking the local diff", "base-mismatch", NOT_READY)
+    a.lines.extend(hits)
     if hits and a.signed_off:
-        print(f'signed off: {a.signed_off}')
-    for w in waiting:
-        print(f'not ready: {w}')
-    if hits and not a.signed_off:
-        print(f'refused: {len(hits)} hit(s); a merge needs --signed-off')
-        return REFUSED
+        a.lines.append(f"signed off: {a.signed_off}")
+    needs_signoff = hits and not a.signed_off
+    a.lines.extend(f"not ready: {w}" for w in (waiting if needs_signoff else waiting[1:]))
+    if needs_signoff:
+        raise Fail(f"{len(hits)} hit(s); a merge needs --signed-off", "needs-signed-off", REFUSED)
     if waiting:
-        return NOT_READY
-    print(f'clear: #{a.pr} at {a.head}')
-    return CLEAR
+        raise Fail(f"not ready: {waiting[0]}", "checks-not-ready", NOT_READY)
+    a.lines.append(f"clear: #{a.pr} at {a.head}")
 
 
 def on_run(branch, prefix):
     """Whether branch is the run prefix or a branch under it, matched on whole path segments."""
-    p = prefix.rstrip('/')
-    return bool(p) and (branch == p or branch.startswith(p + '/'))
+    p = prefix.rstrip("/")
+    return bool(p) and (branch == p or branch.startswith(p + "/"))
 
 
 def run_worktrees(root, repos, prefix):
     """The run's linked worktrees: those under root, and those of each repo on a prefix branch."""
     found = set(worktrees(root)) if root else set()
     for repo in repos if prefix else []:
-        entries = git(repo, 'worktree', 'list', '--porcelain').stdout.split('\n\n')
+        entries = git(repo, "worktree", "list", "--porcelain").stdout.split("\n\n")
         for entry in entries[1:]:  # the first entry is the main checkout
-            path = next((l[9:] for l in entry.splitlines() if l.startswith('worktree ')), '')
-            branch = next((l[len('branch refs/heads/'):] for l in entry.splitlines()
-                           if l.startswith('branch refs/heads/')), '')
+            path = next((l[9:] for l in entry.splitlines() if l.startswith("worktree ")), "")
+            branch = next(
+                (
+                    l[len("branch refs/heads/") :]
+                    for l in entry.splitlines()
+                    if l.startswith("branch refs/heads/")
+                ),
+                "",
+            )
             if path and os.path.isdir(path) and on_run(branch, prefix):
                 found.add(os.path.realpath(path))
     return sorted(found)
@@ -300,46 +471,112 @@ def worktrees(root):
     """Linked git worktrees at or under root (never a main checkout or a submodule)."""
     root, found = os.path.realpath(root), {}
     if not os.path.isdir(root):
-        raise Fail(f'no such directory: {root}')
+        raise Fail(f"no such directory: {root}")
 
     def consider(path):
-        r = git(path, 'rev-parse', '--absolute-git-dir', '--git-common-dir', check=False)
+        r = git(path, "rev-parse", "--absolute-git-dir", "--git-common-dir", check=False)
         if r.returncode == 0:
-            gd, common = r.stdout.split('\n')[:2]
+            gd, common = r.stdout.split("\n")[:2]
             if os.path.realpath(gd) != os.path.realpath(os.path.join(path, common)):
                 found[os.path.realpath(path)] = True
             return True
         return False
 
     for dirpath, dirs, files in os.walk(root):
-        if '.git' in files:
+        if ".git" in files:
             consider(dirpath)
             dirs[:] = []
-        elif '.git' in dirs:
-            for line in git(dirpath, 'worktree', 'list', '--porcelain', check=False).stdout.splitlines():
-                p = os.path.realpath(line[9:]) if line.startswith('worktree ') else ''
-                if p and (p + '/').startswith(root + '/') and os.path.isdir(p):
+        elif ".git" in dirs:
+            for line in git(
+                dirpath, "worktree", "list", "--porcelain", check=False
+            ).stdout.splitlines():
+                p = os.path.realpath(line[9:]) if line.startswith("worktree ") else ""
+                if p and (p + "/").startswith(root + "/") and os.path.isdir(p):
                     consider(p)
             dirs[:] = []
     return sorted(found)
 
 
-def pr_for(cwd, branch):
-    """The newest pull request from this repository whose head is branch, or None.
+CLEANUP_PR_FIELDS = "number,state,isDraft,headRefOid,headRefName,isCrossRepository,url,body"
 
-    gh matches --head by name alone, so a fork's pull request from its own branch of that name is dropped."""
-    prs = gh_json(cwd, 'pr', 'list', '--head', branch, '--state', 'all', '--limit', '20',
-                  '--json', 'number,state,isDraft,headRefOid,headRefName,isCrossRepository')
-    prs = [p for p in prs if p.get('headRefName', branch) == branch and not p.get('isCrossRepository')]
-    return max(prs, key=lambda p: p['number']) if prs else None
+
+def cleanup_ownership(run_dir, prefix):
+    """Same ownership proof as run-drive. Never trust a legacy prefix-only adoption."""
+    status, identity = {}, ""
+    if run_dir:
+        try:
+            with open(os.path.join(run_dir, "state.json"), encoding="utf-8") as stream:
+                state = json.load(stream)
+            value = state.get("run_id", "")
+            identity = (
+                value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) else ""
+            )
+            status = {
+                e["url"].casefold(): e.get("status")
+                for e in state["prs"].values()
+                if not e.get("adopted")
+                or e.get("ownership") == "explicit"
+                or (identity and e.get("ownership") == identity)
+            }
+        except FileNotFoundError:
+            status = None  # no ledger consistency check until one exists
+        except (ValueError, AttributeError, KeyError, TypeError) as err:
+            raise Fail("state.json is not a readable ledger", "invalid-state", REFUSED) from err
+
+    def owns(p):
+        if p.get("isCrossRepository"):
+            return False
+        if not run_dir:
+            return True  # explicit standalone cleanup, without a run ledger
+        if (p.get("url") or "").casefold() in (status or {}):
+            return True
+        marks = [
+            line
+            for line in (p.get("body") or "").splitlines()
+            if line.startswith("<!-- run-drive-owner:")
+        ]
+        return (
+            bool(identity)
+            and on_run(p.get("headRefName", ""), prefix)
+            and marks == [f"<!-- run-drive-owner: {identity} -->"]
+        )
+
+    return owns, status
+
+
+def pr_for(cwd, branch, owns):
+    """Use the newest same-repository PR, but do not fall back to an older one if it is unowned."""
+    prs = gh_json(
+        cwd,
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "all",
+        "--limit",
+        "20",
+        "--json",
+        CLEANUP_PR_FIELDS,
+    )
+    latest = max(
+        (
+            p
+            for p in prs
+            if p.get("headRefName", branch) == branch and not p.get("isCrossRepository")
+        ),
+        key=lambda p: p["number"],
+        default=None,
+    )
+    return latest if latest and owns(latest) else None
 
 
 def run_prefix(a):
     """The run's branch prefix: --prefix, else the --run folder's name when it is run-<YYYYMMDD>-<n>."""
     if a.prefix is not None:
         return a.prefix
-    name = os.path.basename(os.path.abspath(a.run)) if a.run else ''
-    return name if re.fullmatch(r'run-\d{8}-\d+', name) else ''
+    name = os.path.basename(os.path.abspath(a.run)) if a.run else ""
+    return name if re.fullmatch(r"run-\d{8}-\d+", name) else ""
 
 
 def run_repos(a):
@@ -348,7 +585,7 @@ def run_repos(a):
     repos = [os.path.abspath(r) for r in a.repo or []]
     if not a.run:
         return repos
-    own = git(os.path.abspath(a.run), 'rev-parse', '--show-toplevel', check=not repos)
+    own = git(os.path.abspath(a.run), "rev-parse", "--show-toplevel", check=not repos)
     if own.returncode == 0 and common_dir(own.stdout.strip()) not in {common_dir(r) for r in repos}:
         repos.append(own.stdout.strip())
     return repos
@@ -356,19 +593,28 @@ def run_repos(a):
 
 def common_dir(path):
     """The git directory a checkout and its linked worktrees share, so one repository counts once."""
-    r = git(path, 'rev-parse', '--git-common-dir', check=False)
-    return os.path.realpath(os.path.join(path, r.stdout.strip())) if r.returncode == 0 else os.path.realpath(path)
+    r = git(path, "rev-parse", "--git-common-dir", check=False)
+    return (
+        os.path.realpath(os.path.join(path, r.stdout.strip()))
+        if r.returncode == 0
+        else os.path.realpath(path)
+    )
 
 
 def default_branches(cwd):
     """The names reap never removes: origin's default branch, read live if no local ref records it, and main, master."""
-    names = {'main', 'master'}
-    local = git(cwd, 'symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD', check=False).stdout.strip()
+    names = {"main", "master"}
+    local = git(
+        cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", check=False
+    ).stdout.strip()
     if local:
-        names.add(local.split('/', 1)[-1])
+        names.add(local.split("/", 1)[-1])
     else:
-        m = re.search(r'^ref: refs/heads/(\S+)\tHEAD$',
-                      git(cwd, 'ls-remote', '--symref', 'origin', 'HEAD', check=False).stdout, re.M)
+        m = re.search(
+            r"^ref: refs/heads/(\S+)\tHEAD$",
+            git(cwd, "ls-remote", "--symref", "origin", "HEAD", check=False).stdout,
+            re.M,
+        )
         if m:
             names.add(m.group(1))
     return names
@@ -376,140 +622,757 @@ def default_branches(cwd):
 
 def reap(a):
     prefix = run_prefix(a)
-    repos = run_repos(a) if prefix.strip('/') else []
+    repos = run_repos(a) if prefix.strip("/") else []
     if not a.root and not repos:
-        raise Fail('reap needs --run <run folder>, --root, or --repo with --prefix')
+        raise Fail("reap needs --run <run folder>, --root, or --repo with --prefix", "usage")
+    refs, trees, findings = retained_evidence(a.run) if a.run else (set(), set(), [])
+    if findings:
+        a.lines.extend(findings)
+        raise Fail("cannot determine which evidence to keep", "retention-invalid", REFUSED)
+    owns, _ = cleanup_ownership(a.run, prefix)
     for wt in run_worktrees(a.root, repos, prefix):
-        branch = git(wt, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.strip()
-        if branch == 'HEAD':
-            print(f'kept {wt}: detached HEAD, no branch to look up')
+        branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if wt in trees or (refs and (common_dir(wt), branch) in refs):
+            a.lines.append(f"kept {wt} ({branch}): retained evidence")
+            continue
+        if branch == "HEAD":
+            a.lines.append(f"kept {wt}: detached HEAD, no branch to look up")
             continue
         if branch in default_branches(wt):
-            print(f'kept {wt} ({branch}): the default branch is never reaped')
+            a.lines.append(f"kept {wt} ({branch}): the default branch is never reaped")
             continue
-        status = git(wt, 'status', '--porcelain', '--untracked-files=all', '--ignored').stdout.splitlines()
-        dirty = [l[3:] for l in status if not l.startswith(('??', '!!'))]
-        stray = [l[3:] for l in status if l.startswith('??') and l[3:] not in HANDBACK]
-        stray += [l[3:] for l in status if l.startswith('!!') and not REGEN & set(l[3:].rstrip('/').split('/'))]
-        pr = pr_for(wt, branch)
-        tip = git(wt, 'rev-parse', 'HEAD').stdout.strip()
-        if not pr or pr['state'] != 'MERGED':
-            state = f'pull request #{pr["number"]} {pr["state"].lower()}' if pr else 'no pull request'
-            print(f'kept {wt} ({branch}): {state}' + ('; uncommitted changes to tracked files' if dirty else ''))
+        status = git(
+            wt, "status", "--porcelain", "--untracked-files=all", "--ignored"
+        ).stdout.splitlines()
+        dirty = [l[3:] for l in status if not l.startswith(("??", "!!"))]
+        stray = [l[3:] for l in status if l.startswith("??") and l[3:] not in HANDBACK]
+        stray += [
+            l[3:]
+            for l in status
+            if l.startswith("!!") and not REGEN & set(l[3:].rstrip("/").split("/"))
+        ]
+        pr = pr_for(wt, branch, owns)
+        tip = git(wt, "rev-parse", "HEAD").stdout.strip()
+        if not pr or pr["state"] != "MERGED":
+            state = (
+                f"pull request #{pr['number']} {pr['state'].lower()}" if pr else "no pull request"
+            )
+            a.lines.append(
+                f"kept {wt} ({branch}): {state}"
+                + ("; uncommitted changes to tracked files" if dirty else "")
+            )
             continue
-        merged_head = pr.get('headRefOid', '')
-        if tip != merged_head and git(wt, 'merge-base', '--is-ancestor', tip, merged_head, check=False).returncode:
-            print(f'kept {wt} ({branch}): commits after the merged head of #{pr["number"]}')
+        merged_head = pr.get("headRefOid", "")
+        if (
+            tip != merged_head
+            and git(wt, "merge-base", "--is-ancestor", tip, merged_head, check=False).returncode
+        ):
+            a.lines.append(
+                f"kept {wt} ({branch}): commits after the merged head of #{pr['number']}"
+            )
             continue
         if dirty or stray:
-            print(f'kept {wt} ({branch}): #{pr["number"]} merged but files would be lost: '
-                  + ', '.join((dirty + stray)[:5]))
+            a.lines.append(
+                f"kept {wt} ({branch}): #{pr['number']} merged but files would be lost: "
+                + ", ".join((dirty + stray)[:5])
+            )
             continue
         if not a.apply:
-            print(f'would remove {wt} and branch {branch} (#{pr["number"]} merged)')
+            a.lines.append(f"would remove {wt} and branch {branch} (#{pr['number']} merged)")
             continue
-        common = os.path.realpath(os.path.join(wt, git(wt, 'rev-parse', '--git-common-dir').stdout.strip()))
-        git(common, 'worktree', 'remove', '--force', wt)
-        git(common, 'branch', '-D', branch)
-        print(f'removed {wt} and branch {branch} (#{pr["number"]} merged)')
-    return CLEAR
+        common = os.path.realpath(
+            os.path.join(wt, git(wt, "rev-parse", "--git-common-dir").stdout.strip())
+        )
+        git(common, "worktree", "remove", "--force", wt)
+        git(common, "branch", "-D", branch)
+        a.lines.append(f"removed {wt} and branch {branch} (#{pr['number']} merged)")
 
 
-RESUME_CAP, LOG_CAP = 12000, 65536
+RESUME_CAP, LOG_CAP = 12000, 65536  # LOG_CAP is for copied CI logs, not LOG.md.
+AUTHORITY_CAP, RUN_LOG_CAP = 32 * 1024, 256 * 1024
+RUN_FILES = {
+    "AUTHORITY.md",
+    "AUTHORITY-HISTORY.md",
+    "CLOSEOUT.md",
+    "COORDINATOR.md",
+    "COORDINATOR.log",
+    "COORDINATOR-LOG.md",
+    "FOLLOWUPS.md",
+    "LANE.md",
+    "LAUNCH.md",
+    "LOG.md",
+    "PARKED.md",
+    "PLAN.md",
+    "RESUME.md",
+    "UNATTENDED",
+    "coordinator.json",
+    "coordinator.json.lock",
+    "coordinator.stop",
+    "lanes.json",
+    "lane-history.json",
+    "lane-control.json",
+    "state.json",
+    "state.json.lock",
+    "status.json",
+    "sweep.json",
+}
+RUN_DIRS = {"patches", "scratch"}
 
 
-def run_folder_findings(run_dir):
-    """What keeps the run folder from staying small: sweep snapshots, a long RESUME.md, copied CI logs."""
+def run_folder_findings(run_dir, checkpoint=False):
+    """Existing close caps plus checkpoint diagnostics for the live run files and loose entries."""
     found = []
-    names = sorted(os.listdir(run_dir)) if os.path.isdir(run_dir) else []
-    snaps = [n for n in names if re.fullmatch(r'sweep-.*\.json', n)]
+    names = sorted(os.listdir(run_dir))
+    snaps = [n for n in names if re.fullmatch(r"sweep-.*\.json", n)]
     if snaps:
-        found.append(f'run folder: {len(snaps)} sweep-*.json snapshots; keep one rolling sweep.json')
-    for name, cap, fix in [('RESUME.md', RESUME_CAP, 'move history to LOG.md')] + [
-            (n, LOG_CAP, 'reference CI logs by run id') for n in names if n.endswith('.log')]:
-        size = os.path.getsize(os.path.join(run_dir, name)) if name in names else 0
-        if size > cap:
-            found.append(f'run folder: {name} is {size} bytes, over {cap}; {fix}')
+        found.append(
+            f"run folder: {len(snaps)} sweep-*.json snapshots; keep one rolling sweep.json"
+        )
+    caps = [
+        ("RESUME.md", RESUME_CAP, "move history to LOG.md"),
+        ("COORDINATOR.log", RUN_LOG_CAP, "archive older entries outside the active run folder"),
+    ]
+    caps += [
+        (n, LOG_CAP, "reference CI logs by run id")
+        for n in names
+        if n.endswith(".log") and n != "COORDINATOR.log"
+    ]
+    if checkpoint:
+        caps += [
+            ("AUTHORITY.md", AUTHORITY_CAP, "move superseded decisions to AUTHORITY-HISTORY.md"),
+            ("LOG.md", RUN_LOG_CAP, "roll history into LOG-<n>.md"),
+        ]
+    for name, cap, fix in caps:
+        path = os.path.join(run_dir, name)
+        if os.path.isfile(path) and (size := os.path.getsize(path)) > cap:
+            found.append(f"run folder: {name} is {size} bytes, over {cap}; {fix}")
+    if checkpoint:
+        for name in names:
+            path = os.path.join(run_dir, name)
+            if (name in RUN_DIRS and os.path.isdir(path)) or (
+                os.path.isfile(path)
+                and (
+                    name in RUN_FILES
+                    or name in snaps
+                    or re.fullmatch(r"(?:LOG-\d+|CLOSEOUT-[0-9TtZz:_.+-]+)\.md", name)
+                )
+            ):
+                continue
+            found.append(
+                f"run folder: loose top-level entry {name!r}; move disposable material out of the top level"
+            )
     return found
+
+
+def folder(a):
+    found = run_folder_findings(a.run, checkpoint=True)
+    a.lines.extend(found)
+    if found:
+        raise Fail(f"{len(found)} run folder finding(s)", "folder-findings", REFUSED)
+    a.lines.append("clear: run folder")
+
+
+def retained_evidence(run_dir):
+    """Only the current closeout can exempt a branch or worktree, and only until its stated UTC date."""
+    path = os.path.join(run_dir, "CLOSEOUT.md")
+    refs, trees, findings = set(), set(), []
+    if not os.path.isfile(path):
+        return refs, trees, findings
+    today = datetime.now(UTC).date()
+    active = False
+    with open(path, encoding="utf-8") as stream:
+        for number, raw in enumerate(stream, 1):
+            line = raw.strip()
+            if line.startswith(("## ", "# ")):
+                active = line == "## Retained evidence"
+                continue
+            if not active or not line or line == "- none":
+                continue
+            try:
+                kind, _, record = line.removeprefix("- ").partition(" ")
+                parts = [p.strip() for p in record.split("|", 3 if kind == "branch" else 2)]
+                checkout, expiry, reason = parts[0], parts[-2], parts[-1]
+                if (
+                    not line.startswith("- ")
+                    or kind not in ("branch", "worktree")
+                    or len(parts) != (4 if kind == "branch" else 3)
+                    or not os.path.isabs(checkout)
+                    or not reason
+                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry)
+                ):
+                    raise ValueError("expected kind, absolute path, expiry and reason")
+                expires = date.fromisoformat(expiry)
+                if expires > today + timedelta(days=14):
+                    raise ValueError("expiry is more than 14 days away")
+                if expires < today:
+                    continue
+                if kind == "worktree":
+                    trees.add(os.path.realpath(checkout))
+                elif parts[1]:
+                    refs.add((common_dir(checkout), parts[1]))
+                else:
+                    raise ValueError("missing branch name")
+            except (ValueError, IndexError) as e:
+                findings.append(f"CLOSEOUT.md:{number}: invalid retained evidence: {e}")
+    return refs, trees, findings
+
+
+def worktree_bytes(path):
+    """Logical bytes in a retained worktree, without following symlinks or counting its shared Git store."""
+
+    def onerror(error):
+        raise error
+
+    return sum(
+        os.lstat(os.path.join(root, name)).st_size
+        for root, _, files in os.walk(path, onerror=onerror)
+        for name in files
+        if name != ".git"
+    )
+
+
+def retained_tips(repo, names, local):
+    """Measure local refs, or pin an exact origin ref if the branch only survives there."""
+    tips = {}
+    for name in names:
+        ref = f"refs/heads/{name}"
+        if git(repo, "check-ref-format", ref, check=False).returncode:
+            raise Fail(f"invalid retained branch: {name!r}")
+        if name in local:
+            tips[name] = ref
+            continue
+        remote = git(repo, "ls-remote", "--exit-code", "--refs", "origin", ref, check=False)
+        if remote.returncode == 2:
+            continue
+        sha, _, actual = remote.stdout.strip().partition("\t")
+        if remote.returncode or actual != ref or not SHA.fullmatch(sha):
+            raise Fail(f"could not verify retained origin branch {ref}")
+        if git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            git(repo, "fetch", "--no-tags", "origin", sha)
+        tips[name] = sha
+    return tips
+
+
+def branch_bytes(repo, tips, origin_default):
+    """Logical bytes of Git objects unique to the retained refs relative to the default branch."""
+    default = next(
+        (
+            ref
+            for ref in (
+                f"refs/remotes/{origin_default}" if origin_default else "",
+                "refs/heads/main",
+                "refs/heads/master",
+            )
+            if ref and not git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode
+        ),
+        None,
+    )
+    objects = git(
+        repo,
+        "rev-list",
+        "--objects",
+        "--no-object-names",
+        *tips,
+        *(["--not", default] if default else []),
+        "--",
+    ).stdout
+    sizes = run(
+        ["git", "-C", repo, "cat-file", "--batch-check=%(objectsize)"], input_text=objects
+    ).stdout
+    if not all(row.isdecimal() for row in sizes.splitlines()):
+        raise Fail("cannot measure all objects in retained branches")
+    return sum(map(int, sizes.splitlines()))
+
+
+def ledger_findings(status, merged):
+    """Pull requests the run merged that its ledger does not record as merged."""
+    if status is None:
+        return []
+    out = []
+    for number, url in merged:
+        key = url.casefold()
+        if key not in status:
+            out.append(
+                f"state.json misses merged pull request #{number} ({url}); run run-drive sweep"
+            )
+        elif status[key] != "merged":
+            out.append(
+                f"state.json records merged pull request #{number} as {status[key]}; run run-drive sweep"
+            )
+    return out
+
+
+STATUS = {
+    "needs-triage",
+    "ready",
+    "queued",
+    "in-progress",
+    "blocked",
+    "blocked-upstream",
+    "needs-owner",
+}
+CLAIM_STATUS = {"queued", "in-progress"}
+CLAIM = re.compile(r"Claim: (queued|in-progress) by (\S+) at (\S+)")
+RELEASE = re.compile(r"Released: ([a-z-]+) by (\S+) at (\S+): .+")
+# Keep this origin and holder format in step with run-drive; the tools ship standalone.
+CLAIM_ORIGIN = re.compile(
+    r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/|"
+    r"ssh://git@ssh\.github\.com:443/)"
+    r"([a-z0-9](?:[a-z0-9-]*[a-z0-9])?/[a-z0-9_.-]+)/?",
+    re.ASCII | re.I,
+)
+
+
+def claim_origin(path):
+    # Read the checkout's raw fetch URL, not one rewritten for transport. NUL framing rejects
+    # multiple URLs and embedded newlines. Do not echo malformed URLs (they may contain credentials).
+    if any(key in os.environ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+        return None  # Git discovery may be redirected away from path.
+    try:
+        r = git(
+            path, "config", "--null", "--show-scope", "--get-all", "remote.origin.url", check=False
+        )
+    except (Fail, UnicodeError):
+        return None
+    scope, _, url = r.stdout.removesuffix("\0").partition("\0")
+    if r.returncode or scope not in ("local", "worktree") or not (m := CLAIM_ORIGIN.fullmatch(url)):
+        return None
+    slug = m[1].lower().removesuffix(".git")
+    return slug if slug.split("/")[1] not in ("", ".", "..") else None
+
+
+def tracker_repos(repos, extra):
+    slugs = [*extra, *(slug for repo in repos if (slug := claim_origin(repo)))]
+    return {slug.lower(): slug for slug in slugs}.values()
+
+
+def latest_claim(comments):
+    for comment in reversed(comments):
+        if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
+            continue
+        lines = (comment.get("body") or "").splitlines()
+        if not lines or not (event := CLAIM.fullmatch(lines[0]) or RELEASE.fullmatch(lines[0])):
+            continue
+        label, owner, at = event.groups()
+        try:
+            if datetime.fromisoformat(at).utcoffset() != timedelta():
+                continue
+        except ValueError:
+            continue
+        if event.re is RELEASE and label in STATUS:
+            return None
+        if event.re is CLAIM:
+            target = "blocked" if "Release on close: blocked" in lines[1:] else "ready"
+            return label, owner, target
+    return None
+
+
+# Keep the public session format and harness selection in step with run-drive.
+SESSION_UID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def public_session_uid():
+    value = os.environ.get("LOOP_PI_SESSION_ID")
+    if (
+        value is None
+        and os.environ.get("AGENT_HARNESS") in (None, "claude", "claude-code")
+        and not any(key in os.environ for key in ("LOOP_PI_RUN_DIR", "PI_SESSION_ID"))
+    ):
+        value = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not value or not SESSION_UID.fullmatch(value):
+        raise Fail("public issues require a canonical harness session UUID")
+    return value
+
+
+def public_session_history(path):
+    try:
+        with open(os.path.join(path, "state.json"), encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as err:
+        raise Fail("cannot read public claim session history") from err
+    uids = state.get("public_claim_sessions", []) if isinstance(state, dict) else None
+    if not isinstance(uids, list) or any(
+        not isinstance(uid, str) or not SESSION_UID.fullmatch(uid) for uid in uids
+    ):
+        raise Fail("invalid public claim session history in state.json")
+    return uids
+
+
+def claim_visibility(cwd, repo, expected=None):
+    try:
+        info = gh_json(cwd, "api", f"repos/{repo}", "--hostname", "github.com")
+    except (Fail, UnicodeError) as err:
+        raise Fail("cannot read destination repository visibility") from err
+    full_name = info.get("full_name") if isinstance(info, dict) else None
+    if (
+        not isinstance(full_name, str)
+        or not full_name.isascii()
+        or full_name.lower() != repo.lower()
+    ):
+        raise Fail("cannot verify destination repository identity for visibility check")
+    visibility = info.get("visibility")
+    if visibility not in ("private", "internal", "public"):
+        raise Fail("destination repository visibility is missing or unsupported")
+    if expected is not None and visibility != expected:
+        raise Fail("destination repository visibility changed")
+    return visibility
+
+
+def release_claims(a, repos):
+    path = os.path.realpath(a.run)
+    name = os.path.basename(path)
+    if not re.fullmatch(r"run-[0-9]{8}-[0-9]+", name):
+        a.lines.append(
+            "warning: claims not released; expected a run folder name of the form run-<YYYYMMDD>-<n>"
+        )
+        return []
+    if not (origin := claim_origin(path)):
+        a.lines.append(
+            "warning: claims not released; cannot establish a single GitHub origin for the run's checkout"
+        )
+        return []
+    qualified = f"{origin}:{name}"
+    failures = []
+    for slug in tracker_repos(repos, [origin, *a.tracker_repo]):
+        endpoint = f"repos/{slug}/issues"
+        numbers = set()
+        for label in sorted(CLAIM_STATUS):
+            try:
+                rows = gh_pages(a.run, f"{endpoint}?state=open&labels={label}&per_page=100")
+                numbers.update(r["number"] for r in rows if "pull_request" not in r)
+            except (Fail, KeyError, TypeError) as e:
+                a.lines.append(f"warning: could not list {slug} {label} issues: {e}")
+        if not numbers:
+            continue
+        try:
+            visibility = claim_visibility(a.run, slug)
+            owners = (
+                [public_session_uid(), *public_session_history(a.run)]
+                if visibility == "public"
+                else [qualified]
+            )
+        except Fail as e:
+            a.lines.append(f"warning: claims not released on {slug}: {e}")
+            continue
+        for n in sorted(numbers):
+            name, issue = f"{slug}#{n}", f"{endpoint}/{n}"
+            try:
+                claim = latest_claim(gh_pages(a.run, f"{issue}/comments?per_page=100"))
+                if not claim or claim[1] not in owners:
+                    continue
+                # For a resumed public claim, audit with the exact receipted UID proved by the comment.
+                label, owner, target = claim
+                current = gh_json(a.run, "api", issue, "--hostname", "github.com")
+                if current["state"] != "open" or "pull_request" in current:
+                    continue
+                statuses = {l["name"] for l in current["labels"]} & STATUS
+                if statuses != {label}:
+                    if label in statuses:
+                        a.lines.append(
+                            f"warning: {name} has conflicting status labels; left unchanged"
+                        )
+                    continue
+                claim_visibility(a.run, slug, visibility)
+            except (Fail, AttributeError, KeyError, TypeError) as e:
+                a.lines.append(f"warning: could not verify the claim on {name}: {e}")
+                continue
+            try:
+                run(
+                    [
+                        "gh",
+                        "issue",
+                        "edit",
+                        str(n),
+                        "-R",
+                        f"github.com/{slug}",
+                        "--add-label",
+                        target,
+                        "--remove-label",
+                        label,
+                    ],
+                    cwd=a.run,
+                )
+            except Fail as e:
+                failures.append(f"{name}: {e}")
+                continue
+            a.lines.append(f"released {name} to {target}")
+            now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+            try:
+                claim_visibility(a.run, slug, visibility)
+                run(
+                    [
+                        "gh",
+                        "api",
+                        f"{issue}/comments",
+                        "--hostname",
+                        "github.com",
+                        "--method",
+                        "POST",
+                        "-f",
+                        f"body=Released: {target} by {owner} at {now}: run closed",
+                    ],
+                    cwd=a.run,
+                )
+            except Fail as e:
+                a.lines.append(
+                    f"warning: partial release of {name}: label set to {target}, but could not post the comment: {e}"
+                )
+    return failures
 
 
 def close(a):
     a.prefix = run_prefix(a)
-    if not a.prefix.strip('/'):
-        raise Fail('close needs --prefix, or a --run folder named run-<YYYYMMDD>-<n>')
+    if not a.prefix.strip("/"):
+        raise Fail("close needs --prefix, or a --run folder named run-<YYYYMMDD>-<n>", "usage")
     run_dir, repos = os.path.abspath(a.run), run_repos(a)
-    merged, kept, blocking = [], [], [f'worktree left: {wt}' for wt in run_worktrees(a.root, repos, a.prefix)]
+    refs, trees, blocking = retained_evidence(run_dir)
+    owns, ledger = cleanup_ownership(run_dir, a.prefix)
+    merged, kept, landed, retained = [], [], [], []
+    retained_bytes = 0
+    for wt in run_worktrees(a.root, repos, a.prefix):
+        if wt in trees:
+            retained.append(f"worktree: {wt}")
+            retained_bytes += worktree_bytes(wt)
+        else:
+            blocking.append(f"worktree left: {wt}")
     for repo in repos:
         repo = os.path.abspath(repo)
-        default = git(repo, 'symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD', check=False).stdout.strip()
-        skip = {default.split('/', 1)[-1], 'main', 'master'}
-        local = [b for b in git(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/').stdout.split()
-                 if b not in skip and on_run(b, a.prefix)]
-        prs = {b: pr_for(repo, b) for b in local}
-        for p in gh_json(repo, 'pr', 'list', '--state', 'all', '--limit', '500',
-                         '--json', 'number,state,isDraft,headRefOid,headRefName,isCrossRepository'):
-            b = p.get('headRefName', '')
-            if not p.get('isCrossRepository') and on_run(b, a.prefix) and (b not in prs or not prs[b] or p['number'] > prs[b]['number']):
+        default = git(
+            repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", check=False
+        ).stdout.strip()
+        skip = {default.split("/", 1)[-1], "main", "master"}
+        local = [
+            b
+            for b in git(
+                repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/"
+            ).stdout.split()
+            if b not in skip and on_run(b, a.prefix)
+        ]
+        repo_id = common_dir(repo) if refs else None
+        named_refs = sorted(
+            b for key, b in refs if key == repo_id and b not in skip and on_run(b, a.prefix)
+        )
+        keep_refs = retained_tips(repo, named_refs, local)
+        if keep_refs:
+            retained_bytes += branch_bytes(repo, keep_refs.values(), default)
+            retained.extend(f"branch: {repo} {b}" for b in keep_refs)
+        blocking.extend(
+            f"retained branch missing: {repo} {b}" for b in named_refs if b not in keep_refs
+        )
+        prs = {b: pr_for(repo, b, owns) for b in local}
+        for p in gh_json(
+            repo, "pr", "list", "--state", "all", "--limit", "500", "--json", CLEANUP_PR_FIELDS
+        ):
+            b = p.get("headRefName", "")
+            if not b or not owns(p):
+                continue
+            if p["state"] == "MERGED":
+                landed.append((p["number"], p.get("url") or f"#{p['number']}"))
+            if not prs.get(b) or p["number"] > prs[b]["number"]:
                 prs[b] = p
         for b, pr in sorted(prs.items()):
             # <run>/patches/<repository folder name>/<branch, % and / percent-encoded>.patch: one name per branch.
-            patch = os.path.join(run_dir, 'patches', os.path.basename(repo),
-                                 b.replace('%', '%25').replace('/', '%2F') + '.patch')
-            tip = git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{b}', check=False).stdout.strip()
-            pr_head = (pr or {}).get('headRefOid') or ''
-            covered = not tip or tip == pr_head or (pr_head and not git(
-                repo, 'merge-base', '--is-ancestor', tip, pr_head, check=False).returncode)
-            kind = 'merged' if pr and pr['state'] == 'MERGED' else (
-                'draft' if pr and pr['state'] == 'OPEN' and pr.get('isDraft') else None)
-            if kind == 'merged' and covered:
-                merged.append(f'{b} (#{pr["number"]})')
-            elif kind == 'draft' and covered:
-                kept.append(f'{b}: draft pull request #{pr["number"]}')
+            patch = os.path.join(
+                run_dir,
+                "patches",
+                os.path.basename(repo),
+                b.replace("%", "%25").replace("/", "%2F") + ".patch",
+            )
+            tip = git(
+                repo, "rev-parse", "-q", "--verify", f"refs/heads/{b}", check=False
+            ).stdout.strip()
+            pr_head = (pr or {}).get("headRefOid") or ""
+            covered = (
+                not tip
+                or tip == pr_head
+                or (
+                    pr_head
+                    and not git(
+                        repo, "merge-base", "--is-ancestor", tip, pr_head, check=False
+                    ).returncode
+                )
+            )
+            kind = (
+                "merged"
+                if pr and pr["state"] == "MERGED"
+                else ("draft" if pr and pr["state"] == "OPEN" and pr.get("isDraft") else None)
+            )
+            if kind == "merged" and covered:
+                merged.append(f"{b} (#{pr['number']})")
+            elif b in keep_refs:
+                continue
+            elif kind == "draft" and covered:
+                kept.append(f"{b}: draft pull request #{pr['number']}")
             elif os.path.isfile(patch):
-                kept.append(f'{b}: {patch}')
+                kept.append(f"{b}: {patch}")
             else:
-                why = (f'commits after the head of {kind} pull request #{pr["number"]}' if kind else
-                       f'pull request #{pr["number"]} {pr["state"].lower()}, not a draft' if pr else 'no pull request')
-                blocking.append(f'unlanded with nothing kept: {b} ({why}, no patch at {patch})')
+                why = (
+                    f"commits after the head of {kind} pull request #{pr['number']}"
+                    if kind
+                    else f"pull request #{pr['number']} {pr['state'].lower()}, not a draft"
+                    if pr
+                    else "no pull request"
+                )
+                blocking.append(f"unlanded with nothing kept: {b} ({why}, no patch at {patch})")
+    blocking += ledger_findings(ledger, sorted(set(landed)))
     blocking += run_folder_findings(run_dir)
-    for title, items in (('merged', merged), ('unlanded', kept), ('in the way', blocking)):
-        print(f'{title}:')
-        for item in items or ['none']:
-            print(f'  {item}')
-    return REFUSED if blocking else CLEAR
+    failed_writes = release_claims(a, repos) if not blocking else []
+    a.lines.append(f"retained evidence: {retained_bytes} bytes (logical size)")
+    a.lines.extend(f"  {entry}" for entry in retained)
+    for title, items in (
+        ("merged", merged),
+        ("unlanded", kept),
+        ("in the way", blocking + failed_writes),
+    ):
+        a.lines.append(f"{title}:")
+        a.lines.extend(f"  {item}" for item in items or ["none"])
+    if blocking:
+        raise Fail(f"{len(blocking)} closeout finding(s)", "close-blocked", REFUSED)
+    if failed_writes:
+        raise Fail(
+            f"could not release {len(failed_writes)} claim label(s)", "claim-label-write", REFUSED
+        )
+
+
+EXIT_HELP = "Exit codes: 0 clear, 2 usage/tool error, 3 refused, 4 pull request not ready."
+REFUSAL_HELP = (
+    "Refusals: usage, tool-error, pr-not-open, head-mismatch, base-mismatch, checks-not-ready, "
+    "needs-signed-off, local-gate-unverified, diff-too-large, folder-findings, close-blocked, retention-invalid, "
+    "invalid-state, claim-label-write."
+)
+RUN_HELP = "<checkout>/codex/run-<YYYYMMDD>-<n>; its checkout is included and its name is the default prefix"
+ROOT_HELP = "folder holding linked lane worktrees, including those without a prefix branch"
+REPO_HELP = (
+    "another checkout; linked worktrees on prefix branches count wherever they live (repeatable)"
+)
+
+
+def parser():
+    p = Parser(
+        prog="run-check",
+        description=__doc__,
+        epilog=f"{EXIT_HELP} {REFUSAL_HELP} See <verb> --help.",
+    )
+    sub = p.add_subparsers(dest="verb", required=True)
+
+    def verb(name, summary, detail, example):
+        v = sub.add_parser(
+            name,
+            help=summary,
+            description=f"{summary}. {detail}",
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog=f"Example: run-check {name} {example}\n{EXIT_HELP}",
+        )
+        v.add_argument(
+            "--json",
+            action="store_true",
+            help="report as one JSON object: verb, exit, refusal and lines",
+        )
+        return v
+
+    l = verb(
+        "land",
+        "Check whether an exact pull request head can merge",
+        "Reads guards from the remote default branch; never merges. Sign-off covers guard hits, not an "
+        "unverifiable diff or missing required checks.",
+        "--repo . --pr 7 --head 0123456789abcdef0123456789abcdef01234567",
+    )
+    l.add_argument("--repo", required=True, help="repository checkout")
+    l.add_argument("--pr", required=True, type=int, help="pull request number")
+    l.add_argument("--head", required=True, help="full commit SHA to check")
+    l.add_argument("--signed-off", help="who signed off the guard hits and why")
+    l.add_argument(
+        "--local-checked",
+        metavar="HEAD:GATE",
+        help="attest that the current default branch local-gate command passed on this exact head",
+    )
+    r = verb(
+        "reap",
+        "Find merged lane worktrees",
+        "Dry run unless --apply. With --run, only an owned PR can prove a merge. "
+        "The default branch and worktrees with uncovered work are never removed.",
+        "--run codex/run-20300101-1 --json",
+    )
+    r.add_argument("--run", help=RUN_HELP)
+    r.add_argument("--root", help=ROOT_HELP)
+    r.add_argument("--repo", action="append", help=REPO_HELP)
+    r.add_argument("--prefix", help="the run's branch prefix (matches whole branch path segments)")
+    r.add_argument(
+        "--apply",
+        action="store_true",
+        help="remove what it lists; without it reap is a dry run that changes nothing",
+    )
+    c = verb(
+        "close",
+        "Check closeout and release this run's issue claims",
+        "Run evidence must be landed, in a draft, patched, or expressly retained. Does not delete files or "
+        "refs. Releases claims for the run checkout's GitHub origin and run folder name after those checks pass. "
+        "Request a blocked release by putting "
+        '"Release on close: blocked" on its own line below the Claim line.\n\n'
+        'Below "## Retained evidence" in CLOSEOUT.md, list one entry per line; use a UTC expiry date '
+        "no more than 14 days away and a reason. Both entries are required to retain a branch with its worktree.\n"
+        "  - branch <absolute checkout> | <branch> | <YYYY-MM-DD> | <reason>\n"
+        "  - worktree <absolute path> | <YYYY-MM-DD> | <reason>",
+        "--run codex/run-20300101-1 --tracker-repo example/tracker",
+    )
+    c.add_argument("--root", help=ROOT_HELP)
+    c.add_argument("--run", required=True, help=RUN_HELP)
+    c.add_argument("--repo", action="append", help=REPO_HELP)
+    c.add_argument("--prefix", help="the run's branch prefix (matches whole branch path segments)")
+    c.add_argument(
+        "--tracker-repo",
+        action="append",
+        default=[],
+        metavar="OWNER/REPO",
+        help="another GitHub issue tracker in addition to checkout origins (repeatable)",
+    )
+    f = verb(
+        "folder",
+        "Check run folder size and loose top-level entries",
+        "Read-only. Caps in bytes: RESUME.md 12000, AUTHORITY.md 32768, LOG.md and COORDINATOR.log 262144 each, "
+        "other .log files 65536.",
+        "--run codex/run-20300101-1 --json",
+    )
+    f.add_argument("--run", required=True, help="run folder to inspect")
+    return p
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog='run-check', description=__doc__.split('\n')[0])
-    sub = p.add_subparsers(dest='verb', required=True)
-    l = sub.add_parser('land', help='is this exact pull request head clear to merge')
-    l.add_argument('--repo', required=True)
-    l.add_argument('--pr', required=True, type=int)
-    l.add_argument('--head', required=True)
-    l.add_argument('--signed-off')
-    r = sub.add_parser('reap', help='remove the worktrees whose pull request merged')
-    r.add_argument('--run', help='the run folder: its checkout is always included and --prefix defaults to its name')
-    r.add_argument('--root', help='the folder holding the lane worktrees; every linked worktree under it counts')
-    r.add_argument('--repo', action='append', help="another repository checkout; its worktrees on --prefix branches count")
-    r.add_argument('--prefix', help='the run\'s branch prefix, run-<YYYYMMDD>-<n>')
-    r.add_argument('--apply', action='store_true',
-                   help='remove what it lists; without it reap is a dry run that changes nothing')
-    c = sub.add_parser('close', help='is the run ready to close out')
-    c.add_argument('--root', help='the folder holding the lane worktrees; every linked worktree under it counts')
-    c.add_argument('--run', required=True, help='the run folder, <checkout>/codex/run-<YYYYMMDD>-<n>')
-    c.add_argument('--repo', action='append',
-                   help="another repository checkout (the one holding --run is always included); its worktrees "
-                        "on --prefix branches count wherever they live")
-    c.add_argument('--prefix', help="the run's branch prefix (default: the --run folder's name)")
-    a = p.parse_args(argv)
-    if a.verb == 'land' and not re.fullmatch(r'[0-9a-f]{40}', a.head):
-        p.error('--head must be a full 40-character commit SHA')
+    argv = sys.argv[1:] if argv is None else argv
+    a, lines, refusal, status = None, [], None, CLEAR
     try:
-        return {'land': land, 'reap': reap, 'close': close}[a.verb](a)
-    except Fail as e:
-        print(f'run-check: {e}', file=sys.stderr)
-        return ERROR
+        a = parser().parse_args(argv)
+        a.lines = lines
+        if a.verb == "land" and (not SHA.fullmatch(a.head) or a.pr < 1):
+            raise Fail(
+                "--head must be a full 40-character commit SHA and --pr must be positive", "usage"
+            )
+        if getattr(a, "run", None) and not os.path.isdir(a.run):
+            raise Fail(f"no such run folder: {a.run}", "usage")
+        if a.verb == "close" and any(not SLUG.fullmatch(slug) for slug in a.tracker_repo):
+            raise Fail("--tracker-repo must be OWNER/REPO", "usage")
+        {"land": land, "reap": reap, "close": close, "folder": folder}[a.verb](a)
+    except (Fail, OSError, UnicodeError) as caught:
+        e = caught if isinstance(caught, Fail) else Fail(str(caught))
+        status, refusal = e.status, {"code": e.code, "text": str(e)}
+    json_mode = a.json if a is not None else "--json" in argv
+    stream = sys.stderr if json_mode or status == ERROR else sys.stdout
+    if refusal:
+        message = " ".join(refusal["text"].splitlines())
+        print(f"refused: {refusal['code']}: {message}", file=stream)
+    if json_mode:
+        print(
+            json.dumps(
+                {"verb": a.verb if a else None, "exit": status, "refusal": refusal, "lines": lines}
+            )
+        )
+    else:
+        for line in lines:
+            print(line, file=stream)
+    return status
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     sys.exit(main())

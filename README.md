@@ -35,9 +35,11 @@ Everything lives in `plugins/agent-workflows/`.
   the root's question prompt (the root parks the question in `PARKED.md` and carries on) and sends
   the root back to work when it ends a turn, at most three times in a row, unless its reply ends with
   a `WAITING:` line. Both act only on the main thread of a session whose transcript names that run
-  folder, never on a subagent, and both let the call or the stop through on any fault of their own.
-  `scripts/lane_return.py` (SubagentStop, the six roles only) reads a lane's status line, branch and
-  commit and appends them to a record; it never sends a lane back over the shape of its return.
+  folder, never on a subagent, a session listed under `sessions`
+  in the run's `coordinator.json`, or any session of a run whose `AUTHORITY.md` says `Root: pi` or
+  `Root: agy`, and both let the call or the stop through on any fault of their own.
+  `scripts/lane_return.py` (SubagentStop, the six roles only) records the status from a fenced `lane-return` v3 block
+  or a legacy `Status:` line, plus the branch and commit from prose. It never sends a lane back over the shape of its return.
 - `scripts/tmux_title_state.sh`: hooks that put the session's state (working, waiting, done,
   failed) in a tmux pane option, `@cc_state`, for a tmux title to show. Outside tmux they do
   nothing.

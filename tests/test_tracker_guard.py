@@ -1,10 +1,21 @@
 """The Project-write guard: which shell commands it refuses and which it lets through."""
+
 import sys as _sys
 from pathlib import Path as _Path
 
 # The tracker's modules sit beside each other in tools/tracker, in this source tree or a published one.
-_TOOL = next(p for p in (_Path(__file__).resolve().parent.parent / "tools" / "tracker",
-                         _Path(__file__).resolve().parent.parent / "plugins" / "agent-workflows" / "tools" / "tracker") if p.is_dir())
+_TOOL = next(
+    p
+    for p in (
+        _Path(__file__).resolve().parent.parent / "tools" / "tracker",
+        _Path(__file__).resolve().parent.parent
+        / "plugins"
+        / "agent-workflows"
+        / "tools"
+        / "tracker",
+    )
+    if p.is_dir()
+)
 if str(_TOOL) not in _sys.path:
     _sys.path.insert(0, str(_TOOL))
 
@@ -30,7 +41,7 @@ BLOCKED = [
     "gh api -X DELETE /orgs/o/projectsV2/1/items/9",
     "bash <<'EOF'\ngh project close 5\nEOF",
     "sh -s <<EOF\ngh project item-add 1 -b x\nEOF",
-    "echo \"not a heredoc <<EOF\"\ngh project close 5",
+    'echo "not a heredoc <<EOF"\ngh project close 5',
     "cat <<EOF | bash\ngh project close 5\nEOF",
     "cat <<EOF\nreport: $(gh project close 5)\nEOF",
     "cat <<EOF\nreport: `gh project close 5`\nEOF",
@@ -47,7 +58,7 @@ BLOCKED = [
     "sudo -u nobody gh project close 5",
     "timeout 30 gh project close 5",
     "bash -c 'gh project close 5'",
-    "sh -lc \"gh project item-add 1 -b x\"",
+    'sh -lc "gh project item-add 1 -b x"',
     "eval 'gh project close 5'",
     "sh -c'gh project close 5'",
     "g\\\nh project close 5",
@@ -61,10 +72,10 @@ BLOCKED = [
     ">/tmp/o gh project item-add 5 -b x",
     "FOO=1 </dev/null gh project close 5",
     "echo x >/dev/null; </dev/null gh project close 5",
-    "echo \"$(gh project close 5)\"",
+    'echo "$(gh project close 5)"',
     "echo \"a 'b' $(gh project close 5)\"",
     "echo 'it'\"'\"'s' $(gh project close 5)",
-    "echo \"`gh project close 5`\"",
+    'echo "`gh project close 5`"',
     "echo $'\\'' $(gh project close 5) $'\\'' \\'",
     "echo $'it\\'s' $(gh project close 5)",
     "echo hi # <<EOF\ngh project close 5\nEOF",
@@ -79,7 +90,7 @@ BLOCKED = [
     "echo hi\ngh project close 5",
     "for n in 1 2; do gh project close $n; done",
     "gh project close 5 &",
-    "gh project item-add 5 -b \"unterminated",
+    'gh project item-add 5 -b "unterminated',
     "gh project close 5  # don't wait",
 ]
 
@@ -156,7 +167,7 @@ ALLOWED = [
     "gh repo view",
     "git commit -m 'close the issue with gh project close 5'",
     "echo gh project close 5",
-    "grep -n \"gh project close\" README.md",
+    'grep -n "gh project close" README.md',
     "just tracker view 5",
     "python3 tools/tracker/tracker.py close 5 --pr 3",
     "git commit -F - <<'EOF'\nnotes\ngh project close 5\nEOF",
@@ -173,11 +184,21 @@ class CheckTests(unittest.TestCase):
                 self.assertTrue(guard.check(command), f"allowed: {command!r}")
 
     def test_an_end_of_options_marker_does_not_hide_the_program(self):
-        for command in ("command -- gh project close 5", "exec -- gh project close 5", "timeout -- 30 gh project close 5",
-                        "nice -n 5 -- gh project close 5", "env -- gh project close 5", "sudo -u me -- gh project close 5"):
+        for command in (
+            "command -- gh project close 5",
+            "exec -- gh project close 5",
+            "timeout -- 30 gh project close 5",
+            "nice -n 5 -- gh project close 5",
+            "env -- gh project close 5",
+            "sudo -u me -- gh project close 5",
+        ):
             with self.subTest(command=command):
                 self.assertTrue(guard.check(command), f"allowed: {command!r}")
-        for command in ("command -- gh issue view 5", "exec -- git status", "echo -- gh project close 5"):
+        for command in (
+            "command -- gh issue view 5",
+            "exec -- git status",
+            "echo -- gh project close 5",
+        ):
             with self.subTest(command=command):
                 self.assertEqual(guard.check(command), [], f"blocked: {command!r}")
 
@@ -196,7 +217,9 @@ class CheckTests(unittest.TestCase):
             write = os.path.join(tmp, "m.graphql")
             read = os.path.join(tmp, "q.graphql")
             issue = os.path.join(tmp, "i.graphql")
-            pathlib.Path(write).write_text("mutation { addProjectV2ItemById(input: {}) { item { id } } }")
+            pathlib.Path(write).write_text(
+                "mutation { addProjectV2ItemById(input: {}) { item { id } } }"
+            )
             pathlib.Path(read).write_text("query { x }")
             pathlib.Path(issue).write_text("mutation { closeIssue(input: {}) { issue { id } } }")
             self.assertTrue(guard.check(f"gh api graphql -F query=@{write}"))
@@ -214,7 +237,14 @@ class CheckTests(unittest.TestCase):
 
 class CommandLineTests(unittest.TestCase):
     def run_guard(self, *argv, stdin=""):
-        return subprocess.run([sys.executable, str(HERE / "guard.py"), *argv], input=stdin, capture_output=True, text=True, timeout=30, check=False)
+        return subprocess.run(
+            [sys.executable, str(HERE / "guard.py"), *argv],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
 
     def test_a_command_argument_blocks_with_exit_2_and_a_stderr_reason(self):
         done = self.run_guard("--command", "gh project close 5")
@@ -226,13 +256,20 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
 
     def test_a_pre_tool_use_payload_on_stdin_is_understood(self):
-        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "gh project item-add 5 -b x"}})
+        payload = json.dumps(
+            {"tool_name": "Bash", "tool_input": {"command": "gh project item-add 5 -b x"}}
+        )
         self.assertEqual(self.run_guard(stdin=payload).returncode, 2)
         ok = json.dumps({"tool_name": "Bash", "tool_input": {"command": "gh issue view 5"}})
         self.assertEqual(self.run_guard(stdin=ok).returncode, 0)
 
     def test_a_payload_for_another_tool_is_ignored(self):
-        payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": "x", "content": "gh project close 5"}})
+        payload = json.dumps(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": "x", "content": "gh project close 5"},
+            }
+        )
         self.assertEqual(self.run_guard(stdin=payload).returncode, 0)
 
     def test_raw_text_on_stdin_is_treated_as_the_command(self):

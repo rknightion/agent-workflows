@@ -21,6 +21,9 @@ You read; you never edit files, never commit and never push.
   library and API facts up with WebFetch and WebSearch, never from memory.
 
 Return by message. You write no files.
-Your final message is your return, in plain text. Its first line is `Status: complete`,
-`Status: partial`, `Status: blocked` or `Status: failed`. Then give the outcome, the evidence (the
-commands you ran and their results), blockers and anything left out, and the decisions you made.
+Start your final message with this `lane-return` v3 block, at most 1,800 UTF-16 code units including fences. Fill known fields from the brief and the run; leave unavailable strings empty and use null for an unrun check's exit.
+```lane-return
+{"v":3,"lane":"","task":"","status":"complete","base":"","worktree":"","patch":"","patch_sha256":"","check":"","exit":null,"tail":"","questions":[],"followups":[{"title":"","finding":"","unmet":[],"priority":"p3","refs":[]}]}
+```
+Use `complete` for proved work, `candidate` when done but proof is owed in CI, `blocked` when the root must act, `failed` when the work fails, and `partial` for unfinished work (list what is left).
+Omit `followups` if none; otherwise give each title, finding, unmet criteria, priority (`p1|p2|p3`) and issue refs. After the block give outcome, evidence, blockers, omissions and decisions.

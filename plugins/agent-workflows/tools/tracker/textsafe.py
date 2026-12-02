@@ -1,4 +1,5 @@
 """What the tracker may write to GitHub: escaping that stops notifications and cross-links, and the PII sweep."""
+
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,8 +17,17 @@ _NUMBER = r"(?:#|[Gg][Hh]-)[0-9]+\b"
 _RUN = re.compile(
     # A qualified reference may only start where its owner name starts (not inside a run of name characters),
     # so a long run of dashes or dots is tried from its first character once, not from every position.
-    r"(?<!\\)(\\*)((?:(?<!\w)" + _LOGIN + r"|(?<![\w&])" + _NUMBER + r"|(?<![A-Za-z0-9_.&-])[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" + _NUMBER
-    + r")(?:" + _LOGIN + "|" + _NUMBER + r")*)"
+    r"(?<!\\)(\\*)((?:(?<!\w)"
+    + _LOGIN
+    + r"|(?<![\w&])"
+    + _NUMBER
+    + r"|(?<![A-Za-z0-9_.&-])[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+    + _NUMBER
+    + r")(?:"
+    + _LOGIN
+    + "|"
+    + _NUMBER
+    + r")*)"
 )
 
 # The sweep: identifiers, then dotted quads less the ranges that can only be prose. The allowance is each
@@ -36,6 +46,8 @@ def configure(path):
 
 def pattern_file():
     return _override or PATTERN_FILE
+
+
 _ADDRESS = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
 _ALLOWED_ADDRESS = re.compile(
     r"0\.0\.0\.0|255\.255\.255\.255|127\.0\.0\.1|169\.254\.0\.0|100\.64\.0\.0|10\.0\.0\.0|172\.16\.0\.0|192\.168\.0\.0"
@@ -72,7 +84,9 @@ def _identifier_pattern():
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as unreadable:
-        raise SweepUnavailable(f"the identifier pattern file {path.name} cannot be read ({type(unreadable).__name__})") from None
+        raise SweepUnavailable(
+            f"the identifier pattern file {path.name} cannot be read ({type(unreadable).__name__})"
+        ) from None
     parts = []
     for number, line in enumerate(lines, 1):
         if not line or line.startswith("#"):
@@ -82,14 +96,18 @@ def _identifier_pattern():
                 raise re.error("outside the portable subset")
             re.compile(line)
         except re.error:
-            raise SweepUnavailable(f"line {number} of the identifier pattern file {path.name} is not a valid portable pattern") from None
+            raise SweepUnavailable(
+                f"line {number} of the identifier pattern file {path.name} is not a valid portable pattern"
+            ) from None
         parts.append(f"(?:{line})")
     if not parts:
         raise SweepUnavailable(f"the identifier pattern file {path.name} holds no patterns")
     try:
         return re.compile("|".join(parts), re.I)
     except re.error:
-        raise SweepUnavailable(f"the identifier patterns in {path.name} do not combine into one pattern") from None
+        raise SweepUnavailable(
+            f"the identifier patterns in {path.name} do not combine into one pattern"
+        ) from None
 
 
 @dataclass(frozen=True)
@@ -124,7 +142,7 @@ def _escape_line(line):
     for match in _SPAN.finditer(line):
         if len(match.group(1)) % 2:
             continue  # an escaped opening backtick is not a span
-        out.append(_escape_plain(line[position:match.start()]))
+        out.append(_escape_plain(line[position : match.start()]))
         out.append(match.group(0))
         position = match.end()
     out.append(_escape_plain(line[position:]))
@@ -160,7 +178,7 @@ def escape(text):
             out.append(_escape_line(lines[index]))
             index += 1
         else:
-            out.extend(lines[index:end + 1])
+            out.extend(lines[index : end + 1])
             index = end + 1
     return "\n".join(out)
 
@@ -168,7 +186,11 @@ def escape(text):
 def sweep(text):
     """Return the PII findings in text, in order of position; empty means clean. Raises SweepUnavailable when the identifier patterns cannot be loaded."""
     hits = [Hit("identifier", m.start(), m.group(0)) for m in _identifier_pattern().finditer(text)]
-    hits += [Hit("address", m.start(), m.group(0)) for m in _ADDRESS.finditer(text) if not _ALLOWED_ADDRESS.fullmatch(m.group(0))]
+    hits += [
+        Hit("address", m.start(), m.group(0))
+        for m in _ADDRESS.finditer(text)
+        if not _ALLOWED_ADDRESS.fullmatch(m.group(0))
+    ]
     return sorted(hits, key=lambda hit: hit.start)
 
 
