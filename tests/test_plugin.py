@@ -17,6 +17,36 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN = os.path.join(ROOT, "plugins", "agent-workflows")
 
 BIN = os.path.join(PLUGIN, "bin")
+PROTOCOL = os.path.join(PLUGIN, "protocol", "loop")
+
+# The published wording is approved as a whole, not just a set of keywords.
+CARRY_REVIEW_POLICY = """\
+## Carrying a review verdict
+
+A clear verdict may carry to a new head only when one of these holds:
+
+- base: the base branch moved and left the reviewed change untouched.
+- tests: the new head only changes tests, and weakens, skips or
+  deletes none.
+- fix: the new head is a small fix to a review finding.
+
+Never carry for:
+
+- guarded work: guarded paths, authentication or permissions, secrets,
+  privacy, migrations or destructive data changes, deployment or release.
+- a large refactor, or a large change whose fix departs from the
+  reviewer's suggestion.
+
+Those need a fresh verdict on the new head. Compare both diffs before
+attesting. If you cannot show that carry applies, ask for a new review.
+Record it with run-drive carry-review and a reason safe to publish.
+Required checks must still pass on the exact new head.
+"""
+
+
+def unwrap_markdown(text):
+    # Ignore soft wraps, keeping paragraph breaks, headings, list items and hard line breaks.
+    return re.sub(r"(?<=\S)\n[ \t]*(?=[^\s#-])", " ", text.strip())
 
 
 def read(*parts):
@@ -82,6 +112,25 @@ class Programs(unittest.TestCase):
                 result = self.run_program(name, "--help")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(verb, result.stdout)
+
+    def test_carry_review_brief_links_to_the_approved_policy(self):
+        brief = unwrap_markdown(read(PROTOCOL, "run.md"))
+        self.assertRegex(brief, r"`run-drive carry-review`[^\n]*\[[^\]\n]+\]\(carry-review\.md\)")
+        self.assertIn("Review at open.", brief)
+        self.assertNotIn("`reference/review.md`", brief)
+        policy_path = os.path.join(PROTOCOL, "carry-review.md")
+        self.assertTrue(os.path.isfile(policy_path), "the run brief's policy link is broken")
+        self.assertEqual(unwrap_markdown(read(policy_path)), unwrap_markdown(CARRY_REVIEW_POLICY))
+
+    def test_carry_review_help_points_to_the_policy_beside_the_brief(self):
+        result = self.run_program("run-drive", "carry-review", "--help")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "'Carrying a review verdict' in carry-review.md next to the protocol's run.md",
+            " ".join(result.stdout.split()),
+        )
+        self.assertTrue(os.path.isfile(os.path.join(PROTOCOL, "run.md")))
+        self.assertTrue(os.path.isfile(os.path.join(PROTOCOL, "carry-review.md")))
 
     def test_wait_until_returns_when_the_test_passes(self):
         result = self.run_program("wait-until", "--timeout", "5s", "--what", "x", "--", "true")

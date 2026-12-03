@@ -48,8 +48,8 @@ Over `ci-budget:` first prove a CI speed-up (7-day PR CI median, SQL in the priv
   Real in-scope safety/correctness defects get one different senior attempt, then `needs-owner` or follow-up.
 - CI-only compatibility pushes do not count: never change accepted behaviour or weaken or remove a test,
   assertion or guard. Log the head and why in `LOG.md`; review or behaviour fixes count. Exact-head required checks.
-  Record every skipped re-review with `run-drive carry-review`; see `reference/review.md`.
-- `run-check land`, `run-drive` (appendix), `reference/review.md`. Review at open. Batch small related issues.
+  Record every skipped re-review with `run-drive carry-review`; [rules](carry-review.md).
+- `run-check land`, `run-drive` (appendix). Review at open. Batch small related issues.
   Compose 3+ ready changes under ~50 lines on disjoint files; review together.
 - Intent met: `Closes #N`, `Evidence:` and linked follow-ups (including unavailable live acceptance). Gates still
   apply. Otherwise `Refs #N`; release to `ready` or name the blocker.

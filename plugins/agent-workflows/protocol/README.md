@@ -3,7 +3,8 @@
 These are the documents a run follows. `loop/run.md` is the whole protocol on one page, with one
 appendix per harness: `loop/run-claude.md` (Claude Code, the harness this plugin supplies) and
 `loop/run-pi.md` (pi, for reference; this plugin does not supply its launchers or agents). The `loop`
-skill points the root at them by absolute path.
+skill points the root at the brief and the Claude Code appendix by absolute path. The brief and
+`run-drive carry-review --help` point to [the carry-review rules](loop/carry-review.md).
 
 ## Programs
 

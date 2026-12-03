@@ -1,5 +1,4 @@
 #!/bin/sh
-# fmt: off
 ''''unset py u found
 ok() {
   case "$1" in
@@ -47,8 +46,8 @@ case "${u-}" in
     safe "$p" && exec "$p" "$0" "$@" ;;
 esac
 echo "${0##*/}: needs Python 3.15 or newer and found none. Install it with 'brew install python@3.15', or install uv (https://docs.astral.sh/uv/) and run this again." >&2
-exit 2 # '''
-# fmt: on
+exit 2 # '''  # fmt: skip
+
 # The block above is a shell launcher that is also a Python string: sh starts the tool on Python 3.15 before
 # Python parses the file, and Python reads the block as a string and ignores it. Keep it identical in every
 # bin/ Python tool and self-contained: no import and no sibling file. uv only resolves an interpreter, from /
@@ -72,7 +71,9 @@ import tempfile
 import threading
 import time
 import uuid
+from typing import Any
 
+# Direct invocation with an older interpreter must still show the floor error.
 if sys.version_info < (3, 15):
     print(
         f"refused: python-floor: run-drive: needs Python 3.15 or newer, found {sys.version.split()[0]}. "
@@ -98,7 +99,7 @@ LOCK_WAIT_S = 60
 LOCK_POLL_S = 0.25
 REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+"
 ISSUE_REF = re.compile(
-    rf"(?:(?:({REPO}))?#|https://github\.com/({REPO})/issues/)([1-9][0-9]*)(?![\w/])", re.I
+    rf"(?:(?:({REPO}))?#|https://github\.com/({REPO})/issues/)([1-9][0-9]*)(?![\w/])", re.IGNORECASE
 )
 PR_REF = re.compile(rf"({REPO})#([1-9][0-9]*)")
 OWNER_MARK = "<!-- run-drive-owner: {} -->"
@@ -117,7 +118,7 @@ CLAIM_ORIGIN = re.compile(
     r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/|"
     r"ssh://git@ssh\.github\.com:443/)"
     r"([a-z0-9](?:[a-z0-9-]*[a-z0-9])?/[a-z0-9_.-]+)/?",
-    re.ASCII | re.I,
+    re.ASCII | re.IGNORECASE,
 )
 CODES = (
     "usage, missing-run, invalid-state, lock-held, unknown-lane, invalid-branch, lane-conflict, "
@@ -134,7 +135,7 @@ class Fail(Exception):
 
 
 def now():
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 def iso(t):
@@ -143,9 +144,10 @@ def iso(t):
 
 def when(s):
     return (
-        dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        # Preserve the existing timestamp normalisation, including the accepted input grammar.
+        dt.datetime.fromisoformat(s.replace("Z", "+00:00"))  # noqa: FURB162
         if s
-        else dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+        else dt.datetime.min.replace(tzinfo=dt.UTC)
     )
 
 
@@ -167,7 +169,9 @@ def run(cmd, cwd=None, check=True, stdin=None):
         if limit <= 0:
             raise Deadline()
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, input=stdin, timeout=limit)
+        r = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True, input=stdin, timeout=limit, check=False
+        )
     except subprocess.TimeoutExpired:
         raise Deadline()
     except OSError as e:
@@ -177,9 +181,10 @@ def run(cmd, cwd=None, check=True, stdin=None):
     return r
 
 
-def gh(*args, cwd=None):
+def gh(*args, cwd=None) -> list[Any]:
     """Every JSON value gh printed (gh api --paginate prints one per page, back to back)."""
-    text, dec, out, i = run(["gh", *args], cwd=cwd).stdout.strip(), json.JSONDecoder(), [], 0
+    text, dec, i = run(["gh", *args], cwd=cwd).stdout.strip(), json.JSONDecoder(), 0
+    out: list[Any] = []
     try:
         while i < len(text):
             v, i = dec.raw_decode(text, i)
@@ -218,9 +223,11 @@ class State:
             raise Fail(f"no such run folder: {run_dir}", "missing-run")
         self.path = os.path.join(run_dir, "state.json")
         self.lock = None
+        self.data: dict[str, Any]
         try:
             if lock:
-                self.lock = open(self.path + ".lock", "a")
+                # State owns the lock across calls; __exit__ releases it, including on failed init.
+                self.lock = open(self.path + ".lock", "a")  # noqa: SIM115
                 lock_until = monotonic() + lock_wait
                 while True:
                     try:
@@ -241,7 +248,8 @@ class State:
             except FileNotFoundError:
                 self.data = {"version": 1, "prs": {}}
             if not isinstance(self.data, dict) or not isinstance(self.data.get("prs"), dict):
-                raise ValueError("missing pull request map")
+                # The handler below maps malformed ledger data to invalid-state.
+                raise ValueError("missing pull request map")  # noqa: TRY004
         except BaseException as err:
             self.__exit__()
             if isinstance(err, ValueError):
@@ -290,20 +298,19 @@ class State:
             f.write("\n")
         os.replace(tmp, self.path)
 
-
-def _save_sweep(self, result, needs):
-    """<run>/sweep.json: the latest sweep only, replaced atomically; never one file per sweep."""
-    path = os.path.join(os.path.dirname(self.path), "sweep.json")
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".sweep.", suffix=".tmp")
-    with os.fdopen(fd, "w") as f:
-        json.dump(
-            {"at": iso(now()), "result": result, "needs_you": needs}, f, indent=2, sort_keys=True
-        )
-        f.write("\n")
-    os.replace(tmp, path)
-
-
-State.save_sweep = _save_sweep
+    def save_sweep(self, result, needs):
+        """<run>/sweep.json: the latest sweep only, replaced atomically; never one file per sweep."""
+        path = os.path.join(os.path.dirname(self.path), "sweep.json")
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".sweep.", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            json.dump(
+                {"at": iso(now()), "result": result, "needs_you": needs},
+                f,
+                indent=2,
+                sort_keys=True,
+            )
+            f.write("\n")
+        os.replace(tmp, path)
 
 
 def run_prefix(a):
@@ -401,7 +408,10 @@ def adopt(a, st, needs):
         return
     repos = drive_repos(a, st, needs)
     for value in named:
-        repo, pr = PR_REF.fullmatch(value).groups()
+        match = PR_REF.fullmatch(value)
+        if match is None:
+            raise Fail("--pr must be OWNER/REPO#NUMBER", "invalid-input")
+        repo, pr = match.groups()
         p = gh_one("api", f"repos/{repo}/pulls/{pr}")
         if p["number"] != int(pr) or not same_repo_pr(p, repo):
             raise Fail(f"{value} is not a same-repository pull request", "not-owner")
@@ -459,7 +469,7 @@ def codex_read(e, head):
     ]
     done = None
     for c in comments:
-        m = re.search(r"codex-review-state:v1 (\{.*?\})\s*-->", c.get("body") or "", re.S)
+        m = re.search(r"codex-review-state:v1 (\{.*?\})\s*-->", c.get("body") or "", re.DOTALL)
         try:
             cr = json.loads(m.group(1)).get("code_review") or {} if m else {}
         except ValueError:
@@ -526,7 +536,7 @@ def threads(e):
 
 def thread_body(t):
     c = (t["comments"]["nodes"] or [{}])[0]
-    body = re.sub(r"<!--.*?-->|<details>.*?</details>", "", c.get("body") or "", flags=re.S)
+    body = re.sub(r"<!--.*?-->|<details>.*?</details>", "", c.get("body") or "", flags=re.DOTALL)
     return re.sub(r"\s+", " ", body).strip()[:400]
 
 
@@ -556,7 +566,8 @@ def read_checks(e):
     try:
         rows = json.loads(r.stdout)
         if not isinstance(rows, list):
-            raise ValueError()
+            # Treat the wrong JSON shape the same as invalid JSON.
+            raise ValueError()  # noqa: TRY004
         return rows
     except ValueError:
         raise Fail("gh pr checks returned invalid JSON")
@@ -588,7 +599,7 @@ def issue_ref(value, default_repo):
 def pr_issue_refs(body, repo):
     """Only the explicit Closes/Refs lines, not examples, evidence or quoted text."""
     refs, fenced = [], None
-    for line in re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S).splitlines():
+    for line in re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL).splitlines():
         if m := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
             marker = m[1]
             if not fenced:
@@ -597,7 +608,7 @@ def pr_issue_refs(body, repo):
                 fenced = None
             continue
         if fenced or not (
-            m := re.match(r"^ {0,3}(?:[-*] )?(?:Closes|Refs)\b:?\s+(.+)", line, re.I)
+            m := re.match(r"^ {0,3}(?:[-*] )?(?:Closes|Refs)\b:?\s+(.+)", line, re.IGNORECASE)
         ):
             continue
         # A reference list starts at the directive; later prose is not a claim instruction.
@@ -813,9 +824,12 @@ def apply_claims(a, st, refs, target, lane="-"):
                     claim_visibility(repo, visibility)
                     if public and who == holder:
                         remember_public_session(st, prior, holder)
-                    st.data.setdefault("claims", {})[ident] = dict(
-                        repo=repo, number=number, status=status, at=at
-                    )
+                    st.data.setdefault("claims", {})[ident] = {
+                        "repo": repo,
+                        "number": number,
+                        "status": status,
+                        "at": at,
+                    }
                     result.append({"issue": ident, "action": f"already {status}"})
                     continue
             elif status == target:
@@ -852,9 +866,12 @@ def apply_claims(a, st, refs, target, lane="-"):
                     f"partial claim: label set to {target}, but the audit comment failed; "
                     f"no ownership recorded, verify the issue before retrying ({err})"
                 ) from err
-            st.data.setdefault("claims", {})[ident] = dict(
-                repo=repo, number=number, status=target, at=at
-            )
+            st.data.setdefault("claims", {})[ident] = {
+                "repo": repo,
+                "number": number,
+                "status": target,
+                "at": at,
+            }
             st.save()
             result.append({"issue": ident, "action": target})
         except Fail as err:
@@ -869,7 +886,7 @@ def cmd_queue(a, st):
 def read_followups(path):
     with open(path) as f:
         text = f.read()
-    blocks = re.findall(r"^```lane-return[ \t]*\n(.*?)^```[ \t]*$", text, re.M | re.S)
+    blocks = re.findall(r"^```lane-return[ \t]*\n(.*?)^```[ \t]*$", text, re.MULTILINE | re.DOTALL)
     try:
         if len(blocks) > 1:
             raise ValueError()
@@ -1085,7 +1102,11 @@ def cmd_open(a, st):
             )
         finally:
             os.unlink(f.name)
-        num = int(re.search(r"/pull/(\d+)", url).group(1))
+        # gh pr create prints the PR URL on its last line. If unreadable, do not record an invented PR.
+        match = re.search(r"/pull/(\d+)", url)
+        if match is None:
+            raise AttributeError("'NoneType' object has no attribute 'group'")
+        num = int(match.group(1))
         notes.append("pull request created")
     if owns_entry:
         e.pop("adopted", None)  # open takes over a pull request sweep adopted
@@ -1110,7 +1131,7 @@ def cmd_open(a, st):
         e.update(pr=num, url=url, asks=[], auto_merge=None)
     # Never fewer than asked; any reviewer recorded, including a legacy 'bugbot', now means Codex.
     prior_reviewers = e["reviewers"]
-    wants_codex = bool(a.reviewer or re.match(r"^Review:\s*codex\b", a.review, re.I))
+    wants_codex = bool(a.reviewer or re.match(r"^Review:\s*codex\b", a.review, re.IGNORECASE))
     e["reviewers"] = ["codex"] if prior_reviewers or wants_codex else []
     e["worktree"] = wt
     st.data["prs"][a.lane] = e
@@ -1122,7 +1143,7 @@ def cmd_open(a, st):
     if v["state"] != "OPEN":
         raise Fail(f"#{num} is {v['state']}; nobody asked", "not-ready")
     live_body = v.get("body") or ""
-    if re.search(r"^Review:\s*codex\b", live_body, re.I | re.M):
+    if re.search(r"^Review:\s*codex\b", live_body, re.IGNORECASE | re.MULTILINE):
         e["reviewers"] = ["codex"]
     if e["reviewers"] and not prior_reviewers and v.get("autoMergeRequest") is not None:
         disable_auto(e, notes)
@@ -1140,7 +1161,7 @@ def cmd_open(a, st):
         "notes": notes,
         "claims": claims,
     }
-    if not e["reviewers"] and re.match(r"^Review:\s*none\b", a.review, re.I):
+    if not e["reviewers"] and re.match(r"^Review:\s*none\b", a.review, re.IGNORECASE):
         try:
             line = sweep_one(
                 e, None, lambda what: needs.append({"lane": a.lane, "pr": num, "what": what})
@@ -1614,10 +1635,11 @@ def duration(text):
 def ci_budget(e):
     """The lane repository's ci-budget: line (LOOP.md), in seconds, or None."""
     try:
-        text = open(os.path.join(e["worktree"], "LOOP.md")).read()
+        with open(os.path.join(e["worktree"], "LOOP.md")) as stream:
+            text = stream.read()
     except OSError:
         return None
-    m = re.search(r"^ci-budget:\s*(\d+\s*[smh])\s*$", text, re.M)
+    m = re.search(r"^ci-budget:\s*(\d+\s*[smh])\s*$", text, re.MULTILINE)
     return duration(m.group(1)) if m else None
 
 
@@ -1641,9 +1663,13 @@ def run_check():
     global _rc
     if _rc is None:
         loader = importlib.machinery.SourceFileLoader("run_check_shared", RUN_CHECK)
-        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        # Typeshed's loader protocol still requires load_module, which Python 3.15 removed.
+        spec = importlib.util.spec_from_loader(loader.name, loader)  # ty: ignore[invalid-argument-type]
+        if spec is None:
+            raise ImportError(f"cannot load {RUN_CHECK}")
+        mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
-        mod.run, mod.Fail = run, Fail
+        mod.__dict__.update(run=run, Fail=Fail)
         _rc = mod
     return _rc
 
@@ -1661,7 +1687,8 @@ def gate_pending(e):
         rows = rc.gate_rows(e["worktree"], e["pr"], named)
     except Deadline:
         raise
-    except (Fail, Exception, SystemExit):
+    # An unreadable delegated gate (including SystemExit) falls back to all checks.
+    except (Exception, SystemExit):  # noqa: BLE001
         return None
     return sorted(c["name"] for c in rows if c.get("bucket") == "pending") if rows else None
 
@@ -1671,12 +1698,12 @@ def check_snapshot(e, rows):
     gated = gate_pending(e)
     # Completion times distinguish a rerun from an unchanged result.
     runs = {c["name"]: [c.get("bucket"), c.get("completedAt")] for c in rows}
-    return dict(
-        failing=failing,
-        pending=pending,
-        runs=runs,
-        gate_pending=pending if gated is None else gated,
-    )
+    return {
+        "failing": failing,
+        "pending": pending,
+        "runs": runs,
+        "gate_pending": pending if gated is None else gated,
+    }
 
 
 def snapshot(e):
@@ -1830,7 +1857,7 @@ class Parser(argparse.ArgumentParser):
 
 def cli():
     exits = f"Exit: 0 pass (read needs_you); 2 refused; 124 wait deadline. Refusal codes: {CODES}."
-    common = argparse.ArgumentParser(add_help=False)
+    common = Parser(add_help=False)
     common.add_argument("--run", required=True, help="the run folder holding state.json")
     common.add_argument("--json", action="store_true", help="print one JSON object")
     p = Parser(prog="run-drive", description=__doc__, epilog=exits)
@@ -1949,7 +1976,7 @@ def cli():
         "carry-review",
         "attest an earlier clear Codex verdict for one exact new head",
         '--lane L1 --from OLD_SHA --head NEW_SHA --kind base --reason "main moved outside the change"',
-        "Root only. Attest an eligible non-guarded change under reference/review.md. This records review only; sweep still gates landing.",
+        "Root only. Follow 'Carrying a review verdict' in carry-review.md next to the protocol's run.md. This records review only; sweep still gates landing.",
     )
     c.add_argument("--lane", required=True)
     c.add_argument(
