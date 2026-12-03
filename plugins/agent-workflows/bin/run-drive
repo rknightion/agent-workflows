@@ -537,7 +537,16 @@ def thread_text(t):
 
 def read_checks(e):
     r = run(
-        ["gh", "pr", "checks", str(e["pr"]), "-R", e["repo"], "--json", "name,state,bucket"],
+        [
+            "gh",
+            "pr",
+            "checks",
+            str(e["pr"]),
+            "-R",
+            e["repo"],
+            "--json",
+            "name,state,bucket,completedAt",
+        ],
         check=False,
     )
     if "no checks reported" in r.stderr:
@@ -551,10 +560,6 @@ def read_checks(e):
         return rows
     except ValueError:
         raise Fail("gh pr checks returned invalid JSON")
-
-
-def checks(e):
-    return check_buckets(read_checks(e))
 
 
 def check_buckets(cs):
@@ -603,17 +608,81 @@ def pr_issue_refs(body, repo):
     return refs
 
 
-def latest_claim(comments):
-    at = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)"
-    for c in reversed(comments):
-        if c.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
-            continue
+CLAIM_TIME = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)"
+
+
+def claim_marker(c):
+    if c.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}:
         line = ((c.get("body") or "").splitlines() or [""])[0]
-        if re.fullmatch(rf"Released: \S+ by \S+ at {at}: .+", line):
-            return None, "released", None
-        if m := re.fullmatch(rf"Claim: (queued|in-progress) by (\S+) at ({at})", line):
-            return m[2], m[1], m[3]
-    return None, "unrecorded", None
+        if re.fullmatch(rf"Released: \S+ by \S+ at {CLAIM_TIME}: .+", line):
+            return None, "released", None, c
+        if m := re.fullmatch(rf"Claim: (queued|in-progress) by (\S+) at ({CLAIM_TIME})", line):
+            return m[2], m[1], m[3], c
+    return None
+
+
+def latest_claim(comments):
+    return next(
+        (mark for c in reversed(comments) if (mark := claim_marker(c))),
+        (None, "unrecorded", None, None),
+    )
+
+
+def claim_event_time(event):
+    at = event["created_at"]
+    if not re.fullmatch(CLAIM_TIME, at):
+        raise ValueError("not a UTC event timestamp")
+    return when(at)
+
+
+def current_claim(endpoint, status, audit):
+    """Match the exact unedited audit to the current assignment, not just to the label name."""
+    try:
+        audit_at = claim_event_time(audit)
+        if type(audit["id"]) is not int or audit["updated_at"] != audit["created_at"]:
+            return False
+        pages = gh(
+            "api", "--paginate", endpoint + "/timeline?per_page=100", "--hostname", "github.com"
+        )
+        if not all(isinstance(page, list) for page in pages):
+            return False
+        assignment, last_time, same_second, saw_audit = None, None, 0, False
+        for event in (row for page in pages for row in page):
+            kind = event["event"]
+            if not isinstance(kind, str):
+                return False
+            if kind in ("closed", "reopened") or (
+                kind in ("labeled", "unlabeled") and event["label"]["name"].casefold() == status
+            ):
+                if saw_audit:
+                    return False  # Even an identical re-add starts a new label assignment.
+                at = claim_event_time(event)
+                same_second += at == audit_at
+                assignment = kind
+            elif kind == "commented" and event["id"] == audit["id"]:
+                # A single assignment and its audit may share a second; trust their order, not a tie between relabels.
+                if (
+                    type(event["id"]) is not int
+                    or saw_audit
+                    or assignment != "labeled"
+                    or same_second > 1
+                    or any(
+                        event[key] != audit[key]
+                        for key in ("created_at", "updated_at", "body", "author_association")
+                    )
+                ):
+                    return False
+                at, saw_audit = audit_at, True
+            else:
+                if saw_audit and kind == "commented" and claim_marker(event):
+                    return False  # The comments read missed a newer trusted marker.
+                continue
+            if last_time is not None and at < last_time:
+                return False
+            last_time = at
+        return saw_audit
+    except (Fail, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def claim_origin(path):
@@ -731,13 +800,15 @@ def apply_claims(a, st, refs, target, lane="-"):
                 raise Fail("not an open issue")
             if not labels & CLAIMED and labels - {"ready"}:
                 raise Fail(f"not ready: {', '.join(sorted(labels))}")
-            who, status, at = latest_claim(
+            who, status, at, audit = latest_claim(
                 gh_items(endpoint + "/comments?per_page=100", "--hostname", "github.com")
             )
             shown_owner = who if who and not public else "an unknown owner"
             if labels & CLAIMED:
                 if (who != holder and who not in prior) or labels != {status}:
                     raise Fail(f"claim held by {shown_owner} ({status})")
+                if not current_claim(endpoint, status, audit):
+                    raise Fail("cannot verify the current claim against the issue timeline")
                 if (target == "queued" and status == "in-progress") or status == target:
                     claim_visibility(repo, visibility)
                     if public and who == holder:
@@ -1033,10 +1104,9 @@ def cmd_open(a, st):
         "auto_merge": None,
         "repairs": 0,
     }
-    if (
-        e["pr"] != num
-    ):  # a different pull request: earlier asks and auto-merge were on the old number
+    if e["pr"] != num:  # a different pull request: earlier observations were on the old number
         notes.append(f"recorded #{e['pr']} replaced by #{num}")
+        e.pop("wait_snapshot", None)
         e.update(pr=num, url=url, asks=[], auto_merge=None)
     # Never fewer than asked; any reviewer recorded, including a legacy 'bugbot', now means Codex.
     prior_reviewers = e["reviewers"]
@@ -1097,8 +1167,8 @@ def review_carry(e, head):
 
 
 def verdict_of(e, head, notes, need):
-    """Codex's verdict or exact-head carry, and whether a verdict is required."""
-    got, required = {}, []
+    """Codex's verdict or exact-head carry, whether it is required, and any refusal."""
+    got, required, refused = {}, [], None
     if e["reviewers"]:
         required.append("codex")
         got["codex"], _, refused = codex_read(e, head)
@@ -1106,7 +1176,7 @@ def verdict_of(e, head, notes, need):
             if got["codex"] is None:
                 got["codex"] = "clear"
                 notes.append(f"carried Codex verdict from {mark['from'][:10]}: {mark['reason']}")
-            return got, required
+            return got, required, refused
         a = (asks(e, "codex", head) or [None])[-1]
         if not a:
             need("codex not asked for this head (rerun open)")
@@ -1116,7 +1186,7 @@ def verdict_of(e, head, notes, need):
             need(
                 f"no codex verdict twenty minutes after the request at {a['at']} (not asked again)"
             )
-    return got, required
+    return got, required, refused
 
 
 def main_health(repo):
@@ -1184,6 +1254,7 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None):
         held.append(what)
         report(what)
 
+    e.pop("wait_snapshot", None)  # A held or failed sweep may not have read the checks and review.
     notes, v = [], view(e)
     head, auto = v["headRefOid"], v.get("autoMergeRequest") is not None
     line = {
@@ -1255,13 +1326,22 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None):
     line.update(failing=failing, pending=pending)
     for name in failing:
         need(f"check failing: {name}")
-    got, required = verdict_of(e, head, notes, need)
+    observed = check_snapshot(e, rows)
+    got, required, refused = verdict_of(e, head, notes, need)
     unresolved = [t for t in threads(e) if not t.get("isResolved")]
     line.update(reviews=got, required=required, unresolved=len(unresolved))
     e.update(
         checks={"failing": failing, "pending": pending, "rows": rows},
         reviews=got,
         unresolved=len(unresolved),
+        wait_snapshot=dict(
+            observed,
+            state="OPEN",
+            head=head,
+            verdict=got.get("codex"),
+            refused=refused,
+            threads=sorted(t["id"] for t in unresolved),
+        ),
     )
     for t in unresolved:
         need("unresolved thread: " + thread_text(t))
@@ -1551,20 +1631,6 @@ def wait_timeout(a, open_lanes):
     return max(budgets) + WAIT_GRACE_S
 
 
-def check_runs(e):
-    """Each check's (bucket, completedAt): a rerun changes completedAt even when the result is the same."""
-    r = run(
-        ["gh", "pr", "checks", str(e["pr"]), "-R", e["repo"], "--json", "name,bucket,completedAt"],
-        check=False,
-    )
-    try:
-        return {
-            c["name"]: [c.get("bucket"), c.get("completedAt")] for c in json.loads(r.stdout or "[]")
-        }
-    except (ValueError, KeyError, TypeError):
-        return {}
-
-
 _rc = None
 _named = {}
 
@@ -1587,14 +1653,30 @@ def gate_pending(e):
     run-check land reads them. With none (or an unreadable gate) every check counts, as before."""
     try:
         rc = run_check()
-        if e["lane"] not in _named:  # LOOP.md is fetched once a wait, not every read
-            _named[e["lane"]] = rc.globs(rc.loop_keys(e["worktree"]).get("ci-required"))
-        rows = rc.gate_rows(e["worktree"], e["pr"], _named[e["lane"]])
+        named = _named.get(e["lane"]) if read_deadline is not None else None
+        if named is None:  # LOOP.md is fetched once a wait, not every read
+            named = rc.globs(rc.loop_keys(e["worktree"]).get("ci-required"))
+            if read_deadline is not None:
+                _named[e["lane"]] = named
+        rows = rc.gate_rows(e["worktree"], e["pr"], named)
     except Deadline:
         raise
     except (Fail, Exception, SystemExit):
         return None
     return sorted(c["name"] for c in rows if c.get("bucket") == "pending") if rows else None
+
+
+def check_snapshot(e, rows):
+    failing, pending = map(sorted, check_buckets(rows))
+    gated = gate_pending(e)
+    # Completion times distinguish a rerun from an unchanged result.
+    runs = {c["name"]: [c.get("bucket"), c.get("completedAt")] for c in rows}
+    return dict(
+        failing=failing,
+        pending=pending,
+        runs=runs,
+        gate_pending=pending if gated is None else gated,
+    )
 
 
 def snapshot(e):
@@ -1603,14 +1685,7 @@ def snapshot(e):
     snap = {"state": v["state"], "head": v["headRefOid"]}
     if v["state"] != "OPEN":
         return snap
-    failing, pending = checks(e)
-    gated = gate_pending(e)
-    snap.update(
-        failing=sorted(failing),
-        pending=sorted(pending),
-        runs=check_runs(e),
-        gate_pending=sorted(pending) if gated is None else gated,
-    )
+    snap.update(check_snapshot(e, read_checks(e)))
     if e["reviewers"]:
         verdict, _, refused = codex_read(e, v["headRefOid"])
         snap.update(
@@ -1701,13 +1776,14 @@ def wait_loop(lanes, timeout, interval, deadline):
             except Fail:
                 failed += 1
                 continue
-            first = lane not in base
-            # The first read is also compared with the ledger: a merge, close or moved head that landed since the
-            # last sweep is a change, not a baseline.
-            old = base.get(lane) or {"state": "OPEN", "head": e["head"]}
+            old = base.get(lane)
+            if old is None:
+                old = e.get("wait_snapshot") or {}
+                if old.get("head") != e["head"]:
+                    # No comparable sweep observation: still notice a merge, close or moved head on the first read.
+                    old = dict(cur, state="OPEN", head=e["head"])
             base[lane] = cur
-            if not first or cur["state"] != "OPEN" or cur["head"] != e["head"]:
-                found += [{"lane": lane, "pr": e["pr"], "what": w} for w in changes(old, cur)]
+            found += [{"lane": lane, "pr": e["pr"], "what": w} for w in changes(old, cur)]
         errors = errors + 1 if failed == len(lanes) else 0
         if errors >= 3:
             raise Fail("gh failed for every open pull request three reads running")
