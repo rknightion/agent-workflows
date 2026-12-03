@@ -1,84 +1,99 @@
 # Runs
 
-A run is one root (Claude Code or pi, never Codex) working a goal across many tasks and landing them by pull request,
-attended or not. This page is the protocol; `run-claude.md` or `run-pi.md` holds what differs by harness. What must
-hold every time is enforced by a tool and listed under Gates; the rest is judgement.
+Protocol v5: one root (Claude Code, pi or agy, never Codex). Read `run-claude.md`, `run-pi.md` or `run-agy.md`.
+Optional, at any time: a coordinator (`run-coordinator.md`).
 
 ## Start
 
-Start in the operator's session, on his plain words (Claude Code has `/loop <what he wants>`; pi has no slash command,
-see `run-pi.md`).
-While he is present:
-1. Read the repository's `AGENTS.md` and `LOOP.md` (gate, landing, guarded paths, traps) and look at the work: what
-   he named, or the open issues labelled `ready`.
-2. Ask everything you need in one batch, recommendation first, including the approvals the goal implies: publishing
-   dashboards or alerts, enabling collectors, deploys and production rollouts. Record each answer in `AUTHORITY.md`.
-3. Write the run files in `codex/run-<YYYYMMDD>-<n>/` (n counts from 1 daily):
-   - `AUTHORITY.md`: first line `# Authority: <repo> run-<YYYYMMDD>-<n>`, then `protocol: v5`, then his answers word
-     for word, the rule for deciding what they do not cover, and what is off limits.
-   - `PLAN.md`: the lanes; any interface two lanes share, frozen before either starts; reserved migration numbers; the
-     check that proves each lane; and a mark on any lane where a wrong answer could still pass its check.
-   - `RESUME.md`: where state lives and what this run has learned, for a fresh context; under 12,000 bytes,
-     history in `LOG.md`.
-   - `PARKED.md` and `FOLLOWUPS.md`.
+Start on the owner's instruction while they are present. Read `AGENTS.md`, `LOOP.md` and named work or `label:ready`.
+Ask one batch, recommendation first, for implied approvals (publishing, collectors, rollouts). Create or use `codex/run-<YYYYMMDD>-<n>/`:
+- `AUTHORITY.md`: `# Authority: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5`, `Root: <harness>`, exact answers and limits.
+- `PLAN.md`: lanes, frozen seams, migration numbers, checks (flag wrong-answer-can-pass). `PARKED.md`, `FOLLOWUPS.md`,
+  `RESUME.md` (under 12,000 bytes).
+
+Over `ci-budget:` first prove a CI speed-up (7-day PR CI median, SQL in the private tracker procedure document). It sets priority only.
 
 ## Working
 
-- Do small things yourself; lanes for the rest: `worker` by default; `senior` for a shared interface, an unknown
-  cause, a security or privacy call, or a lane marked wrong-answer-can-pass; `reviewer` (fresh context) for the diffs
-  under Gates; `scout` for read-only mapping.
-- A brief gives the goal, check, scope and what to send back. A return gives the outcome, evidence (commands and
-  results), blockers, omissions and decisions.
-- Each lane works in its own worktree outside the checkout, on a branch `run-<YYYYMMDD>-<n>/<lane>`, on files no
-  other live lane owns.
-- Run 6 to 8 building lanes at once (pull requests awaiting CI or review do not count), starting one only while load
-  is under twice the CPU count and 4 GB is free.
-- Reap as work lands: after each landing run `run-check reap --run <run folder> --apply`. A lane that will not land
-  leaves a draft pull request or patch (see Stop). Keep the run folder small: one `sweep.json`
-  (`run-drive` writes it), CI logs by run id.
-- Builds, lints and tests beyond one package use the remote gate (`LOOP.md`), never the workstation.
-- A task parked twice does not go back as the same lane: give it one senior attempt with a different approach, or put
-  it to the operator in a paragraph.
-- Read every diff before it lands.
+- `worker`: build; `senior`: seams, diagnosis, safety or wrong-answer-can-pass; fresh `reviewer`; `scout`: map.
+  Give writers a worktree and branch `run-<YYYYMMDD>-<n>/<lane>`. Fetch base before dispatch. Missing base:
+  return `blocked`; root fixes the base, not the brief.
+- Default to whole issues: code, tests, self-check. Name blocked criteria; build the rest. Smaller briefs:
+  repair, review, compose, scout. Overlap or order holds landing, not dispatch; stack if needed.
+- Brief: goal, scope, check, return, barred commands. Read files, fixtures and issues. Design/review: verbatim
+  criteria, exclusions, deployment (`LOOP.md` or `AGENTS.md`: versions, data, restore, environments). Ask if missing;
+  do not assume stricter conditions. For pi, prepare a run-local `LANE.md` before dispatch; each brief gives its `Rules:` path.
+- Return v3 evidence and decisions: `complete` (proved), `candidate` (CI proof owed), `partial` (work left),
+  `blocked` (needs root), `failed`. `followups`: `title`, `finding`, `unmet` (AC list), `priority` (`p1`-`p3`), `refs` (issues).
+- Fill to target; refill on return. Median build <10m suggests small briefs. Local load never limits dispatch.
+  pi: `run-pi.md`; others: no cap, write none into run files. Host trouble: pause heavy local work only.
+- Before push: format changed files in write mode and light lint changed files/packages (`LOOP.md` or `just`).
+  Use available language servers. Brief these timed checks; fix own findings, defer timeouts to CI.
+  Tests, builds and codegen stay in CI except `local-gate:` or files generated to commit (bounded batches).
+  Full `gate:` once per head as required checks. Without CI run the narrowest test that proves it.
+- One status per open GitHub issue: `needs-triage`, `ready`, `queued`, `in-progress`, `blocked` (named wait),
+  `blocked-upstream` (linked wait), `needs-owner` (decision). Extras: `p1`-`p3`, `follow-up`. Re-read; back off if held.
+  Label before `Claim: <queued|in-progress> by <holder> at <UTC ISO 8601>`. Labels do not gate merges or evidence.
+  Public run holder: root's bare catalogue session UUID; save first, match prior IDs on resume.
+  Else `<owner/repo>:<run folder name>` (lowercase run GitHub origin) or session id.
 
 ## Land
 
-- Each pull request lands on its own through `run-check land` when required checks are green on the exact commit and
-  review is settled; `run-drive` (appendix) does the mechanics. The review table is `reference/review.md`. Ask for review as the pull request opens. Batch small related issues. A lane may build on an unmerged branch.
-- Two repair rounds per task; then what is left and not blocking goes on a follow-up issue and the change lands.
-  A finding marked blocker, security, privacy or data loss holds the merge. Fix lint and format failures in place.
-- Main red: fixing it is the first task and always in scope. Keep merging only if the failing job is a listed flake with
-  an open fix, or the pull request is the fix. If a merge turns a green job red, stop landing until it is fixed or
-  reverted. Dispatch at most twice what you can land.
+- Judge intent and criteria in the deployment (80/20, not a quota). Keep the design simple.
+  Block material gaps, false or missing proof, supported-version defects, security (authentication and authorisation),
+  privacy, secrets, migrations, destructive actions and data loss. Doubt here holds; otherwise follow up.
+  Name the criterion or class; review cannot widen scope.
+- Root reads diffs, triages and logs each FAIL. Two substantive repair rounds, one push each. Classify second FAIL
+  for owner/coordinator. Parked twice? Check intent; narrow non-blocking scope or criteria, land with follow-ups.
+  Real in-scope safety/correctness defects get one different senior attempt, then `needs-owner` or follow-up.
+- CI-only compatibility pushes do not count: never change accepted behaviour or weaken or remove a test,
+  assertion or guard. Log the head and why in `LOG.md`; review or behaviour fixes count. Exact-head required checks.
+  Record every skipped re-review with `run-drive carry-review`; [rules](carry-review.md).
+- `run-check land`, `run-drive` (appendix). Review at open. Batch small related issues.
+  Compose 3+ ready changes under ~50 lines on disjoint files; review together.
+- Intent met: `Closes #N`, `Evidence:` and linked follow-ups (including unavailable live acceptance). Gates still
+  apply. Otherwise `Refs #N`; release to `ready` or name the blocker.
+- `gh run rerun <id> --failed`, once for a listed flake; cite run id on issue. Repeat is a failure. One fix try
+  for proved flakes, then cut the slice with a follow-up, not a weaker gate. Renovate fails 4+ times on one check:
+  issue, stop-updating label, no hand push to `renovate/*`.
+- Main red: first fix it. Land only the fix or with a listed flake and open fix. A merge that breaks main stops
+  landing until fixed or reverted.
+- Red-proof drafts (test-only on old code) and scratch drafts (one hosted experiment): no secrets. Close unmerged
+  after lane return. Delete branches with scratch.
+
+## Checkpoints
+
+- `run-check folder --run <run folder>`; update `RESUME.md`. `AUTHORITY.md` (32 KiB): live rulings, numbered
+  coordinator decisions; archive spent ones in `AUTHORITY-HISTORY.md`. `LOG.md` (256 KiB): reasons and links.
+  PR/CI: `state.json`; derived: `status.json` except questions/stage. Park only in `PARKED.md`.
+  Coordinator: read `lanes.json` on wake; use `run-coordinator lanes --nudge` before Orca mail.
+- `scratch/`: briefs and artefacts. One `sweep.json`; after each landing run `run-check reap --run <run folder> --apply`.
 
 ## Questions
 
-Never block the run on a question. For a decision with a reversible recommended answer: proceed on it and record it in
-`RESUME.md` or `LOG.md` and in the closeout. Park only a destructive or irreversible step, spending money, or a
-credential, or an approval `AUTHORITY.md` lacks (an unnamed deploy or release, a security or privacy exposure,
-anything sent outside his repositories): write it in `PARKED.md` with your recommendation and carry on. Put parked questions to him in one batch on his return.
+Proceed on reversible recommendations; log them and note in closeout. Park irreversible or destructive steps,
+spend, credentials or missing approval in `PARKED.md` with recommendations. Ask in a batch; carry on.
 
 ## Stop
 
-Stop when the goal is met, the queue is empty, or three hours pass with nothing merged (say why):
-- `run-check reap --run <run folder>` is a dry run; with `--apply` it removes the run's merged worktrees: none may be
-  left. Work that did not land is a pushed branch with a draft pull request labelled `unlanded` (body: the lane's return)
-  or, where a push is not possible, a patch at
+Goal met, queue empty or three hours without a merge: stop; say why.
+- `run-check reap --run <run folder>` is a dry run; with `--apply` it removes merged worktrees. Close other PRs.
+  List branches (`run-check close --help`) or save
   `<run folder>/patches/<repository folder name>/<branch with % and / percent-encoded>.patch`.
-- Write `CLOSEOUT.md` in the run folder, about 300 words: first line `# Closeout: <repo> run-<YYYYMMDD>-<n>`, then
-  `protocol: v5`, then `## Landed` (`- #<n> <title>` per pull request), `## Parked`, `## Decisions needed`, `## Spend by role`.
-- Close each verified issue with the evidence in a comment.
-- `run-check close --run <run folder>` passes (`--repo <checkout>` per other repository).
+  Root uses `run-drive followups`: dedupe titles, label `follow-up`, include finding, branch, PR, unmet ACs, priority.
+- `CLOSEOUT.md` (~300 words): `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5`, `## Landed` (id/title),
+  `## Parked`, `## Decisions needed`, `## Spend by role`. Retained branches/worktrees need reasons; expire at 14 days
+  unless renewed. Close reports size and releases claims. Delete scratch, archive non-live `codex/` material.
+  On reopen timestamp old closeout; keep authority, rewrite closeout at stop.
+- Check `ci-required:` once on final main with all merges. Green main proves no issue.
+  `run-check close --run <run folder>` passes (`--repo <checkout>`; `--tracker-repo OWNER/REPO` if separate).
 
 ## Gates
 
-Tools enforce these; fix what one reports. `run-check` is `<plugin root>/bin/run-check`.
-
-- Required checks and the repository ruleset; merges carry `--match-head-commit`; no admin bypass or force push.
-- Only the root pushes, merges, deploys, uses ssh or writes issues; lanes hold no credentials.
-- `run-check land` refuses, until the root signs it off after a fresh-context review, a diff that widens an allowlist,
-  changes a baseline or snapshot, deletes or skips a test, or touches a path in `guarded-paths:`.
-- The staging guard (explicit paths only) and the bounded-wait check (no sleep loops).
-- `run-check close`: no run worktree left, every landing verified on main or listed as not, a small run folder.
-- Unattended (a file `UNATTENDED` in the run folder), the root's question prompt is refused.
-- No secret in a command line, log, issue or pull request.
+`<plugin root>/bin/run-check`: fix what one reports.
+- No local pass replaces required CI. CI can reuse identical-tree evidence. Pin merge with `--match-head-commit`;
+  no admin bypass or force push. Stage explicit paths; bound waits, no sleep loops. `UNATTENDED` blocks prompts.
+- Only root pushes, merges, deploys, uses ssh or writes issues. Lanes hold no credentials. No secrets in commands,
+  logs, issues or PRs.
+- `run-check land`: fresh review and root sign-off on wider allowlists, changed baselines/snapshots, skipped/deleted
+  tests and `guarded-paths:`. Close checks ledger, worktrees, preservation and folder size.

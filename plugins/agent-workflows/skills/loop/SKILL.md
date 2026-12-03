@@ -18,8 +18,9 @@ preparation session, charter, launch file or lint.
 
 What this plugin's hooks expect:
 
-- The run folder is `codex/run-<YYYYMMDD>-<n>/` in the repository checkout, `n` counting from 1 each
-  day. `AUTHORITY.md` starts `# Authority: <repo> run-<YYYYMMDD>-<n>`, then `protocol: v5`. The closeout
+- The run folder is `codex/run-<YYYYMMDD>-<n>/` in the repository checkout, `n` the day's lowest with
+  no folder yet. `AUTHORITY.md` starts `# Authority: <repo> run-<YYYYMMDD>-<n>`, then `protocol: v5`, then
+  `Root: Claude Code`. The closeout
   is `CLOSEOUT.md` there: `# Closeout: <repo> run-<YYYYMMDD>-<n>`, then `protocol: v5`, then
   `## Landed` (`- #<n> <title>` per pull request), `## Parked`, `## Decisions needed` and
   `## Spend by role`.
@@ -29,7 +30,8 @@ What this plugin's hooks expect:
   a row. When you are waiting on lanes, checks or a script, end the reply with a line starting
   `WAITING:`. Lanes are never affected.
 - Lanes are the pinned role agents `agent-workflows:worker`, `senior`, `senior-escalation`,
-  `reviewer`, `scout` and `composer`. A return is plain text whose first line is its `Status:`.
-  Read it and repair what you need; nothing rejects a return over its format.
+  `reviewer`, `scout` and `composer`. A return starts with a fenced `lane-return` v3 block, then evidence
+  in prose. The recorder still reads legacy `Status:` returns. Read the return and repair what you need;
+  nothing rejects a return over its format.
 
 Codex is not a run root: in Codex, say so and stop.

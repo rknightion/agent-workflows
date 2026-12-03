@@ -10,6 +10,7 @@ stderr (the status a Claude Code hook treats as a block).
     guard.py --command 'gh project item-add 1 --url u'
     guard.py < hook-payload.json        # a PreToolUse payload, or the bare command text
 """
+
 import argparse
 import json
 import os
@@ -20,15 +21,58 @@ import sys
 
 PROJECT_READS = {"list", "view", "item-list", "field-list"}
 GUARDED_PATH = re.compile(r"(?:^|/)(?:projectsV2|projects)(?:/|\?|$)")
-PROJECT_MUTATION = re.compile(r"project(?:v2|card|column)|(?:create|update|delete|close|copy|link|unlink)project", re.I)
+PROJECT_MUTATION = re.compile(
+    r"project(?:v2|card|column)|(?:create|update|delete|close|copy|link|unlink)project", re.I
+)
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
-SKIP_WORDS = {"{", "}", "!", "then", "do", "else", "elif", "if", "while", "until", "time", "builtin", "exec", "command", "nohup", "setsid", "caffeinate"}
+SKIP_WORDS = {
+    "{",
+    "}",
+    "!",
+    "then",
+    "do",
+    "else",
+    "elif",
+    "if",
+    "while",
+    "until",
+    "time",
+    "builtin",
+    "exec",
+    "command",
+    "nohup",
+    "setsid",
+    "caffeinate",
+}
 # Wrapper commands whose own options (and the value of those listed) come before the real command.
-WRAPPERS = {"env": {"-u"}, "xargs": {"-n", "-I", "-P", "-L", "-d", "-E", "-s", "-a"}, "sudo": {"-u", "-g", "-h", "-p", "-C", "-U"},
-            "nice": {"-n"}, "timeout": {"-k", "-s"}, "stdbuf": set()}
-API_VALUE_FLAGS = {"-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field", "--input", "-q", "--jq", "-t", "--template",
-                   "--cache", "--hostname", "-p", "--preview"}
+WRAPPERS = {
+    "env": {"-u"},
+    "xargs": {"-n", "-I", "-P", "-L", "-d", "-E", "-s", "-a"},
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-U"},
+    "nice": {"-n"},
+    "timeout": {"-k", "-s"},
+    "stdbuf": set(),
+}
+API_VALUE_FLAGS = {
+    "-X",
+    "--method",
+    "-H",
+    "--header",
+    "-f",
+    "--raw-field",
+    "-F",
+    "--field",
+    "--input",
+    "-q",
+    "--jq",
+    "-t",
+    "--template",
+    "--cache",
+    "--hostname",
+    "-p",
+    "--preview",
+}
 REPO_FLAGS = {"-R", "--repo"}
 SEPARATORS = re.compile(r"[;&|()<>\n]+")
 HELP = "the Project is closed and nothing writes it; track work with issues and labels (agent-workflows tools/tracker/README.md)"
@@ -84,7 +128,12 @@ def _heredocs(line, mode):
         elif line.startswith("<<", index):
             match = _HEREDOC.match(line, index)
             if match:
-                found.append((match.group(1) or match.group(2) or match.group(4), bool(match.group(1) or match.group(2) or match.group(3))))
+                found.append(
+                    (
+                        match.group(1) or match.group(2) or match.group(4),
+                        bool(match.group(1) or match.group(2) or match.group(3)),
+                    )
+                )
                 index = match.end() - 1
         index += 1
     return found, mode
@@ -103,7 +152,7 @@ def _heredoc_substitutions(body):
             while end < len(body) and depth:
                 depth += {"(": 1, ")": -1}.get(body[end], 0)
                 end += 1
-            found.append(body[start:end - 1])
+            found.append(body[start : end - 1])
             index = start
         elif char == "`":
             end = index + 1
@@ -111,7 +160,7 @@ def _heredoc_substitutions(body):
                 end += 2 if body[end] == "\\" else 1
             if end >= len(body):
                 break
-            found.append(body[index + 1:end])
+            found.append(body[index + 1 : end])
             index = end + 1
         else:
             index += 1
@@ -140,7 +189,9 @@ def _strip_heredocs(text):
             elif not quoted:
                 # An unquoted delimiter still lets the shell expand $(...) and backticks in the body; quotes there
                 # do not suppress them, only a backslash does.
-                out.extend(f"$({inner})" for inner in _heredoc_substitutions("\n".join(lines[index:end])))
+                out.extend(
+                    f"$({inner})" for inner in _heredoc_substitutions("\n".join(lines[index:end]))
+                )
             index = end + 1
     return "\n".join(out)
 
@@ -173,7 +224,7 @@ def _substitutions(text):
             while end < len(text) and depth:
                 depth += {"(": 1, ")": -1}.get(text[end], 0)
                 end += 1
-            found.append(text[start:end - 1])
+            found.append(text[start : end - 1])
             index = start
         elif char == "`":
             end = index + 1
@@ -181,7 +232,7 @@ def _substitutions(text):
                 end += 2 if text[end] == "\\" else 1
             if end >= len(text):
                 break
-            found.append(text[index + 1:end])
+            found.append(text[index + 1 : end])
             index = end + 1
         else:
             index += 1
@@ -205,7 +256,11 @@ def _segments(tokens):
             skip = False
         elif REDIRECT.fullmatch(token):
             skip = True
-        elif token.isdigit() and position + 1 < len(tokens) and REDIRECT.fullmatch(tokens[position + 1]):
+        elif (
+            token.isdigit()
+            and position + 1 < len(tokens)
+            and REDIRECT.fullmatch(tokens[position + 1])
+        ):
             continue
         elif SEPARATORS.fullmatch(token):
             if segment:
@@ -230,16 +285,22 @@ def _program(tokens):
             index += 1
             takes = WRAPPERS[name]
             if name == "timeout":
-                while index < len(tokens) and tokens[index] != "--" and tokens[index].startswith("-"):
+                while (
+                    index < len(tokens) and tokens[index] != "--" and tokens[index].startswith("-")
+                ):
                     index += 2 if tokens[index] in takes else 1
                 if index < len(tokens) and tokens[index] == "--":
                     index += 1
                 index += 1
                 continue
-            while index < len(tokens) and tokens[index] != "--" and (tokens[index].startswith("-") or ASSIGNMENT.fullmatch(tokens[index])):
+            while (
+                index < len(tokens)
+                and tokens[index] != "--"
+                and (tokens[index].startswith("-") or ASSIGNMENT.fullmatch(tokens[index]))
+            ):
                 index += 2 if tokens[index] in takes else 1
         else:
-            return name, tokens[index + 1:]
+            return name, tokens[index + 1 :]
     return None, []
 
 
@@ -273,7 +334,15 @@ def _gh_api(args):
         flag, equals, inline = arg.partition("=") if arg.startswith("--") else (arg, "", "")
         short = arg[:2] if arg.startswith("-") and not arg.startswith("--") else None
         if flag in API_VALUE_FLAGS or (short in API_VALUE_FLAGS and len(arg) > 2):
-            value = inline if equals else (arg[2:] if short in API_VALUE_FLAGS and len(arg) > 2 else (args[index + 1] if index + 1 < len(args) else ""))
+            value = (
+                inline
+                if equals
+                else (
+                    arg[2:]
+                    if short in API_VALUE_FLAGS and len(arg) > 2
+                    else (args[index + 1] if index + 1 < len(args) else "")
+                )
+            )
             name = flag if flag in API_VALUE_FLAGS else short
             if name in ("-X", "--method"):
                 method = value.upper()
@@ -310,7 +379,7 @@ def _gh(args):
     group, sub = words[0], words[1] if len(words) > 1 else ""
     if group == "project" and sub and sub not in PROJECT_READS:
         return f"gh project {sub}".strip()
-    if group == "api" and _gh_api(args[args.index("api") + 1:] if "api" in args else []):
+    if group == "api" and _gh_api(args[args.index("api") + 1 :] if "api" in args else []):
         return "gh api (a write to a Project path, or a GraphQL mutation of a Project)"
     return None
 
@@ -341,7 +410,9 @@ def _scan(text, found):
 _FALLBACK = re.compile(
     r"\bgh\s+(?:project\s+(?!list\b|view\b|item-list\b|field-list\b)\S+"
     r"|api\b.*(?:-X|--method)[ =]?(?:POST|PATCH|PUT|DELETE)\b.*projects"
-    r"|api\b.*\bmutation\b.*projectv2)", re.I)
+    r"|api\b.*\bmutation\b.*projectv2)",
+    re.I,
+)
 
 
 def check(command):
@@ -378,7 +449,9 @@ def main(argv=None, stdin=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--command", help="the shell command to check; default reads stdin")
     args = parser.parse_args(argv)
-    command = args.command if args.command is not None else _command_from((stdin or sys.stdin).read())
+    command = (
+        args.command if args.command is not None else _command_from((stdin or sys.stdin).read())
+    )
     problems = check(command)
     for problem in problems:
         print(problem, file=sys.stderr)

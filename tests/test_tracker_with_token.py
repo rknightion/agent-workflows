@@ -1,10 +1,21 @@
 """with-token: the JWT it signs, the calls it makes, and that the token reaches only the tracker's App requests."""
+
 import sys as _sys
 from pathlib import Path as _Path
 
 # The tracker's modules sit beside each other in tools/tracker, in this source tree or a published one.
-_TOOL = next(p for p in (_Path(__file__).resolve().parent.parent / "tools" / "tracker",
-                         _Path(__file__).resolve().parent.parent / "plugins" / "agent-workflows" / "tools" / "tracker") if p.is_dir())
+_TOOL = next(
+    p
+    for p in (
+        _Path(__file__).resolve().parent.parent / "tools" / "tracker",
+        _Path(__file__).resolve().parent.parent
+        / "plugins"
+        / "agent-workflows"
+        / "tools"
+        / "tracker",
+    )
+    if p.is_dir()
+)
 if str(_TOOL) not in _sys.path:
     _sys.path.insert(0, str(_TOOL))
 
@@ -43,9 +54,15 @@ class KeyFixture(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.key = Path(cls.tmp.name, "app.pem")
-        subprocess.run(["openssl", "genrsa", "-out", str(cls.key), "2048"], check=True, capture_output=True)
+        subprocess.run(
+            ["openssl", "genrsa", "-out", str(cls.key), "2048"], check=True, capture_output=True
+        )
         cls.pub = Path(cls.tmp.name, "pub.pem")
-        subprocess.run(["openssl", "rsa", "-in", str(cls.key), "-pubout", "-out", str(cls.pub)], check=True, capture_output=True)
+        subprocess.run(
+            ["openssl", "rsa", "-in", str(cls.key), "-pubout", "-out", str(cls.pub)],
+            check=True,
+            capture_output=True,
+        )
 
     @classmethod
     def tearDownClass(cls):
@@ -63,8 +80,11 @@ class JwtTests(KeyFixture):
         self.assertLess(claims["iat"], 1_800_000_000)
         sig = Path(self.tmp.name, "sig")
         sig.write_bytes(b64decode(signature))
-        verified = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(self.pub), "-signature", str(sig)],
-                                  input=f"{header}.{payload}".encode(), capture_output=True)
+        verified = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(self.pub), "-signature", str(sig)],
+            input=f"{header}.{payload}".encode(),
+            capture_output=True,
+        )
         self.assertEqual(verified.returncode, 0, verified.stderr)
 
     def test_a_key_openssl_cannot_use_is_a_setting_error(self):
@@ -86,14 +106,27 @@ class MintTests(KeyFixture):
         (self.app_dir / "private-key.pem").write_bytes(self.key.read_bytes())
 
     def env(self, **extra):
-        return {"HOME": self.root.name, "TRACKER_APP_CRED": "tracker-app", "CREDENTIALS_DIR": str(self.creds), **extra}
+        return {
+            "HOME": self.root.name,
+            "TRACKER_APP_CRED": "tracker-app",
+            "CREDENTIALS_DIR": str(self.creds),
+            **extra,
+        }
 
     def test_the_default_credentials_root_is_under_the_user_config_directory(self):
         home = {"HOME": "/h", "TRACKER_APP_CRED": "my-tracker"}
-        self.assertEqual(appmint.credential_dir(home), Path("/h", ".config", "tracker", "credentials", "github", "my-tracker"))
-        self.assertEqual(appmint.credential_dir({**home, "XDG_CONFIG_HOME": "/x"}), Path("/x", "tracker", "credentials", "github", "my-tracker"))
-        self.assertEqual(appmint.credential_dir({**home, "XDG_CONFIG_HOME": "/x", "CREDENTIALS_DIR": "/c"}),
-                         Path("/c/github/my-tracker"))
+        self.assertEqual(
+            appmint.credential_dir(home),
+            Path("/h", ".config", "tracker", "credentials", "github", "my-tracker"),
+        )
+        self.assertEqual(
+            appmint.credential_dir({**home, "XDG_CONFIG_HOME": "/x"}),
+            Path("/x", "tracker", "credentials", "github", "my-tracker"),
+        )
+        self.assertEqual(
+            appmint.credential_dir({**home, "XDG_CONFIG_HOME": "/x", "CREDENTIALS_DIR": "/c"}),
+            Path("/c/github/my-tracker"),
+        )
 
     def test_mint_scopes_the_token_to_the_repository_and_resolves_the_slug(self):
         answers = [(200, {"id": 42}), (201, {"token": MINTED}), (200, {"slug": "example-tracker"})]
@@ -118,10 +151,22 @@ class WithTokenTests(unittest.TestCase):
         self.addCleanup(self.gh.cleanup)
 
     def run_with_token(self, *argv, **extra):
-        env = self.gh.env(TRACKER_APP_CRED="absent-app", CREDENTIALS_DIR=str(Path(self.gh.root, "no-such-tree")),
-                          TRACKER_ISSUE_IDENTITY="app", TRACKER_PROJECT_IDENTITY="user", TRACKER_PROJECT="7", **extra)
-        return subprocess.run([sys.executable, "-E", "-s", str(HERE / "with-token"), *argv], env=env, capture_output=True,
-                              text=True, timeout=60, check=False)
+        env = self.gh.env(
+            TRACKER_APP_CRED="absent-app",
+            CREDENTIALS_DIR=str(Path(self.gh.root, "no-such-tree")),
+            TRACKER_ISSUE_IDENTITY="app",
+            TRACKER_PROJECT_IDENTITY="user",
+            TRACKER_PROJECT="7",
+            **extra,
+        )
+        return subprocess.run(
+            [sys.executable, "-E", "-s", str(HERE / "with-token"), *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
 
     def test_it_runs_the_tracker_without_any_credential(self):
         self.gh.route(rf"GET /repos/{REPO}/issues/5", issue(5, "Five"))

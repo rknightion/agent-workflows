@@ -17,6 +17,36 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN = os.path.join(ROOT, "plugins", "agent-workflows")
 
 BIN = os.path.join(PLUGIN, "bin")
+PROTOCOL = os.path.join(PLUGIN, "protocol", "loop")
+
+# The published wording is approved as a whole, not just a set of keywords.
+CARRY_REVIEW_POLICY = """\
+## Carrying a review verdict
+
+A clear verdict may carry to a new head only when one of these holds:
+
+- base: the base branch moved and left the reviewed change untouched.
+- tests: the new head only changes tests, and weakens, skips or
+  deletes none.
+- fix: the new head is a small fix to a review finding.
+
+Never carry for:
+
+- guarded work: guarded paths, authentication or permissions, secrets,
+  privacy, migrations or destructive data changes, deployment or release.
+- a large refactor, or a large change whose fix departs from the
+  reviewer's suggestion.
+
+Those need a fresh verdict on the new head. Compare both diffs before
+attesting. If you cannot show that carry applies, ask for a new review.
+Record it with run-drive carry-review and a reason safe to publish.
+Required checks must still pass on the exact new head.
+"""
+
+
+def unwrap_markdown(text):
+    # Ignore soft wraps, keeping paragraph breaks, headings, list items and hard line breaks.
+    return re.sub(r"(?<=\S)\n[ \t]*(?=[^\s#-])", " ", text.strip())
 
 
 def read(*parts):
@@ -39,12 +69,20 @@ class Manifests(unittest.TestCase):
 
     def test_hook_commands_name_scripts_that_exist(self):
         hooks = json.loads(read(PLUGIN, "hooks", "hooks.json"))["hooks"]
-        commands = [h["command"] for event in hooks.values() for group in event for h in group["hooks"]]
+        commands = [
+            h["command"] for event in hooks.values() for group in event for h in group["hooks"]
+        ]
         # The run gate, the lane-return record and the tmux session lifecycle hook must all ship.
         # The Python hooks name the launcher first, then their script.
-        self.assertEqual({s for c in commands for s in re.findall(r'scripts/[^"]+', c)},
-                         {"scripts/py3", "scripts/run_gate.py", "scripts/lane_return.py",
-                          "scripts/tmux_title_state.sh"})
+        self.assertEqual(
+            {s for c in commands for s in re.findall(r'scripts/[^"]+', c)},
+            {
+                "scripts/py3",
+                "scripts/run_gate.py",
+                "scripts/lane_return.py",
+                "scripts/tmux_title_state.sh",
+            },
+        )
         for command in commands:
             for script in re.findall(r'"\$\{CLAUDE_PLUGIN_ROOT\}/([^"]+)"', command):
                 self.assertTrue(os.path.isfile(os.path.join(PLUGIN, script)), script)
@@ -60,8 +98,13 @@ class Programs(unittest.TestCase):
 
     def run_program(self, name, *args):
         with tempfile.TemporaryDirectory() as elsewhere:
-            return subprocess.run([sys.executable, os.path.join(BIN, name), *args], cwd=elsewhere,
-                                  capture_output=True, text=True, timeout=60)
+            return subprocess.run(
+                [sys.executable, os.path.join(BIN, name), *args],
+                cwd=elsewhere,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
 
     def test_run_check_and_run_drive_start(self):
         for name, verb in (("run-check", "land"), ("run-drive", "sweep")):
@@ -70,12 +113,33 @@ class Programs(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(verb, result.stdout)
 
+    def test_carry_review_brief_links_to_the_approved_policy(self):
+        brief = unwrap_markdown(read(PROTOCOL, "run.md"))
+        self.assertRegex(brief, r"`run-drive carry-review`[^\n]*\[[^\]\n]+\]\(carry-review\.md\)")
+        self.assertIn("Review at open.", brief)
+        self.assertNotIn("`reference/review.md`", brief)
+        policy_path = os.path.join(PROTOCOL, "carry-review.md")
+        self.assertTrue(os.path.isfile(policy_path), "the run brief's policy link is broken")
+        self.assertEqual(unwrap_markdown(read(policy_path)), unwrap_markdown(CARRY_REVIEW_POLICY))
+
+    def test_carry_review_help_points_to_the_policy_beside_the_brief(self):
+        result = self.run_program("run-drive", "carry-review", "--help")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "'Carrying a review verdict' in carry-review.md next to the protocol's run.md",
+            " ".join(result.stdout.split()),
+        )
+        self.assertTrue(os.path.isfile(os.path.join(PROTOCOL, "run.md")))
+        self.assertTrue(os.path.isfile(os.path.join(PROTOCOL, "carry-review.md")))
+
     def test_wait_until_returns_when_the_test_passes(self):
         result = self.run_program("wait-until", "--timeout", "5s", "--what", "x", "--", "true")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wait_until_times_out_with_124(self):
-        result = self.run_program("wait-until", "--timeout", "1s", "--every", "0.2", "--what", "x", "--", "false")
+        result = self.run_program(
+            "wait-until", "--timeout", "1s", "--every", "0.2", "--what", "x", "--", "false"
+        )
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertIn("TIMED OUT", result.stderr)
 
@@ -98,7 +162,9 @@ class WaitUntilStart(unittest.TestCase):
         launcher = read(PLUGIN, "scripts", "py3")
         for candidate in self.HOMEBREW:
             self.assertIn(candidate, launcher)
-        launcher = launcher.replace(self.HOMEBREW[0], self.brew).replace(self.HOMEBREW[1], self.brew + "-absent")
+        launcher = launcher.replace(self.HOMEBREW[0], self.brew).replace(
+            self.HOMEBREW[1], self.brew + "-absent"
+        )
         self.write("plugin/scripts/py3", launcher)
         self.program = self.write("plugin/bin/wait-until", read(BIN, "wait-until"))
 
@@ -114,9 +180,24 @@ class WaitUntilStart(unittest.TestCase):
         return self.write(rel, f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
 
     def run_it(self, *test_command, program=None, path=None):
-        return subprocess.run([program or self.program, "--timeout", "2s", "--every", "0.2", "--what", "a b", "--",
-                               *test_command], cwd=self.root, capture_output=True, text=True, timeout=30,
-                              env={"PATH": path or self.path})
+        return subprocess.run(
+            [
+                program or self.program,
+                "--timeout",
+                "2s",
+                "--every",
+                "0.2",
+                "--what",
+                "a b",
+                "--",
+                *test_command,
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={"PATH": path or self.path},
+        )
 
     def assert_exit_codes_are_exact(self):
         for script, code in (("exit 0", 0), ("exit 2", 3)):
@@ -135,9 +216,26 @@ class WaitUntilStart(unittest.TestCase):
 
     def test_a_timeout_still_exits_124(self):
         self.python_at("brew/python3.15")
-        result = subprocess.run([self.program, "--timeout", "1s", "--every", "0.2", "--what", "x", "--", "/bin/sh", "-c",
-                                 "exit 1"], cwd=self.root, capture_output=True, text=True, timeout=30,
-                                env={"PATH": self.path})
+        result = subprocess.run(
+            [
+                self.program,
+                "--timeout",
+                "1s",
+                "--every",
+                "0.2",
+                "--what",
+                "x",
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 1",
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={"PATH": self.path},
+        )
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
 
     def test_a_symlink_to_it_still_finds_the_launcher(self):
@@ -158,7 +256,9 @@ class WaitUntilStart(unittest.TestCase):
         os.symlink(self.program, link)
         for program in (self.program, link):
             with self.subTest(program=program):
-                result = self.run_it("/bin/sh", "-c", "exit 0", program=program, path=f".:{self.path}")
+                result = self.run_it(
+                    "/bin/sh", "-c", "exit 0", program=program, path=f".:{self.path}"
+                )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(os.path.exists(marker))
 
@@ -176,12 +276,14 @@ class LoopSkill(unittest.TestCase):
         for rel in paths:
             self.assertTrue(os.path.isfile(os.path.join(PLUGIN, rel)), rel)
 
-    def test_the_lane_agents_return_plain_text_with_a_status_line(self):
+    def test_the_lane_agents_return_a_v3_block(self):
         for name in ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout"):
             with self.subTest(agent=name):
                 text = read(PLUGIN, "agents", name + ".md")
-                self.assertIn("Its first line is `Status: complete`", " ".join(text.split()))
-                self.assertNotIn("lane-return", text)
+                block = re.search(r"```lane-return\n(.*?)\n```", text, re.S)
+                self.assertIsNotNone(block)
+                self.assertEqual(json.loads(block.group(1))["v"], 3)
+                self.assertIn("`candidate`", text)
 
 
 if __name__ == "__main__":

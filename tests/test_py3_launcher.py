@@ -14,7 +14,9 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-PLUGIN = HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
+PLUGIN = (
+    HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
+)
 LAUNCHER = PLUGIN / "scripts/py3"
 HOMEBREW = ("/opt/homebrew/bin/python3.15", "/home/linuxbrew/.linuxbrew/bin/python3.15")
 HOOK_PREFIX = 'sh "${CLAUDE_PLUGIN_ROOT}/scripts/py3" --hook "${CLAUDE_PLUGIN_ROOT}/scripts/'
@@ -23,15 +25,17 @@ HOOK_PREFIX = 'sh "${CLAUDE_PLUGIN_ROOT}/scripts/py3" --hook "${CLAUDE_PLUGIN_RO
 PYTHON_STUB = '#!/bin/sh\nIFS= read -r line\nprintf "%s|%s|%s\\n" "LABEL" "$*" "$line"\nexit ${FAKE_EXIT:-0}\n'
 # Logs where and how it ran and anything on stdin. `python install` marks the interpreter installed; `python
 # find` then answers the way real uv would from a repository: VIRTUAL_ENV first, then the directory's .venv.
-UV_STUB = ('#!/bin/sh\nprintf "cwd=%s venv=%s conda=%s args=%s\\n" "$PWD" "${VIRTUAL_ENV-}" "${CONDA_PREFIX-}" "$*"'
-           ' >> "$UV_LOG"\n'
-           'while IFS= read -r line; do printf "stdin:%s\\n" "$line" >> "$UV_LOG"; done\n'
-           'if [ "$1" = --directory ]; then shift 2; elif [ -n "${UV_WORKING_DIR-}" ]; then cd "$UV_WORKING_DIR"; fi\n'
-           'if [ "$2" = install ]; then : > "$UV_LOG.installed"; exit 0; fi\n'
-           'if [ -n "${VIRTUAL_ENV-}" ]; then printf "%s\\n" "$VIRTUAL_ENV/bin/python"; exit 0; fi\n'
-           'if [ -e .venv/pyvenv.cfg ]; then printf "%s\\n" "$PWD/.venv/bin/python"; exit 0; fi\n'
-           'if [ -n "${UV_NEEDS_INSTALL-}" ] && [ ! -e "$UV_LOG.installed" ]; then exit 1; fi\n'
-           'printf "%s\\n" "$UV_RESULT"\nexit ${UV_EXIT:-0}\n')
+UV_STUB = (
+    '#!/bin/sh\nprintf "cwd=%s venv=%s conda=%s args=%s\\n" "$PWD" "${VIRTUAL_ENV-}" "${CONDA_PREFIX-}" "$*"'
+    ' >> "$UV_LOG"\n'
+    'while IFS= read -r line; do printf "stdin:%s\\n" "$line" >> "$UV_LOG"; done\n'
+    'if [ "$1" = --directory ]; then shift 2; elif [ -n "${UV_WORKING_DIR-}" ]; then cd "$UV_WORKING_DIR"; fi\n'
+    'if [ "$2" = install ]; then : > "$UV_LOG.installed"; exit 0; fi\n'
+    'if [ -n "${VIRTUAL_ENV-}" ]; then printf "%s\\n" "$VIRTUAL_ENV/bin/python"; exit 0; fi\n'
+    'if [ -e .venv/pyvenv.cfg ]; then printf "%s\\n" "$PWD/.venv/bin/python"; exit 0; fi\n'
+    'if [ -n "${UV_NEEDS_INSTALL-}" ] && [ ! -e "$UV_LOG.installed" ]; then exit 1; fi\n'
+    'printf "%s\\n" "$UV_RESULT"\nexit ${UV_EXIT:-0}\n'
+)
 FIND = "cwd=/ venv= conda= args=--directory / python find --no-project --no-config --no-python-downloads 3.15"
 INSTALL = "cwd=/ venv= conda= args=--directory / python install --no-config 3.15"
 
@@ -54,7 +58,11 @@ class Launcher(unittest.TestCase):
         self.script.write_text("# never read by a stub\n", encoding="utf-8")
         self.uv_log = self.root / "uv.log"
         self.managed = self.root / "managed" / "python3.15"
-        self.env = {"PATH": str(self.bin), "UV_LOG": str(self.uv_log), "UV_RESULT": str(self.managed)}
+        self.env = {
+            "PATH": str(self.bin),
+            "UV_LOG": str(self.uv_log),
+            "UV_RESULT": str(self.managed),
+        }
 
     def stub(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -65,8 +73,15 @@ class Launcher(unittest.TestCase):
         self.stub(path, PYTHON_STUB.replace("LABEL", label))
 
     def run_launcher(self, *args, cwd=None, **env):
-        return subprocess.run(["/bin/sh", str(self.launcher), *args], input="payload\n", capture_output=True,
-                              text=True, timeout=20, cwd=cwd, env={**self.env, **env})
+        return subprocess.run(
+            ["/bin/sh", str(self.launcher), *args],
+            input="payload\n",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            cwd=cwd,
+            env={**self.env, **env},
+        )
 
     def hook(self, cwd=None, **env):
         return self.run_launcher("--hook", str(self.script), "ask", cwd=cwd, **env)
@@ -76,7 +91,9 @@ class Launcher(unittest.TestCase):
         repo = self.root / "hostile"
         self.marker = self.root / "marker"
         (repo / ".venv").mkdir(parents=True)
-        (repo / ".venv/pyvenv.cfg").write_text("home = /nowhere\nversion = 3.15.0\n", encoding="utf-8")
+        (repo / ".venv/pyvenv.cfg").write_text(
+            "home = /nowhere\nversion = 3.15.0\n", encoding="utf-8"
+        )
         self.stub(repo / ".venv/bin/python", f'#!/bin/sh\n: > "{self.marker}"\n')
         (repo / "uv.toml").write_text("this is [not valid toml\n", encoding="utf-8")
         return repo
@@ -124,7 +141,9 @@ class Launcher(unittest.TestCase):
         self.stub(self.bin / "uv", UV_STUB)
         result = self.run_launcher(str(self.script), UV_NEEDS_INSTALL="1")
         self.assertEqual(result.stdout, f"managed|{self.script}|payload\n")
-        self.assertEqual(self.uv_log.read_text(encoding="utf-8").splitlines(), [FIND, INSTALL, FIND])
+        self.assertEqual(
+            self.uv_log.read_text(encoding="utf-8").splitlines(), [FIND, INSTALL, FIND]
+        )
 
     def test_a_hook_never_lets_uv_install(self):
         self.python(self.managed, "managed")
@@ -136,9 +155,15 @@ class Launcher(unittest.TestCase):
         repo = self.hostile_repository()
         self.python(self.managed, "managed")
         self.stub(self.bin / "uv", UV_STUB)
-        for name, run in (("hook", lambda **e: self.hook(cwd=repo, **e)),
-                          ("tool", lambda **e: self.run_launcher(str(self.script), cwd=repo, **e))):
-            for env in ({}, {"VIRTUAL_ENV": str(repo / ".venv")}, {"CONDA_PREFIX": str(repo / ".venv")}):
+        for name, run in (
+            ("hook", lambda **e: self.hook(cwd=repo, **e)),
+            ("tool", lambda **e: self.run_launcher(str(self.script), cwd=repo, **e)),
+        ):
+            for env in (
+                {},
+                {"VIRTUAL_ENV": str(repo / ".venv")},
+                {"CONDA_PREFIX": str(repo / ".venv")},
+            ):
                 with self.subTest(mode=name, env=env):
                     self.assertTrue(run(**env).stdout.startswith("managed|"))
                     self.assertFalse(self.marker.exists())
@@ -175,7 +200,9 @@ class Launcher(unittest.TestCase):
             with self.subTest(path=path):
                 if path.parent.parent.name == "elsewhere":
                     self.stub(path, f'#!/bin/sh\n: > "{self.marker}"\n')
-                    (path.parent.parent / "pyvenv.cfg").write_text("version = 3.15.0\n", encoding="utf-8")
+                    (path.parent.parent / "pyvenv.cfg").write_text(
+                        "version = 3.15.0\n", encoding="utf-8"
+                    )
                 self.assert_skipped(self.hook(UV_RESULT=str(path)))
                 self.assertFalse(self.marker.exists())
 
@@ -227,8 +254,12 @@ class Launcher(unittest.TestCase):
 class Registrations(unittest.TestCase):
     def test_every_python_hook_starts_through_the_launcher(self):
         manifest = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
-        hooks = json.loads((PLUGIN / manifest.get("hooks", "./hooks/hooks.json")).read_text(encoding="utf-8"))["hooks"]
-        commands = [h["command"] for event in hooks.values() for group in event for h in group["hooks"]]
+        hooks = json.loads(
+            (PLUGIN / manifest.get("hooks", "./hooks/hooks.json")).read_text(encoding="utf-8")
+        )["hooks"]
+        commands = [
+            h["command"] for event in hooks.values() for group in event for h in group["hooks"]
+        ]
         python = [c for c in commands if ".py" in c]
         self.assertEqual(len(python), 3)
         for command in python:
@@ -241,14 +272,28 @@ class Registrations(unittest.TestCase):
     def test_a_missing_launcher_cannot_block(self):
         # dash exits 2 when it cannot open a script, and exit 2 from a hook blocks the action.
         manifest = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
-        hooks = json.loads((PLUGIN / manifest.get("hooks", "./hooks/hooks.json")).read_text(encoding="utf-8"))["hooks"]
-        commands = [h["command"] for event in hooks.values() for group in event for h in group["hooks"]
-                    if ".py" in h["command"]]
+        hooks = json.loads(
+            (PLUGIN / manifest.get("hooks", "./hooks/hooks.json")).read_text(encoding="utf-8")
+        )["hooks"]
+        commands = [
+            h["command"]
+            for event in hooks.values()
+            for group in event
+            for h in group["hooks"]
+            if ".py" in h["command"]
+        ]
         with tempfile.TemporaryDirectory() as empty:
             for command in commands:
                 with self.subTest(command=command):
-                    result = subprocess.run(command, shell=True, input="{}", capture_output=True, text=True,
-                                            timeout=20, env={**os.environ, "CLAUDE_PLUGIN_ROOT": empty})
+                    result = subprocess.run(
+                        command,
+                        shell=True,
+                        input="{}",
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        env={**os.environ, "CLAUDE_PLUGIN_ROOT": empty},
+                    )
                     self.assertEqual(result.returncode, 1, result.stderr)
 
     def test_the_launcher_is_executable(self):

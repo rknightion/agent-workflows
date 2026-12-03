@@ -8,6 +8,7 @@ lie in the credentials tree, ${CREDENTIALS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config
 (POST /app/installations/<id>/access_tokens with {"repositories": ["<name>"]}). The token's permissions are the
 installation's own; they are not narrowed here. Nothing here prints, logs or exports the JWT, the token or the key.
 """
+
 import base64
 import json
 import os
@@ -41,11 +42,20 @@ def make_jwt(app_id, key_path, now=None):
     """Sign a ten-minute-at-most RS256 JWT for the App; openssl reads the key file, which this never opens."""
     now = int(now if now is not None else time.time())
     head = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
-    body = _b64(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, separators=(",", ":")).encode())
+    body = _b64(
+        json.dumps(
+            {"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, separators=(",", ":")
+        ).encode()
+    )
     try:
-        signed = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key_path)], input=f"{head}.{body}".encode(),
-                                capture_output=True, check=False, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
+        signed = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(key_path)],
+            input=f"{head}.{body}".encode(),
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except OSError, subprocess.TimeoutExpired:
         raise MintError(SETTING, "openssl could not run") from None
     if signed.returncode != 0 or not signed.stdout:
         raise MintError(SETTING, "openssl could not sign with the App's private key file")
@@ -53,7 +63,11 @@ def make_jwt(app_id, key_path, now=None):
 
 
 def _call(method, path, jwt, body=None):
-    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": API_VERSION, "Authorization": "Bearer " + jwt}
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": API_VERSION,
+        "Authorization": "Bearer " + jwt,
+    }
     data = None
     if method == "POST":
         data = json.dumps(body if body is not None else {}).encode()
@@ -71,9 +85,14 @@ def _call(method, path, jwt, body=None):
             pass
         finally:
             error.close()
-        raise MintError(GITHUB, f"GitHub answered {error.code} to {method} {path.split('?', 1)[0]}: {str(message)[:200]}") from None
+        raise MintError(
+            GITHUB,
+            f"GitHub answered {error.code} to {method} {path.split('?', 1)[0]}: {str(message)[:200]}",
+        ) from None
     except (urllib.error.URLError, OSError, ValueError) as error:
-        raise MintError(GITHUB, f"could not reach GitHub for {path} ({type(error).__name__})") from None
+        raise MintError(
+            GITHUB, f"could not reach GitHub for {path} ({type(error).__name__})"
+        ) from None
     if not isinstance(answer, dict):
         raise MintError(GITHUB, f"GitHub's answer to {path} is not an object")
     return answer
@@ -84,7 +103,7 @@ def read_env_file(path):
     values = {}
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    except OSError, UnicodeDecodeError:
         raise MintError(SETTING, f"cannot read {path}") from None
     for line in text.splitlines():
         line = line.strip()
@@ -105,8 +124,13 @@ def credential_dir(env):
     """The App's directory in the credentials tree, named by TRACKER_APP_CRED (a plain name, never a path)."""
     name = env.get("TRACKER_APP_CRED") or ""
     if not CRED_NAME.fullmatch(name) or name in (".", ".."):
-        raise MintError(SETTING, "TRACKER_APP_CRED is not set to a directory name under github/ in the credentials tree")
-    config = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".config")
+        raise MintError(
+            SETTING,
+            "TRACKER_APP_CRED is not set to a directory name under github/ in the credentials tree",
+        )
+    config = env.get("XDG_CONFIG_HOME") or os.path.join(
+        env.get("HOME") or os.path.expanduser("~"), ".config"
+    )
     root = env.get("CREDENTIALS_DIR") or os.path.join(config, "tracker", "credentials")
     return Path(root) / "github" / name
 
@@ -128,12 +152,18 @@ def mint(env, repo, now=None):
     if isinstance(installation, bool) or not isinstance(installation, int):
         raise MintError(GITHUB, f"GitHub named no installation of the App on {repo}")
     name = repo.split("/", 1)[1]
-    token = _call("POST", f"/app/installations/{installation}/access_tokens", jwt, {"repositories": [name]}).get("token")
+    token = _call(
+        "POST", f"/app/installations/{installation}/access_tokens", jwt, {"repositories": [name]}
+    ).get("token")
     if not isinstance(token, str) or not token:
         raise MintError(GITHUB, "GitHub's answer held no token")
     # Always resolved, whatever TRACKER_APP_LOGIN says: a caller comparing authors needs the App's real login.
     slug = settings.get("GITHUB_APP_SLUG") or None
     if slug is None:
         slug = _call("GET", "/app", jwt).get("slug")
-    login = f"{slug}[bot]" if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9-]{1,100}", slug) else None
+    login = (
+        f"{slug}[bot]"
+        if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9-]{1,100}", slug)
+        else None
+    )
     return token, login

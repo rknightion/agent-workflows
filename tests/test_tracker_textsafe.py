@@ -1,10 +1,21 @@
 """Escaping and the PII sweep: what the tracker is allowed to put in front of GitHub."""
+
 import sys as _sys
 from pathlib import Path as _Path
 
 # The tracker's modules sit beside each other in tools/tracker, in this source tree or a published one.
-_TOOL = next(p for p in (_Path(__file__).resolve().parent.parent / "tools" / "tracker",
-                         _Path(__file__).resolve().parent.parent / "plugins" / "agent-workflows" / "tools" / "tracker") if p.is_dir())
+_TOOL = next(
+    p
+    for p in (
+        _Path(__file__).resolve().parent.parent / "tools" / "tracker",
+        _Path(__file__).resolve().parent.parent
+        / "plugins"
+        / "agent-workflows"
+        / "tools"
+        / "tracker",
+    )
+    if p.is_dir()
+)
 if str(_TOOL) not in _sys.path:
     _sys.path.insert(0, str(_TOOL))
 
@@ -22,11 +33,18 @@ import textsafe
 
 class EscapeTests(unittest.TestCase):
     def test_mentions_are_wrapped_so_they_notify_nobody(self):
-        self.assertEqual(textsafe.escape("ask @octocat and @org/team"), "ask `@octocat` and `@org/team`")
+        self.assertEqual(
+            textsafe.escape("ask @octocat and @org/team"), "ask `@octocat` and `@org/team`"
+        )
 
     def test_a_mention_after_any_non_word_character_is_wrapped(self):
-        self.assertEqual(textsafe.escape("done.@octocat and @@x and (@y) and a/@z"), "done.`@octocat` and @`@x` and (`@y`) and a/`@z`")
-        self.assertEqual(textsafe.escape("foo-#12 and x/#13 and (#14)"), "foo-`#12` and x/`#13` and (`#14`)")
+        self.assertEqual(
+            textsafe.escape("done.@octocat and @@x and (@y) and a/@z"),
+            "done.`@octocat` and @`@x` and (`@y`) and a/`@z`",
+        )
+        self.assertEqual(
+            textsafe.escape("foo-#12 and x/#13 and (#14)"), "foo-`#12` and x/`#13` and (`#14`)"
+        )
 
     def test_a_backslash_before_a_reference_cannot_swallow_the_opening_backtick(self):
         self.assertEqual(textsafe.escape("\\@octocat"), "\\\\`@octocat`")
@@ -47,7 +65,14 @@ class EscapeTests(unittest.TestCase):
         self.assertEqual(textsafe.escape("foo@octocat@other"), "foo@octocat@other")
 
     def test_entity_spellings_of_at_and_hash_are_neutralised(self):
-        for text in ("&#64;octocat", "&#x40;octocat", "&commat;octocat", "&#35;12", "&#x23;12", "&num;12"):
+        for text in (
+            "&#64;octocat",
+            "&#x40;octocat",
+            "&commat;octocat",
+            "&#35;12",
+            "&#x23;12",
+            "&num;12",
+        ):
             with self.subTest(text=text):
                 out = textsafe.escape(text)
                 self.assertTrue(out.startswith("&amp;"), out)
@@ -66,7 +91,10 @@ class EscapeTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2)
 
     def test_bare_issue_references_are_wrapped_so_they_cross_link_nothing(self):
-        self.assertEqual(textsafe.escape("see #12 and example-org/example#13."), "see `#12` and `example-org/example#13`.")
+        self.assertEqual(
+            textsafe.escape("see #12 and example-org/example#13."),
+            "see `#12` and `example-org/example#13`.",
+        )
 
     def test_code_spans_and_fences_are_left_alone(self):
         text = "keep `@x #1` here\n```\n@y #2\n```\nbut @z #3"
@@ -79,17 +107,26 @@ class EscapeTests(unittest.TestCase):
 
     def test_a_span_never_reaches_across_a_line_so_a_block_marker_cannot_hide_a_mention(self):
         text = "note `flag\n## follow-up @octocat\nand `more` text"
-        self.assertEqual(textsafe.escape(text), "note &#96;flag\n## follow-up `@octocat`\nand `more` text")
+        self.assertEqual(
+            textsafe.escape(text), "note &#96;flag\n## follow-up `@octocat`\nand `more` text"
+        )
 
     def test_only_a_closed_fence_protects_what_is_inside_it(self):
-        self.assertEqual(textsafe.escape("````\n@x\n```\n@y\n````\n@z"), "````\n@x\n```\n@y\n````\n`@z`")
+        self.assertEqual(
+            textsafe.escape("````\n@x\n```\n@y\n````\n@z"), "````\n@x\n```\n@y\n````\n`@z`"
+        )
         self.assertEqual(textsafe.escape("~~~\n@x\n~~~\n@z"), "~~~\n@x\n~~~\n`@z`")
-        self.assertEqual(textsafe.escape("```\n@x\nnever closed @z"), "&#96;&#96;&#96;\n`@x`\nnever closed `@z`")
+        self.assertEqual(
+            textsafe.escape("```\n@x\nnever closed @z"), "&#96;&#96;&#96;\n`@x`\nnever closed `@z`"
+        )
         self.assertEqual(textsafe.escape("```py\r\n@x\r\n```\r\n@z"), "```py\r\n@x\r\n```\r\n`@z`")
 
     def test_a_backslash_or_a_longer_run_gives_no_protection(self):
         self.assertEqual(textsafe.escape("\\`@user`"), "\\&#96;`@user`&#96;")
-        self.assertEqual(textsafe.escape("code `` a `@x` b `` then @y"), "code &#96;&#96; a `@x` b &#96;&#96; then `@y`")
+        self.assertEqual(
+            textsafe.escape("code `` a `@x` b `` then @y"),
+            "code &#96;&#96; a `@x` b &#96;&#96; then `@y`",
+        )
 
     def test_many_unclosed_openers_cost_near_linear_time(self):
         started = time.monotonic()
@@ -98,7 +135,10 @@ class EscapeTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 3)
 
     def test_a_shorter_opener_still_finds_the_closer_a_longer_unclosed_one_could_not(self):
-        self.assertEqual(textsafe.escape("````\n@a\n```\n@b\n```\n@c"), "&#96;&#96;&#96;&#96;\n`@a`\n```\n@b\n```\n`@c`")
+        self.assertEqual(
+            textsafe.escape("````\n@a\n```\n@b\n```\n@c"),
+            "&#96;&#96;&#96;&#96;\n`@a`\n```\n@b\n```\n`@c`",
+        )
 
     def test_long_runs_before_a_qualified_reference_cost_linear_time(self):
         for run in ("-", ".", "a", "a/", "a-", "_."):
@@ -106,7 +146,10 @@ class EscapeTests(unittest.TestCase):
                 started = time.monotonic()
                 textsafe.escape(run * 50000 + "#1")
                 self.assertLess(time.monotonic() - started, 2)
-        self.assertEqual(textsafe.escape("example-org/example#13 and a.b/c-d#2"), "`example-org/example#13` and `a.b/c-d#2`")
+        self.assertEqual(
+            textsafe.escape("example-org/example#13 and a.b/c-d#2"),
+            "`example-org/example#13` and `a.b/c-d#2`",
+        )
         self.assertEqual(textsafe.escape("x.y-z/example#13"), "`x.y-z/example#13`")
         self.assertEqual(textsafe.escape("a/b/c#1"), "a/`b/c#1`")
 
@@ -140,14 +183,31 @@ class SweepTests(unittest.TestCase):
         return [hit.kind for hit in textsafe.sweep(text)]
 
     def test_identifiers_are_found_case_insensitively(self):
-        for text in ("mail me@Gmail", "see HOST.TAILNET-NAME.TS" + ".NET", "token GHP_" + "a1" * 18):
+        for text in (
+            "mail me@Gmail",
+            "see HOST.TAILNET-NAME.TS" + ".NET",
+            "token GHP_" + "a1" * 18,
+        ):
             with self.subTest(text=text):
                 self.assertEqual(self.kinds(text), ["identifier"])
 
     def test_a_real_looking_address_hits_and_documentation_ranges_do_not(self):
-        self.assertEqual(self.kinds(f"host {ip(100, 101, 102, 103)} base {ip(100, 64, 0, 0)}"), ["address"])
-        for ok in ("0.0.0.0", "255.255.255.255", "127.0.0.1", "169.254.0.0", ip(100, 64, 0, 0), ip(10, 0, 0, 0),
-                   ip(172, 16, 0, 0), ip(192, 168, 0, 0), "192.0.2.7", "198.51.100.200", "203.0.113.9"):
+        self.assertEqual(
+            self.kinds(f"host {ip(100, 101, 102, 103)} base {ip(100, 64, 0, 0)}"), ["address"]
+        )
+        for ok in (
+            "0.0.0.0",
+            "255.255.255.255",
+            "127.0.0.1",
+            "169.254.0.0",
+            ip(100, 64, 0, 0),
+            ip(10, 0, 0, 0),
+            ip(172, 16, 0, 0),
+            ip(192, 168, 0, 0),
+            "192.0.2.7",
+            "198.51.100.200",
+            "203.0.113.9",
+        ):
             with self.subTest(address=ok):
                 self.assertEqual(self.kinds(f"at {ok} now"), [])
 
@@ -164,8 +224,12 @@ class SweepTests(unittest.TestCase):
     def test_new_hits_ignores_what_a_baseline_already_holds(self):
         baseline = "old 8.8.4.4 here"
         self.assertEqual(textsafe.new_hits(baseline + " more", baseline), [])
-        self.assertEqual([h.kind for h in textsafe.new_hits(baseline + " 8.8.4.5", baseline)], ["address"])
-        self.assertEqual([h.kind for h in textsafe.new_hits(baseline + " 8.8.4.4", baseline)], ["address"])
+        self.assertEqual(
+            [h.kind for h in textsafe.new_hits(baseline + " 8.8.4.5", baseline)], ["address"]
+        )
+        self.assertEqual(
+            [h.kind for h in textsafe.new_hits(baseline + " 8.8.4.4", baseline)], ["address"]
+        )
 
 
 class PatternFileTests(unittest.TestCase):
@@ -191,7 +255,9 @@ class PatternFileTests(unittest.TestCase):
     def test_the_committed_file_is_the_default_and_holds_patterns(self):
         self.assertEqual(textsafe.PATTERN_FILE.name, "identifier-patterns.txt")
         self.assertEqual(textsafe.PATTERN_FILE.parent.name, "tracker")
-        self.assertTrue([line for line in self.committed_lines() if line and not line.startswith("#")])
+        self.assertTrue(
+            [line for line in self.committed_lines() if line and not line.startswith("#")]
+        )
 
     def test_a_line_added_to_a_copy_of_the_file_is_honoured(self):
         self.point_at("\n".join(self.committed_lines() + ["zz-sample-[0-9]+"]))
@@ -231,17 +297,17 @@ class PatternFileTests(unittest.TestCase):
     def test_a_pattern_outside_the_subset_both_engines_read_alike_fails_closed(self):
         """A repository's own pre-commit sweep may run these lines through rg (Rust regex), so each must mean the same in Python re."""
         outside = (
-            "(?<=zz)ok",       # lookbehind: rg rejects it
-            "(zz)\\1",         # backreference: rg rejects it
-            "zz*+",            # possessive: rg rejects it
-            "zz|yy",           # alternation: split lines instead
-            "\\dzz",           # shorthand classes differ in scope
-            "^zz",             # anchors differ across multi-line input
-            "zz.",             # an unescaped dot is a wildcard; write \\.
-            "[[:alpha:]]zz",   # POSIX class: rg reads it, Python reads a set
-            "[^z]zz",          # negation
-            "zz(?i)",          # inline flags
-            "zz\\Z",           # Python-only anchor
+            "(?<=zz)ok",  # lookbehind: rg rejects it
+            "(zz)\\1",  # backreference: rg rejects it
+            "zz*+",  # possessive: rg rejects it
+            "zz|yy",  # alternation: split lines instead
+            "\\dzz",  # shorthand classes differ in scope
+            "^zz",  # anchors differ across multi-line input
+            "zz.",  # an unescaped dot is a wildcard; write \\.
+            "[[:alpha:]]zz",  # POSIX class: rg reads it, Python reads a set
+            "[^z]zz",  # negation
+            "zz(?i)",  # inline flags
+            "zz\\Z",  # Python-only anchor
         )
         for line in outside:
             with self.subTest(line=line):
@@ -252,26 +318,50 @@ class PatternFileTests(unittest.TestCase):
 
     def test_the_shared_subset_is_accepted(self):
         self.point_at("zz-[0-9]{2,3}\nzz\\.example\nzz[x]+\n@zz_[a-z0-9._-]+\n")
-        self.assertEqual([h.kind for h in textsafe.sweep("see ZZ-42 and zz.example")], ["identifier", "identifier"])
+        self.assertEqual(
+            [h.kind for h in textsafe.sweep("see ZZ-42 and zz.example")],
+            ["identifier", "identifier"],
+        )
 
     @unittest.skipUnless(shutil.which("rg"), "rg is not installed")
     def test_every_committed_pattern_matches_the_same_text_in_rg_and_python(self):
         # Run-time `@`, so this file holds no address the public export's deny scan would refuse.
-        samples = "me#Gmail ME#GMAIL.EXAMPLE x#Gmail.co.uk foo#gmail.c mail#gmai1 plain text".replace("#", "@")
+        samples = (
+            "me#Gmail ME#GMAIL.EXAMPLE x#Gmail.co.uk foo#gmail.c mail#gmai1 plain text".replace(
+                "#", "@"
+            )
+        )
         total = 0
         for line in self.committed_lines():
             if not line or line.startswith("#"):
                 continue
             with self.subTest(line=line):
-                found = subprocess.run(["rg", "-oi", "-e", line], input=samples, capture_output=True, text=True, check=False)
+                found = subprocess.run(
+                    ["rg", "-oi", "-e", line],
+                    input=samples,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
                 self.assertIn(found.returncode, (0, 1), found.stderr)
-                self.assertEqual(found.stdout.split(), [m.group(0) for m in re.finditer(line, samples, re.I)])
+                self.assertEqual(
+                    found.stdout.split(), [m.group(0) for m in re.finditer(line, samples, re.I)]
+                )
                 total += len(found.stdout.split())
-        self.assertGreater(total, 0, "no committed pattern matched the samples, so the comparison proved nothing")
+        self.assertGreater(
+            total, 0, "no committed pattern matched the samples, so the comparison proved nothing"
+        )
 
     def test_each_gmail_spelling_hits_at_the_at_sign_whatever_follows_it(self):
         """The address forms the old `@gmail` alternation caught are still caught, at the same span."""
-        for text in ("@gmail", "@Gmail.co.uk", "x@gmail", "foo@gmail.c", "me#GMAIL.EXAMPLE".replace("#", "@"), "`@gmail`"):
+        for text in (
+            "@gmail",
+            "@Gmail.co.uk",
+            "x@gmail",
+            "foo@gmail.c",
+            "me#GMAIL.EXAMPLE".replace("#", "@"),
+            "`@gmail`",
+        ):
             with self.subTest(text=text):
                 self.assertEqual([h.start for h in textsafe.sweep(text)], [text.index("@")])
 
@@ -281,19 +371,34 @@ class PatternFileTests(unittest.TestCase):
 
     def test_the_shipped_list_catches_common_secret_and_personal_data_shapes(self):
         samples = {
-            "classic token": "ghp_" + "A1b2" * 9, "fine-grained token": "github_pat_" + "x" * 30, "AWS key": "AKIA" + "ABCDEFGH12345678",
-            "Slack token": "xoxb-1234567890-abc", "Slack webhook": "https://hooks.slack.com/services/T0/B0/x",
-            "Stripe key": "sk_live_" + "a" * 24, "Anthropic key": "sk-ant-api03-" + "a" * 30, "npm token": "npm_" + "a" * 36,
-            "JWT": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig", "PEM block": "-----BEGIN OPENSSH PRIVATE KEY-----",
-            "URL credentials": "https://user:hunter2@example.com/x", "Tailscale key": "tskey-auth-abcdef123456",
+            "classic token": "ghp_" + "A1b2" * 9,
+            "fine-grained token": "github_pat_" + "x" * 30,
+            "AWS key": "AKIA" + "ABCDEFGH12345678",
+            "Slack token": "xoxb-1234567890-abc",
+            "Slack webhook": "https://hooks.slack.com/services/T0/B0/x",
+            "Stripe key": "sk_live_" + "a" * 24,
+            "Anthropic key": "sk-ant-api03-" + "a" * 30,
+            "npm token": "npm_" + "a" * 36,
+            "JWT": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig",
+            "PEM block": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "URL credentials": "https://user:hunter2@example.com/x",
+            "Tailscale key": "tskey-auth-abcdef123456",
             # These two are spelled in parts so this file holds no address or tailnet name the export's deny scan would refuse.
-            "consumer mailbox": "someone@" + "outlook.com", "tailnet name": "box.tail1234.ts" + ".net",
+            "consumer mailbox": "someone@" + "outlook.com",
+            "tailnet name": "box.tail1234.ts" + ".net",
         }
         for kind, text in samples.items():
             with self.subTest(kind=kind):
-                self.assertEqual([h.kind for h in textsafe.sweep(f"see {text} here")], ["identifier"])
-        for clean in ("git@github.com:owner/repo.git", "noreply@example.com", "https://github.com/owner/repo/issues/5",
-                      "ghp_ is a token prefix", "a work address like dev@example.com"):
+                self.assertEqual(
+                    [h.kind for h in textsafe.sweep(f"see {text} here")], ["identifier"]
+                )
+        for clean in (
+            "git@github.com:owner/repo.git",
+            "noreply@example.com",
+            "https://github.com/owner/repo/issues/5",
+            "ghp_ is a token prefix",
+            "a work address like dev@example.com",
+        ):
             with self.subTest(clean=clean):
                 self.assertEqual(textsafe.sweep(clean), [])
 
@@ -303,7 +408,9 @@ class PatternFileTests(unittest.TestCase):
         self.addCleanup(textsafe.configure, None)
         textsafe.configure(str(path))
         self.assertEqual(len(textsafe.sweep("zz-mine")), 1)
-        self.assertEqual(textsafe.sweep("mail me@Gmail"), [])  # the override replaces the shipped list
+        self.assertEqual(
+            textsafe.sweep("mail me@Gmail"), []
+        )  # the override replaces the shipped list
         textsafe.configure(str(self.directory / "missing.txt"))
         with self.assertRaises(textsafe.SweepUnavailable):
             textsafe.sweep("clean text")
