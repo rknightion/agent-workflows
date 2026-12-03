@@ -798,8 +798,8 @@ def apply_claims(a, st, refs, target, lane="-"):
             labels = {label["name"] for label in issue["labels"]} & ISSUE_STATUSES
             if issue.get("pull_request") is not None or issue["state"] != "open":
                 raise Fail("not an open issue")
-            if not labels & CLAIMED and labels - {"ready"}:
-                raise Fail(f"not ready: {', '.join(sorted(labels))}")
+            if not labels & CLAIMED and labels != {"ready"}:
+                raise Fail(f"not ready: {', '.join(sorted(labels)) or 'no status label'}")
             who, status, at, audit = latest_claim(
                 gh_items(endpoint + "/comments?per_page=100", "--hostname", "github.com")
             )
