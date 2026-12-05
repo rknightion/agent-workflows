@@ -8,13 +8,13 @@ source tree (plugins/agent-workflows/tests) and from the published tree (tests/)
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOOL = next(
@@ -31,6 +31,8 @@ AT = "@"  # kept out of literal user@host strings, which the public export's ema
 
 def load():
     spec = importlib.util.spec_from_file_location("dsreview_under_test", TOOL)
+    if spec is None or spec.loader is None:
+        raise AssertionError(f"could not load {TOOL}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -118,7 +120,7 @@ class Gateway:
                 self.end_headers()
                 self.wfile.write(payload)
 
-            def log_message(self, *a):
+            def log_message(self, format, *args):
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -158,6 +160,7 @@ def run(tmp, gateway_url, *args, stdin=None, **overrides):
         env=env,
         input=stdin,
         timeout=60,
+        check=False,
     )
 
 
@@ -511,6 +514,34 @@ class Tools(Case):
         self.assertIn(
             ".github/ci.yml:1:needle", load().run_tool(self.tmp, "grep", {"pattern": "needle"})
         )
+
+    def test_malformed_tool_args_return_error_text_not_crash(self):
+        module = load()
+        for name, args in (
+            ("read_file", {"path": "missing.py"}),
+            ("read_file", {"path": "missing.py", "start": "nope"}),
+            ("read_file", ["not", "a", "dict"]),
+            ("grep", {}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertTrue(module.run_tool(self.tmp, name, args).startswith("error:"))
+
+    def test_anchor_ignores_unreadable_or_escaped_files(self):
+        module = load()
+        root = self.tmp / "tree"
+        root.mkdir()
+        (root / "sub").mkdir()
+        (self.tmp / "outside.txt").write_text("secret quote\n")
+        verdict = {
+            "findings": [
+                {"file": "../outside.txt", "quote": "secret quote"},
+                {"file": "missing.py", "quote": "in diff"},
+                {"file": "sub", "quote": "not there"},
+                {"file": 123, "quote": "in diff"},
+            ]
+        }
+        module.anchor(verdict, root, "+in diff\n")
+        self.assertEqual([f["quote_ok"] for f in verdict["findings"]], [False, True, False, True])
 
 
 class Configuration(Case):

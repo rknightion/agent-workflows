@@ -7,11 +7,11 @@ change the outcome. The same file runs from the public tree's tests/ directory.
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PLUGIN = (
@@ -79,6 +79,7 @@ class Launcher(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=20,
+            check=False,
             cwd=cwd,
             env={**self.env, **env},
         )
@@ -209,7 +210,10 @@ class Launcher(unittest.TestCase):
     @unittest.skipUnless(shutil.which("uv"), "needs a real uv")
     def test_real_uv_never_runs_a_hostile_repository(self):
         repo = self.hostile_repository()
-        (self.bin / "uv").symlink_to(shutil.which("uv"))
+        uv = shutil.which("uv")
+        if uv is None:
+            self.fail("needs a real uv")
+        (self.bin / "uv").symlink_to(uv)
         for env in ({}, {"VIRTUAL_ENV": str(repo / ".venv")}, {"UV_WORKING_DIR": str(repo)}):
             with self.subTest(env=env):
                 self.hook(cwd=repo, HOME=str(self.root), **env)
@@ -292,6 +296,7 @@ class Registrations(unittest.TestCase):
                         capture_output=True,
                         text=True,
                         timeout=20,
+                        check=False,
                         env={**os.environ, "CLAUDE_PLUGIN_ROOT": empty},
                     )
                     self.assertEqual(result.returncode, 1, result.stderr)

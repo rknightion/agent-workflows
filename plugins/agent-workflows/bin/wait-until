@@ -84,7 +84,7 @@ def described(text: str) -> str:
 
 
 def humanize(seconds: float) -> str:
-    seconds = int(round(seconds))
+    seconds = round(seconds)
     hours, rest = divmod(seconds, 3600)
     minutes, secs = divmod(rest, 60)
     return "".join(f"{n}{u}" for n, u in ((hours, "h"), (minutes, "m"), (secs, "s")) if n) or "0s"
@@ -131,7 +131,10 @@ def kill_group(process: subprocess.Popen) -> None:
     """SIGKILL the try's whole process group, whatever is left in it, and reap the leader."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except (
+        ProcessLookupError,
+        PermissionError,
+    ):
         pass
     try:
         process.wait(timeout=1.0)
@@ -158,7 +161,10 @@ def run_try(command: list, limit: float):
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
+            except (
+                ProcessLookupError,
+                PermissionError,
+            ):
                 pass
             try:
                 process.wait(timeout=TERM_GRACE)

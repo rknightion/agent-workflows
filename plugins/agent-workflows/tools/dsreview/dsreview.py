@@ -22,10 +22,10 @@ Configuration (environment):
 """
 
 import argparse
+import contextlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -35,6 +35,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 CF_GATEWAY = "https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway}/deepseek/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -105,7 +106,7 @@ class ReviewError(Exception):
 
 
 def git(repo, *args, binary=False, ok=(0,)):
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
     if r.returncode not in ok:
         raise ReviewError(
             f"git {' '.join(args)} failed: {r.stderr.decode(errors='replace').strip()[:300]}"
@@ -181,7 +182,9 @@ def allowed_owners(environ):
 
 
 # scp form (git@host:owner/repo) or URL form (scheme://[user[:pass]@]host[:port]/owner/repo).
-ORIGIN = re.compile(r"(?:[a-z][a-z0-9+.-]*://)?(?:[^@/]+@)?([^/:@]+)(?::\d+)?[:/]+([^/]+)/", re.I)
+ORIGIN = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://)?(?:[^@/]+@)?([^/:@]+)(?::\d+)?[:/]+([^/]+)/", re.IGNORECASE
+)
 
 
 def check_origin(repo, owners):
@@ -235,7 +238,7 @@ def run_tool(root, name, args):
                 if args.get("glob"):
                     cmd += ["--include", str(args["glob"])]
             out = subprocess.run(
-                cmd + [str(where)], capture_output=True, text=True, timeout=60
+                cmd + [str(where)], capture_output=True, text=True, timeout=60, check=False
             ).stdout
             lines = (
                 out.replace(str(root.resolve()) + "/", "").replace(str(root) + "/", "").splitlines()
@@ -254,7 +257,16 @@ def run_tool(root, name, args):
             return "\n".join(files[:300]) + more if files else "(no files)"
     except ReviewError as e:
         return f"error: {e}"
-    except Exception as e:  # a tool error is information for the model, not a crash
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        OverflowError,
+        subprocess.SubprocessError,
+    ) as e:
+        # A tool error is information for the model, not a crash.
         return f"error: {type(e).__name__}: {e}"
     return f"error: unknown tool {name}"
 
@@ -264,14 +276,16 @@ def candidate(args, scratch):
     repo = args.repo
     if args.patch:
         patch = Path(args.patch).read_text()
-        tarfile.open(fileobj=io.BytesIO(git(repo, "archive", args.base, binary=True))).extractall(
-            scratch, filter="data"
-        )
+        with tarfile.open(
+            fileobj=io.BytesIO(git(repo, "archive", args.base, binary=True))
+        ) as archive:
+            archive.extractall(scratch, filter="data")
         r = subprocess.run(
             ["git", "apply", "--whitespace=nowarn", "-"],
             cwd=scratch,
             input=patch.encode(),
             capture_output=True,
+            check=False,
         )
         if r.returncode:
             raise ReviewError(
@@ -279,9 +293,10 @@ def candidate(args, scratch):
             )
         return scratch, patch
     if args.head:
-        tarfile.open(fileobj=io.BytesIO(git(repo, "archive", args.head, binary=True))).extractall(
-            scratch, filter="data"
-        )
+        with tarfile.open(
+            fileobj=io.BytesIO(git(repo, "archive", args.head, binary=True))
+        ) as archive:
+            archive.extractall(scratch, filter="data")
         return scratch, git(repo, "diff", "--no-color", args.base, args.head)
     diff = git(repo, "diff", "--no-color", args.base)
     for rel in git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
@@ -420,10 +435,12 @@ def anchor(review, root, diff):
     for f in review.get("findings", []):
         quote = norm(f.get("quote"))
         text = corpus
-        try:
-            text += " " + norm(confined(root, f.get("file")).read_text(errors="replace"))
-        except Exception:
-            pass
+        file_ref = f.get("file")
+        if isinstance(file_ref, str):
+            with contextlib.suppress(ReviewError, OSError):
+                target = confined(root, file_ref)
+                if target.is_file():
+                    text += " " + norm(target.read_text(errors="replace"))
         f["quote_ok"] = bool(quote) and quote in text
 
 
@@ -612,7 +629,7 @@ def main(argv=None):
         out = review(args)
     except (ReviewError, OSError) as e:
         out = {"verdict": None, "reviewer": "dsreview", "error": str(e), "findings": []}
-    except Exception as e:  # any crash is "no verdict" (exit 2), never FAIL
+    except Exception as e:  # noqa: BLE001 — any crash is "no verdict" (exit 2), never FAIL
         out = {
             "verdict": None,
             "reviewer": "dsreview",

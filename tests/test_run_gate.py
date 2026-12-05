@@ -9,10 +9,11 @@ public tree's tests/ directory.
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
+from typing import ClassVar
 
 HERE = Path(__file__).resolve().parent
 PLUGIN = (
@@ -87,8 +88,7 @@ class GateCase(unittest.TestCase):
 
     def say(self, *entries):
         with open(self.transcript, "a") as fh:
-            for entry in entries:
-                fh.write(json.dumps(entry) + "\n")
+            fh.writelines(json.dumps(entry) + "\n" for entry in entries)
 
     def leave(self):
         (self.run_dir / "UNATTENDED").write_text("")
@@ -104,6 +104,7 @@ class GateCase(unittest.TestCase):
             text=True,
             capture_output=True,
             timeout=20,
+            check=False,
             env={
                 **{k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"},
                 "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
@@ -136,7 +137,7 @@ class GateCase(unittest.TestCase):
 
 
 class AskGate(GateCase):
-    QUESTIONS = {
+    QUESTIONS: ClassVar[dict[str, object]] = {
         "questions": [
             {
                 "question": "Merge the parser change?",
@@ -285,6 +286,13 @@ class AskGate(GateCase):
         self.coordinator([None, "", True])
         self.assertDenied(self.ask(session_id=""))
         self.assertDenied(self.ask(session_id=1))
+        (self.run_dir / "coordinator.json").write_bytes(b"\xff\xfe")
+        self.assertDenied(self.ask())
+
+    def test_an_unreadable_authority_file_keeps_the_gate(self):
+        self.leave()
+        (self.run_dir / "AUTHORITY.md").write_bytes(b"\xff\xfe")
+        self.assertDenied(self.ask())
 
     def test_a_fifo_never_blocks_the_gate(self):
         self.leave()

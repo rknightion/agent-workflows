@@ -12,12 +12,12 @@ installation's own; they are not narrowed here. Nothing here prints, logs or exp
 import base64
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 API = "https://api.github.com"
 API_VERSION = "2026-03-10"
