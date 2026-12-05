@@ -19,11 +19,14 @@ extend-include = [
 ]
 
 [tool.ruff.per-file-target-version]
-# Keep the version guard reachable when these launchers are called directly with Python 3.13.
-"plugins/agent-workflows/bin/run-check" = "py313"
-"plugins/agent-workflows/bin/run-drive" = "py313"
 # Direct Python calls to wait-until still support 3.8; its shell launcher uses 3.15.
 "plugins/agent-workflows/bin/wait-until" = "py38"
+
+[tool.ruff.lint.per-file-ignores]
+# Invoked through scripts/py3 --hook (hooks.json) or sys.executable (harness.py); non-executable on purpose.
+"plugins/agent-workflows/scripts/lane_return.py" = ["EXE001"]
+"plugins/agent-workflows/scripts/run_gate.py" = ["EXE001"]
+"plugins/agent-workflows/tools/tracker/fake_gh.py" = ["EXE001"]
 
 [tool.ty.environment]
 # The tracker tools and their tests import sibling modules from this standalone tool directory.

@@ -19,13 +19,13 @@ _TOOL = next(
 if str(_TOOL) not in _sys.path:
     _sys.path.insert(0, str(_TOOL))
 
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import textsafe
@@ -345,7 +345,8 @@ class PatternFileTests(unittest.TestCase):
                 )
                 self.assertIn(found.returncode, (0, 1), found.stderr)
                 self.assertEqual(
-                    found.stdout.split(), [m.group(0) for m in re.finditer(line, samples, re.I)]
+                    found.stdout.split(),
+                    [m.group(0) for m in re.finditer(line, samples, re.IGNORECASE)],
                 )
                 total += len(found.stdout.split())
         self.assertGreater(

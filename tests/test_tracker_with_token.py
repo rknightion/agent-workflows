@@ -22,12 +22,11 @@ if str(_TOOL) not in _sys.path:
 import base64
 import io
 import json
-import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 # appmint stays beside the tracker because the Backlog importer (tools/tracker-import) imports it; the tracker does not.
@@ -45,8 +44,8 @@ class FakeResponse(io.BytesIO):
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        return False
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return None
 
 
 class KeyFixture(unittest.TestCase):
@@ -84,6 +83,7 @@ class JwtTests(KeyFixture):
             ["openssl", "dgst", "-sha256", "-verify", str(self.pub), "-signature", str(sig)],
             input=f"{header}.{payload}".encode(),
             capture_output=True,
+            check=False,
         )
         self.assertEqual(verified.returncode, 0, verified.stderr)
 
@@ -134,7 +134,7 @@ class MintTests(KeyFixture):
 
         def fake_open(request, timeout=None):
             calls.append(request)
-            status, body = answers.pop(0)
+            _status, body = answers.pop(0)
             return FakeResponse(json.dumps(body).encode())
 
         with mock.patch.object(appmint.urllib.request, "urlopen", fake_open):

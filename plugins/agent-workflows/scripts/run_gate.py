@@ -29,8 +29,8 @@ import sys
 
 RUN_DIR = re.compile(r"^run-\d{8}-\d+$")
 STATE_DIR_ENV = "AGENT_LOOPS_STATE_DIR"
-ROOT_LINE = re.compile(r"^Root:[ \t]*(.*)", re.I | re.M)
-OTHER_ROOT = re.compile(r"(?:pi|agy)(?![\w/-])", re.I)
+ROOT_LINE = re.compile(r"^Root:[ \t]*(.*)", re.IGNORECASE | re.MULTILINE)
+OTHER_ROOT = re.compile(r"(?:pi|agy)(?![\w/-])", re.IGNORECASE)
 MAX_CONTINUATIONS = 3
 MAX_LEVELS = 64
 CHUNK = 8 << 20
@@ -87,11 +87,14 @@ def other_harness(run):
     """Whether the first Root: line of AUTHORITY.md, above its first section, names pi or agy. A fault says no."""
     try:
         head = re.split(
-            r"^##", read_head(os.path.join(run, "AUTHORITY.md")), maxsplit=1, flags=re.M
+            r"^##",
+            read_head(os.path.join(run, "AUTHORITY.md")),
+            maxsplit=1,
+            flags=re.MULTILINE,
         )[0]
         root = ROOT_LINE.search(head)
         return root is not None and OTHER_ROOT.match(root[1]) is not None
-    except Exception:  # whatever is wrong with the file, the gate stays as it was
+    except OSError, UnicodeError:  # whatever is wrong with the file, the gate stays as it was
         return False
 
 
@@ -105,7 +108,7 @@ def coordinates(run, session):
             and isinstance(sessions, list)
             and session in sessions
         )
-    except Exception:  # RecursionError included
+    except OSError, UnicodeError, ValueError, KeyError, TypeError, RecursionError:
         return False
 
 
@@ -220,7 +223,7 @@ def main(argv):
         if not isinstance(payload, dict):
             return 0
         out = ask(payload) if mode == "ask" else stop(payload) if mode == "stop" else None
-    except Exception as exc:  # a gate fault must never trap a session or block a call
+    except Exception as exc:  # noqa: BLE001 — a gate fault must never trap a session or block a call
         print(f"run gate: {exc}", file=sys.stderr)
         return 0
     if out:

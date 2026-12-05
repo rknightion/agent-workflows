@@ -39,6 +39,7 @@ Never carry for:
 
 Those need a fresh verdict on the new head. Compare both diffs before
 attesting. If you cannot show that carry applies, ask for a new review.
+A `run-drive sweep` carry hint is a suggestion, not attestation: check the carry kind and scope yourself first.
 Record it with run-drive carry-review and a reason safe to publish.
 Required checks must still pass on the exact new head.
 """
@@ -104,6 +105,7 @@ class Programs(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 timeout=60,
+                check=False,
             )
 
     def test_run_check_and_run_drive_start(self):
@@ -196,6 +198,7 @@ class WaitUntilStart(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
             env={"PATH": path or self.path},
         )
 
@@ -234,6 +237,7 @@ class WaitUntilStart(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
             env={"PATH": self.path},
         )
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
@@ -280,8 +284,9 @@ class LoopSkill(unittest.TestCase):
         for name in ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout"):
             with self.subTest(agent=name):
                 text = read(PLUGIN, "agents", name + ".md")
-                block = re.search(r"```lane-return\n(.*?)\n```", text, re.S)
-                self.assertIsNotNone(block)
+                block = re.search(r"```lane-return\n(.*?)\n```", text, re.DOTALL)
+                if block is None:
+                    self.fail(f"missing lane-return block in {name}.md")
                 self.assertEqual(json.loads(block.group(1))["v"], 3)
                 self.assertIn("`candidate`", text)
 

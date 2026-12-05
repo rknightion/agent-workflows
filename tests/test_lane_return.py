@@ -7,10 +7,10 @@ no provider or live session is used.
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PLUGIN = (
@@ -98,6 +98,7 @@ class LaneReturnHook(unittest.TestCase):
             text=True,
             capture_output=True,
             timeout=10,
+            check=False,
             env={
                 **os.environ,
                 "CLAUDE_PLUGIN_ROOT": str(PLUGIN),

@@ -22,16 +22,23 @@ ROLES = {
 STATE_DIR_ENV = "AGENT_LOOPS_STATE_DIR"
 SCAN_CHARS = 65536
 RETURN_OPEN = re.compile(r"\A\s*```lane-return[ \t]*\r?\n")
-RETURN_CLOSE = re.compile(r"^```[ \t]*\r?(?:\n|\Z)", re.M)
+RETURN_CLOSE = re.compile(r"^```[ \t]*\r?(?:\n|\Z)", re.MULTILINE)
 V3_STATUSES = ("complete", "candidate", "partial", "blocked", "failed")
 STATUS = re.compile(
-    r"^[\s>*_`#-]*status[*_`]*\s*:[*_`\s]*(complete|partial|blocked|failed)\b", re.I | re.M
+    r"^[\s>*_`#-]*status[*_`]*\s*:[*_`\s]*(complete|partial|blocked|failed)\b",
+    re.IGNORECASE | re.MULTILINE,
 )
 FULL_SHA = re.compile(r"(?<![0-9a-fA-F])([0-9a-f]{40})(?![0-9a-fA-F])")
-SHORT_SHA = re.compile(r"\bcommit(?:ted)?\b[\s:`*]*(?:as\s+|at\s+)?([0-9a-f]{7,40})\b", re.I)
-SHORT_SHA_BEFORE = re.compile(r"\bcommit(?:ted)?\s+`?([0-9a-f]{7,40})\b", re.I)
-NAMED_COMMIT = re.compile(r"\bcommit(?:ted)?\b[\s:`*]*(?:as\s+|at\s+)?`?([0-9a-f]{7,40})\b", re.I)
-BRANCH = re.compile(r"\bbranch\b[\s:`*]*(?:is\s+|named\s+)?`?([A-Za-z0-9][\w./-]*[\w-])", re.I)
+SHORT_SHA = re.compile(
+    r"\bcommit(?:ted)?\b[\s:`*]*(?:as\s+|at\s+)?([0-9a-f]{7,40})\b", re.IGNORECASE
+)
+SHORT_SHA_BEFORE = re.compile(r"\bcommit(?:ted)?\s+`?([0-9a-f]{7,40})\b", re.IGNORECASE)
+NAMED_COMMIT = re.compile(
+    r"\bcommit(?:ted)?\b[\s:`*]*(?:as\s+|at\s+)?`?([0-9a-f]{7,40})\b", re.IGNORECASE
+)
+BRANCH = re.compile(
+    r"\bbranch\b[\s:`*]*(?:is\s+|named\s+)?`?([A-Za-z0-9][\w./-]*[\w-])", re.IGNORECASE
+)
 
 
 def extract(message):
@@ -80,7 +87,7 @@ def record(payload):
     if payload.get("hook_event_name") not in (None, "SubagentStop"):
         return
     entry = {
-        "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
+        "at": datetime.datetime.now(datetime.UTC).isoformat(timespec="milliseconds"),
         "agent_id": agent_id,
         "agent_type": agent_type,
         **extract(payload.get("last_assistant_message")),
@@ -101,7 +108,7 @@ def main():
         payload = json.load(sys.stdin)
         if isinstance(payload, dict):
             record(payload)
-    except Exception as exc:  # a record is never worth a blocked lane
+    except Exception as exc:  # noqa: BLE001 — a record is never worth a blocked lane
         print("lane return: " + str(exc), file=sys.stderr)
     return 0
 

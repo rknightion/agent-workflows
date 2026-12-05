@@ -65,6 +65,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -73,17 +74,8 @@ import time
 import uuid
 from typing import Any
 
-# Direct invocation with an older interpreter must still show the floor error.
-if sys.version_info < (3, 15):
-    print(
-        f"refused: python-floor: run-drive: needs Python 3.15 or newer, found {sys.version.split()[0]}. "
-        "Install it with 'brew install python@3.15' or 'uv python install 3.15' and run this again.",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-
 CODEX_BOT = "chatgpt-codex-connector[bot]"
-VERDICT_LIMIT_S = 20 * 60
+VERDICT_LIMIT_S = 10 * 60  # from the head's required checks going green, not from the request
 RUN_CHECK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "run-check")
 THREADS_Q = (
     "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name)"
@@ -455,8 +447,7 @@ def ask(e, reviewer, head, notes):
     return rec
 
 
-def codex_read(e, head):
-    """Codex's verdict on head ('clear', 'findings' or None) and whether it answered since asked."""
+def codex_history(e):
     comments = [
         c
         for c in gh_items(f"repos/{e['repo']}/issues/{e['pr']}/comments?per_page=100")
@@ -467,6 +458,11 @@ def codex_read(e, head):
         for r in gh_items(f"repos/{e['repo']}/pulls/{e['pr']}/reviews?per_page=100")
         if login(r) == CODEX_BOT
     ]
+    return comments, reviews
+
+
+def codex_verdict_from(e, head, comments, reviews):
+    """Codex's verdict on head ('clear', 'findings' or None) and whether it answered since asked."""
     done = None
     for c in comments:
         m = re.search(r"codex-review-state:v1 (\{.*?\})\s*-->", c.get("body") or "", re.DOTALL)
@@ -507,6 +503,12 @@ def codex_read(e, head):
             reacts = gh_items(f"repos/{e['repo']}/issues/comments/{a['comment_id']}/reactions")
             answered = any(login(r) == CODEX_BOT for r in reacts)
     return verdict, answered, refused
+
+
+def codex_read(e, head):
+    """Codex's verdict on head ('clear', 'findings' or None) and whether it answered since asked."""
+    comments, reviews = codex_history(e)
+    return codex_verdict_from(e, head, comments, reviews)
 
 
 def threads(e):
@@ -581,7 +583,7 @@ def check_buckets(cs):
 
 
 def view(e, with_body=False):
-    fields = "state,headRefOid,baseRefName,autoMergeRequest,mergeCommit,url" + (
+    fields = "state,isDraft,headRefOid,baseRefName,autoMergeRequest,mergeCommit,url" + (
         ",body" if with_body else ""
     )
     return gh_one("pr", "view", str(e["pr"]), "-R", e["repo"], "--json", fields)
@@ -692,7 +694,7 @@ def current_claim(endpoint, status, audit):
                 return False
             last_time = at
         return saw_audit
-    except (Fail, ValueError, KeyError, TypeError, AttributeError):
+    except Fail, ValueError, KeyError, TypeError, AttributeError:
         return False
 
 
@@ -715,7 +717,7 @@ def claim_origin(path):
             ],
             check=False,
         )
-    except (Fail, UnicodeError):
+    except Fail, UnicodeError:
         return None
     scope, _, url = r.stdout.removesuffix("\0").partition("\0")
     if r.returncode or scope not in ("local", "worktree") or not (m := CLAIM_ORIGIN.fullmatch(url)):
@@ -1094,6 +1096,7 @@ def cmd_open(a, st):
                         title,
                         "--body-file",
                         f.name,
+                        *(["--draft"] if getattr(a, "draft", False) else []),
                     ],
                     cwd=wt,
                 )
@@ -1130,6 +1133,11 @@ def cmd_open(a, st):
         e.pop("wait_snapshot", None)
         e.update(pr=num, url=url, asks=[], auto_merge=None)
     # Never fewer than asked; any reviewer recorded, including a legacy 'bugbot', now means Codex.
+    if getattr(a, "no_auto", False):
+        e["hold"] = {
+            "reason": "--no-auto",
+            "at": iso(now()),
+        }  # sweep never arms it until run-drive arm
     prior_reviewers = e["reviewers"]
     wants_codex = bool(a.reviewer or re.match(r"^Review:\s*codex\b", a.review, re.IGNORECASE))
     e["reviewers"] = ["codex"] if prior_reviewers or wants_codex else []
@@ -1143,11 +1151,16 @@ def cmd_open(a, st):
     if v["state"] != "OPEN":
         raise Fail(f"#{num} is {v['state']}; nobody asked", "not-ready")
     live_body = v.get("body") or ""
+    is_draft = bool(getattr(a, "draft", False) or v.get("isDraft"))
     if re.search(r"^Review:\s*codex\b", live_body, re.IGNORECASE | re.MULTILINE):
         e["reviewers"] = ["codex"]
-    if e["reviewers"] and not prior_reviewers and v.get("autoMergeRequest") is not None:
+    if (e["reviewers"] and not prior_reviewers or is_draft or e.get("hold")) and v.get(
+        "autoMergeRequest"
+    ) is not None:
         disable_auto(e, notes)
-    if e["reviewers"]:
+    else:
+        e["auto_merge_live"] = v.get("autoMergeRequest") is not None
+    if e["reviewers"] and not is_draft:
         st.save()
         ask(e, "codex", head, notes)
         st.save()
@@ -1161,10 +1174,17 @@ def cmd_open(a, st):
         "notes": notes,
         "claims": claims,
     }
-    if not e["reviewers"] and re.match(r"^Review:\s*none\b", a.review, re.IGNORECASE):
+    if is_draft:
+        notes.append("draft: auto-merge not armed")
+    elif getattr(a, "no_auto", False):
+        notes.append("held (--no-auto): arm with run-drive arm")
+    elif not e["reviewers"] and re.match(r"^Review:\s*none\b", a.review, re.IGNORECASE):
         try:
             line = sweep_one(
-                e, None, lambda what: needs.append({"lane": a.lane, "pr": num, "what": what})
+                e,
+                None,
+                lambda what: needs.append({"lane": a.lane, "pr": num, "what": what}),
+                run_dir=os.path.dirname(st.path),
             )
             result["action"] = line.get("action")
             notes.extend(line["notes"])
@@ -1187,12 +1207,177 @@ def review_carry(e, head):
     )
 
 
-def verdict_of(e, head, notes, need):
-    """Codex's verdict or exact-head carry, whether it is required, and any refusal."""
+def prior_clear_codex(e, head, comments, reviews):
+    candidates = []
+    if e.get("head") and e["head"] != head:
+        candidates.append(e["head"])
+    candidates.extend(
+        a["head"]
+        for a in reversed(e.get("asks") or [])
+        if a.get("reviewer") == "codex" and a.get("head") and a["head"] != head
+    )
+    for c in reversed(comments):
+        m = re.search(r"codex-review-state:v1 (\{.*?\})\s*-->", c.get("body") or "", re.DOTALL)
+        try:
+            cr = json.loads(m.group(1)).get("code_review") or {} if m else {}
+        except ValueError:
+            cr = {}
+        sha = cr.get("commit_sha")
+        if (
+            sha
+            and sha != head
+            and cr.get("status") == "completed"
+            and not cr.get("has_any_findings")
+        ):
+            candidates.append(sha)
+    for sha in dict.fromkeys(candidates):
+        if codex_verdict_from(e, sha, comments, reviews)[0] == "clear":
+            return sha
+    return None
+
+
+def carry_eligible(e, old_sha, head, base_ref):
+    """Check whether old_sha -> head on a non-guarded PR qualifies for carry-review (base or tests)."""
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", old_sha or "")
+        or not re.fullmatch(r"[0-9a-f]{40}", head or "")
+        or old_sha == head
+    ):
+        return None
+    wt = e.get("worktree") or ""
+    if not os.path.isdir(wt):
+        return None
+
+    def git_out(*args):
+        return run(["git", "-C", wt, *args], check=False)
+
+    if (
+        git_out("cat-file", "-e", f"{old_sha}^{{commit}}").returncode
+        or git_out("cat-file", "-e", f"{head}^{{commit}}").returncode
+    ):
+        return None
+    try:
+        rc = run_check()
+        keys = rc.loop_keys(wt)
+    except Fail, SystemExit, OSError:
+        return None
+    guard_globs = rc.globs(keys.get("guarded-paths"))
+    base_refs = (
+        [f"refs/remotes/origin/{base_ref}", f"refs/heads/{base_ref}"] if base_ref else []
+    ) + ["refs/remotes/origin/main", "refs/heads/main"]
+    base_commit = None
+    for ref in base_refs:
+        r = git_out("rev-parse", "--verify", "-q", ref)
+        if r.returncode == 0 and r.stdout.strip():
+            base_commit = r.stdout.strip()
+            break
+    if not base_commit:
+        return None
+    old_bases = git_out("merge-base", "--all", base_commit, old_sha).stdout.splitlines()
+    new_bases = git_out("merge-base", "--all", base_commit, head).stdout.splitlines()
+    if len(old_bases) != 1 or len(new_bases) != 1:
+        return None
+    old_base, new_base = old_bases[0], new_bases[0]
+    diff_flags = [
+        "diff",
+        "--patch",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--text",
+        "--find-renames=50%",
+    ]
+    pr_diff = git_out(*diff_flags, new_base, head, "--").stdout
+    if rc.refusals(pr_diff, guard_globs):
+        return None
+    gh_diff = run(
+        ["gh", "pr", "diff", str(e["pr"]), "-R", e["repo"], "--color", "never"], cwd=wt, check=False
+    )
+    if gh_diff.returncode == 0 and gh_diff.stdout and rc.refusals(gh_diff.stdout, guard_globs):
+        return None
+    old_tree = git_out("rev-parse", f"{old_sha}^{{tree}}").stdout.strip()
+    head_tree = git_out("rev-parse", f"{head}^{{tree}}").stdout.strip()
+    if old_base == new_base:
+        if old_tree == head_tree:
+            return "base", "Identical tree to the reviewed head"
+        compare_tree = old_sha
+    else:
+        if git_out("merge-base", "--is-ancestor", old_base, new_base).returncode != 0:
+            return None
+        mt = git_out("merge-tree", "--write-tree", f"--merge-base={old_base}", new_base, old_sha)
+        if mt.returncode != 0:
+            return None
+        compare_tree = mt.stdout.strip()
+        if compare_tree == head_tree:
+            return "base", "Base branch moved outside the reviewed change"
+    delta_diff = git_out(*diff_flags, compare_tree, head, "--").stdout
+    files = rc.parse_diff(delta_diff)
+    if not files or rc.refusals(delta_diff, guard_globs):
+        return None
+    if all(
+        not f["deleted"]
+        and f["paths"]
+        and all(rc.TEST_FILE.search(p) for p in f["paths"])
+        and not any(line.strip() for line in f["removed"])
+        for f in files
+    ):
+        return "tests", "Test-only additions with no deletions or test weakening"
+    return None
+
+
+def carry_command(run_dir, lane, old_sha, head, kind, reason):
+    parts = ["run-drive", "carry-review"]
+    if run_dir:
+        parts.extend(["--run", run_dir])
+    parts.extend(
+        [
+            "--lane",
+            lane,
+            "--from",
+            old_sha,
+            "--head",
+            head,
+            "--kind",
+            kind,
+            "--reason",
+            reason,
+            "--json",
+        ]
+    )
+    return shlex.join(parts)
+
+
+def apply_carry(e, old_sha, head, kind, reason):
+    audit = (
+        f"review-carry repo={e['repo']} pr={e['pr']} old={old_sha} new={head} "
+        f"reason={json.dumps(reason)}"
+    )
+    mark = {
+        "from": old_sha,
+        "head": head,
+        "kind": kind,
+        "reason": reason,
+        "at": iso(now()),
+        "audit": audit,
+    }
+    same = e.get("review_carry", {}).get("head") == head
+    if kind == "fix" and not same:
+        e["repairs"] = e.get("repairs", 0) + 1
+    e.pop("repair_pending", None)
+    e.update(head=head, review_carry=mark, auto_merge=None, auto_merge_live=False)
+    return mark
+
+
+def verdict_of(e, head, notes, need, *, comments=None, reviews=None, green_at=None):
+    """Codex's verdict or exact-head carry, whether it is required, and any refusal.
+
+    green_at is when the head's required checks all went green, or None: the review clock runs from there."""
     got, required, refused = {}, [], None
     if e["reviewers"]:
         required.append("codex")
-        got["codex"], _, refused = codex_read(e, head)
+        if comments is None or reviews is None:
+            comments, reviews = codex_history(e)
+        got["codex"], _, refused = codex_verdict_from(e, head, comments, reviews)
         if got["codex"] != "findings" and (mark := review_carry(e, head)):
             if got["codex"] is None:
                 got["codex"] = "clear"
@@ -1203,10 +1388,14 @@ def verdict_of(e, head, notes, need):
             need("codex not asked for this head (rerun open)")
         elif refused and not got["codex"]:
             need(f"codex request refused: {refused}")
-        elif not got["codex"] and age(a.get("comment_at") or a["at"]) >= VERDICT_LIMIT_S:
-            need(
-                f"no codex verdict twenty minutes after the request at {a['at']} (not asked again)"
-            )
+        elif not got["codex"] and green_at:
+            # Never earlier than the request: a verdict cannot arrive before it was asked for.
+            start = max(when(green_at), when(a.get("comment_at") or a["at"]))
+            if (now() - start).total_seconds() >= VERDICT_LIMIT_S:
+                need(
+                    f"no codex verdict ten minutes after required checks went green at {green_at} "
+                    "(not asked again)"
+                )
     return got, required, refused
 
 
@@ -1268,7 +1457,7 @@ def can_arm_early(e, head, signed):
     return v["state"] == "OPEN" and v["headRefOid"] == head
 
 
-def sweep_one(e, signed, report, mutate=True, repair_main=None):
+def sweep_one(e, signed, report, mutate=True, repair_main=None, *, run_dir=None):
     held = []
 
     def need(what):  # anything reported for this pull request also holds its merge
@@ -1299,11 +1488,55 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None):
         need("closed without merging")
         return line
     e["status"] = "open"
+    if v.get("isDraft"):
+        if mutate and auto:
+            disable_auto(e, notes)
+        need("pull request is a draft")
+        line["action"] = "draft"
+        return line
     if e.get("adopted"):
         need(
             "open, opened without run-drive, so no reviewer or ask is recorded: run open to take it over"
         )
-    if head != e["head"]:
+    comments = reviews = None
+    carry_hint = None
+    if (
+        mutate
+        and e["reviewers"]
+        and not e.get("adopted")
+        and not e.get("repair_pending")
+        and not review_carry(e, head)
+        and not asks(e, "codex", head)
+        and os.path.isdir(e.get("worktree") or "")
+    ):
+        comments, reviews = codex_history(e)
+        if codex_verdict_from(e, head, comments, reviews)[0] is None:
+            old_sha = prior_clear_codex(e, head, comments, reviews)
+            if old_sha and (found := carry_eligible(e, old_sha, head, v.get("baseRefName"))):
+                kind, reason = found
+                cmd = carry_command(run_dir, e["lane"], old_sha, head, kind, reason)
+                line["carry_eligible"] = {
+                    "from": old_sha,
+                    "head": head,
+                    "kind": kind,
+                    "reason": reason,
+                    "command": cmd,
+                }
+                action_hint = (
+                    "verify no guarded categories (auth, permissions, secrets, privacy, migrations, deploy/release) "
+                    "and no test weakening, then carry verdict"
+                    if kind == "tests"
+                    else "verify no guarded categories (auth, permissions, secrets, privacy, migrations, deploy/release), "
+                    "then carry verdict"
+                )
+                notes.append(f"carry-review eligible ({kind}): {cmd}")
+                if head != e["head"]:
+                    need(
+                        f"head moved to {head}, recorded {e['head']}: run repair-pushed, or {action_hint}: {cmd}"
+                    )
+                else:
+                    carry_hint = f"{action_hint}: {cmd}"
+    if head != e["head"] and "carry_eligible" not in line:
         need(f"head moved to {head}, recorded {e['head']}: run repair-pushed")
     if e.get("repair_pending"):
         need("repair started: push the new head and run repair-pushed")
@@ -1348,7 +1581,19 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None):
     for name in failing:
         need(f"check failing: {name}")
     observed = check_snapshot(e, rows)
-    got, required, refused = verdict_of(e, head, notes, need)
+    got, required, refused = verdict_of(
+        e,
+        head,
+        notes,
+        lambda what: need(
+            f"{what}, or {carry_hint}"
+            if carry_hint and what.startswith("codex not asked for this head")
+            else what
+        ),
+        comments=comments,
+        reviews=reviews,
+        green_at=observed["required_green_at"],
+    )
     unresolved = [t for t in threads(e) if not t.get("isResolved")]
     line.update(reviews=got, required=required, unresolved=len(unresolved))
     e.update(
@@ -1390,6 +1635,11 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None):
             disable_auto(e, notes)
         line["action"] = "waiting: " + "; ".join(blocked)
         return line
+    if e.get("hold"):
+        if mutate and auto:
+            disable_auto(e, notes)
+        line["action"] = f"held ({e['hold'].get('reason')}): run-drive arm --lane {e['lane']}"
+        return line
     if not mutate:
         line["action"] = "auto-merge on" if auto else "observed (no GitHub writes)"
         return line
@@ -1424,7 +1674,7 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None):
                 line["action"] = "held"
                 return line
             notes.append(f"designated default-branch recovery at {head}")
-    except (Fail, OSError, ValueError):
+    except Fail, OSError, ValueError:
         if kept:
             disable_auto(e, notes)
         raise
@@ -1479,7 +1729,14 @@ def refresh(a, st, mutate):
                 e["local_gate_checked"] = local[lane]
         try:
             lines.append(
-                sweep_one(e, signed.get(lane), need, mutate, getattr(a, "repair_main", None))
+                sweep_one(
+                    e,
+                    signed.get(lane),
+                    need,
+                    mutate,
+                    getattr(a, "repair_main", None),
+                    run_dir=os.path.dirname(st.path),
+                )
             )
         except Fail as err:
             need(f"error: {err}")
@@ -1517,6 +1774,23 @@ def cmd_answer(a, st):
         run(["gh", "api", "graphql", "-f", f"id={t['id']}", "-f", f"query={RESOLVE_Q}"])
         out.append("answered and resolved: " + thread_text(t))
     return {"lane": a.lane, "pr": e["pr"], "answered": out}, []
+
+
+def cmd_arm(a, st):
+    """Clear the lane's hold, then arm it exactly as sweep would: only if the head is clear."""
+    e = st.lane(a.lane)
+    if e["status"] != "open":
+        raise Fail(f"#{e['pr']} is {e['status']}, not open", "not-ready")
+    held = e.pop("hold", None)
+    needs = []
+    line = sweep_one(
+        e,
+        None,
+        lambda what: needs.append({"lane": a.lane, "pr": e["pr"], "what": what}),
+        run_dir=os.path.dirname(st.path),
+    )
+    line["notes"].insert(0, "hold cleared" if held else "no hold was recorded")
+    return line, needs
 
 
 def cmd_repair_start(a, st):
@@ -1588,23 +1862,7 @@ def cmd_carry_review(a, st):
     if codex_read(e, a.reviewed)[0] != "clear":
         raise Fail("no earlier clear Codex verdict on the named commit", "not-ready")
     check_head()
-    audit = (
-        f"review-carry repo={e['repo']} pr={e['pr']} old={a.reviewed} new={a.head} "
-        f"reason={json.dumps(a.reason)}"
-    )
-    mark = {
-        "from": a.reviewed,
-        "head": a.head,
-        "kind": a.kind,
-        "reason": a.reason,
-        "at": iso(now()),
-        "audit": audit,
-    }
-    same = e.get("review_carry", {}).get("head") == a.head
-    if a.kind == "fix" and not same:
-        e["repairs"] = e.get("repairs", 0) + 1
-    e.pop("repair_pending", None)
-    e.update(head=a.head, review_carry=mark, auto_merge=None, auto_merge_live=False)
+    mark = apply_carry(e, a.reviewed, a.head, a.kind, a.reason)
     return {
         "lane": a.lane,
         "pr": e["pr"],
@@ -1618,6 +1876,7 @@ DUR = re.compile(r"(\d+)\s*([smh])")
 WAIT_GRACE_S = 5 * 60
 WAIT_INTERVAL_S = 120
 WAIT_TIMED_OUT = 124
+WAIT_CAP_S = 60 * 60
 monotonic = time.monotonic  # tests replace both, so no test really waits
 
 
@@ -1644,13 +1903,14 @@ def ci_budget(e):
 
 
 def wait_timeout(a, open_lanes):
-    """One deadline: --timeout, else the longest ci-budget of the open lanes' repositories plus five minutes."""
+    """One deadline: --timeout, else the longest ci-budget of the open lanes' repositories plus five minutes.
+    Either way at most sixty minutes."""
     if a.timeout is not None:
-        return duration(a.timeout)
+        return min(duration(a.timeout), WAIT_CAP_S)
     budgets = [b for b in map(ci_budget, open_lanes) if b]
     if not budgets:
         raise Fail("no ci-budget in the open lanes' LOOP.md: pass --timeout <duration>", "usage")
-    return max(budgets) + WAIT_GRACE_S
+    return min(max(budgets) + WAIT_GRACE_S, WAIT_CAP_S)
 
 
 _rc = None
@@ -1674,9 +1934,9 @@ def run_check():
     return _rc
 
 
-def gate_pending(e):
-    """Names of the pending checks that gate landing: the ruleset's required checks plus LOOP.md ci-required, as
-    run-check land reads them. With none (or an unreadable gate) every check counts, as before."""
+def gate_rows_of(e):
+    """The rows of the checks that gate landing: the ruleset's required checks plus LOOP.md ci-required
+    (unreported ci-required checks count as pending); None when there are none or the gate is unreadable."""
     try:
         rc = run_check()
         named = _named.get(e["lane"]) if read_deadline is not None else None
@@ -1685,17 +1945,46 @@ def gate_pending(e):
             if read_deadline is not None:
                 _named[e["lane"]] = named
         rows = rc.gate_rows(e["worktree"], e["pr"], named)
+        seen = {c.get("name") for c in rows}
+        rows = [
+            *rows,
+            *(
+                {"name": name, "state": "PENDING", "bucket": "pending"}
+                for name in dict.fromkeys(named)
+                if name not in seen
+            ),
+        ]
     except Deadline:
         raise
     # An unreadable delegated gate (including SystemExit) falls back to all checks.
-    except (Exception, SystemExit):  # noqa: BLE001
+    except Exception, SystemExit:  # noqa: BLE001
         return None
-    return sorted(c["name"] for c in rows if c.get("bucket") == "pending") if rows else None
+    return rows or None
+
+
+def required_green_at(rows, names):
+    """When the required checks all went green: the latest completedAt among them, else None.
+
+    names is the set of required check names; None (no readable gate) means every check counts. Any required
+    check that is not reported, not passed or skipped, or has no completion time, means not green yet: no clock."""
+    pool = [c for c in rows if names is None or c.get("name") in names]
+    if (
+        not pool
+        or (names is not None and not names.issubset({c.get("name") for c in pool}))
+        or any(c.get("bucket") not in ("pass", "skipping") for c in pool)
+    ):
+        return None
+    stamps = [
+        c["completedAt"] for c in pool if c.get("completedAt") and when(c["completedAt"]).year > 1
+    ]
+    return max(stamps, key=when) if stamps else None
 
 
 def check_snapshot(e, rows):
     failing, pending = map(sorted, check_buckets(rows))
-    gated = gate_pending(e)
+    gate = gate_rows_of(e)
+    gated = sorted(c["name"] for c in gate if c.get("bucket") == "pending") if gate else None
+    names = {c["name"] for c in gate} if gate else None
     # Completion times distinguish a rerun from an unchanged result.
     runs = {c["name"]: [c.get("bucket"), c.get("completedAt")] for c in rows}
     return {
@@ -1703,6 +1992,7 @@ def check_snapshot(e, rows):
         "pending": pending,
         "runs": runs,
         "gate_pending": pending if gated is None else gated,
+        "required_green_at": required_green_at(rows, names),
     }
 
 
@@ -1876,7 +2166,9 @@ def cli():
         "open",
         "push, claim linked issues, open and settle review",
         '--lane L1 --worktree ../lane --body ../lane/PR.md --review "Review: none"',
-        "Push/open or take over a PR. Claim its Closes/Refs issues. Arm a safe Review: none PR now; use sweep for review verdicts.",
+        "Push/open or take over a PR. Claim its Closes/Refs issues. Arm a safe Review: none PR now; use sweep for review verdicts. "
+        "Open every PR you mean to land ready; --no-auto holds one (ordering, pending red proof, open stacked base). "
+        "A draft is only for a scratch or red-proof PR that never merges.",
     )
     o.add_argument("--lane", required=True)
     o.add_argument("--worktree", required=True)
@@ -1886,6 +2178,16 @@ def cli():
     o.add_argument("--base")
     o.add_argument(
         "--pr", type=int, metavar="NUMBER", help="explicitly take over this open same-repository PR"
+    )
+    o.add_argument(
+        "--draft",
+        action="store_true",
+        help="open the pull request as a draft (never arms auto-merge)",
+    )
+    o.add_argument(
+        "--no-auto",
+        action="store_true",
+        help="hold the ready pull request: record a hold so sweep never arms it until run-drive arm",
     )
     for name, summary, detail in (
         (
@@ -1972,6 +2274,14 @@ def cli():
         ("repair-pushed", "record a pushed repair and ask Codex once"),
     ):
         verb(name, help_text, "--lane L1").add_argument("--lane", required=True)
+    verb(
+        "arm",
+        "clear a --no-auto hold and arm the lane's pull request if its head is clear",
+        "--lane L1",
+        "Clear the lane's hold, then arm with gh pr merge --auto --squash --match-head-commit <head> if the exact "
+        "head is clear (review, required checks may still be pending, no findings, run-check land). "
+        "If it is not clear the hold is still cleared and a later sweep arms it when it is.",
+    ).add_argument("--lane", required=True)
     c = verb(
         "carry-review",
         "attest an earlier clear Codex verdict for one exact new head",
@@ -1993,11 +2303,13 @@ def cli():
         "wait",
         "wait for the first ledger change (no writes)",
         "--timeout 20m",
-        "Wait without holding a lock or writing. A merge, moved head, check change, verdict or new thread wakes it.",
+        "Wait without holding a lock or writing. A merge, moved head, check change, verdict or new thread wakes it. "
+        "Meant to run as one harness-tracked background command per run, never in the foreground: its exit wakes you. "
+        "Exit 124 is the deadline: read state once, then wait again only if something is still pending.",
     )
     x.add_argument(
         "--timeout",
-        help="the deadline, e.g. 20m (default: the longest ci-budget in LOOP.md plus 5m)",
+        help="the deadline, e.g. 20m (default: the longest ci-budget in LOOP.md plus 5m); capped at 60m either way",
     )
     x.add_argument("--interval", default=f"{WAIT_INTERVAL_S}s", help="between reads (default 120s)")
     return p
@@ -2062,6 +2374,7 @@ def main(argv=None):
                 "status": cmd_status,
                 "sweep": cmd_sweep,
                 "answer": cmd_answer,
+                "arm": cmd_arm,
                 "repair-start": cmd_repair_start,
                 "repair-pushed": cmd_repair,
                 "carry-review": cmd_carry_review,

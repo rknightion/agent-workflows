@@ -6,16 +6,16 @@ App, no token minting and no Project. Verbs whose Project meaning is gone succee
 """
 
 import argparse
-from datetime import datetime, timezone
-from functools import cached_property
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import urllib.parse
+from datetime import UTC, datetime
+from functools import cached_property
+from pathlib import Path
 
 import textsafe
 
@@ -69,7 +69,9 @@ USAGE, REFUSED, GITHUB = 2, 3, 4
 
 # The acceptance-criteria section rules of the acceptance evidence checker (sectionOf, parseAcceptanceCriteria in
 # ac-evidence-check.mjs), mirrored with offsets into the original body so a tick edits one character in place.
-_AC_HEADING = re.compile(r"^#{1,6}[ \t]+Acceptance criteria[ \t]*#*[ \t]*$", re.I | re.A)
+_AC_HEADING = re.compile(
+    r"^#{1,6}[ \t]+Acceptance criteria[ \t]*#*[ \t]*$", re.IGNORECASE | re.ASCII
+)
 _AC_LINE = re.compile(r"^[ \t]*[-*][ \t]+\[([ xX])\][ \t]+AC([0-9]+)[ \t]+\S.*$")
 
 
@@ -110,7 +112,8 @@ def criteria_lines(body):
     if start is not None:
         if sum(1 for _, text in lines[start:] if _AC_HEADING.match(text)) > 1:
             raise Fail(REFUSED, 'the issue has more than one "Acceptance criteria" section')
-        level = len(re.match(r"#+", lines[start][1]).group(0))
+        heading = lines[start][1]
+        level = len(heading) - len(heading.lstrip("#"))
         end = len(lines)
         for i in range(start + 1, len(lines)):
             nxt = re.match(r"(#{1,6})[ \t]", lines[i][1])
@@ -160,11 +163,13 @@ def _latest_claim(comments):
 def _valid_holder(holder):
     if run := RUN_HOLDER.fullmatch(holder):
         return run[1] not in {".", ".."}
-    return bool(SESSION_HOLDER.fullmatch(holder)) and not re.fullmatch(RUN_NAME, holder, re.I)
+    return bool(SESSION_HOLDER.fullmatch(holder)) and not re.fullmatch(
+        RUN_NAME, holder, re.IGNORECASE
+    )
 
 
 def _utc_now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _statuses(labels):
@@ -826,7 +831,7 @@ class Tracker:
         return self._set_status(args.number, label, text, "handoff", result)
 
     def tick(self, args):
-        found = re.fullmatch(r"(?:AC)?([0-9]+)", args.criterion, re.I)
+        found = re.fullmatch(r"(?:AC)?([0-9]+)", args.criterion, re.IGNORECASE)
         if not found:
             raise Fail(USAGE, "a criterion is AC2 or 2")
         wanted = int(found.group(1))
@@ -957,7 +962,7 @@ def _is_bot(comment):
 
 
 def build_parser():
-    shared = argparse.ArgumentParser(add_help=False)
+    shared = Parser(add_help=False)
     shared.add_argument(
         "--repo",
         default=argparse.SUPPRESS,

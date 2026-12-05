@@ -14,18 +14,19 @@ stderr (the status a Claude Code hook treats as a block).
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import sys
+from pathlib import Path
 
 PROJECT_READS = {"list", "view", "item-list", "field-list"}
 GUARDED_PATH = re.compile(r"(?:^|/)(?:projectsV2|projects)(?:/|\?|$)")
 PROJECT_MUTATION = re.compile(
-    r"project(?:v2|card|column)|(?:create|update|delete|close|copy|link|unlink)project", re.I
+    r"project(?:v2|card|column)|(?:create|update|delete|close|copy|link|unlink)project",
+    re.IGNORECASE,
 )
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 SKIP_WORDS = {
     "{",
     "}",
@@ -312,7 +313,7 @@ def _graphql_mutates(fields, has_input, inputs):
                     value = Path(value[1:]).read_text(encoding="utf-8")
                 except OSError:
                     return True
-            if re.search(r"\bmutation\b", value, re.I) and PROJECT_MUTATION.search(value):
+            if re.search(r"\bmutation\b", value, re.IGNORECASE) and PROJECT_MUTATION.search(value):
                 return True
     for path in inputs:
         if path == "-":
@@ -321,7 +322,7 @@ def _graphql_mutates(fields, has_input, inputs):
             text = Path(path).read_text(encoding="utf-8")
         except OSError:
             return True
-        if re.search(r"\bmutation\b", text, re.I) and PROJECT_MUTATION.search(text):
+        if re.search(r"\bmutation\b", text, re.IGNORECASE) and PROJECT_MUTATION.search(text):
             return True
     return False
 
@@ -398,7 +399,7 @@ def _scan(text, found):
                 _scan(" ".join(args), found)
                 continue
             for position, arg in enumerate(args):
-                attached = re.fullmatch(r"-[a-zA-Z]*?c(.*\s.*)", arg, re.S)
+                attached = re.fullmatch(r"-[a-zA-Z]*?c(.*\s.*)", arg, re.DOTALL)
                 if attached:
                     _scan(attached.group(1), found)
                     break
@@ -411,7 +412,7 @@ _FALLBACK = re.compile(
     r"\bgh\s+(?:project\s+(?!list\b|view\b|item-list\b|field-list\b)\S+"
     r"|api\b.*(?:-X|--method)[ =]?(?:POST|PATCH|PUT|DELETE)\b.*projects"
     r"|api\b.*\bmutation\b.*projectv2)",
-    re.I,
+    re.IGNORECASE,
 )
 
 

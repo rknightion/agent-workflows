@@ -1,9 +1,9 @@
 """What the tracker may write to GitHub: escaping that stops notifications and cross-links, and the PII sweep."""
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-import re
 
 # Only two regions are trusted as code: a closed fence, and a single-backtick span on one line. A span
 # never crosses a line, a longer run or a backslash is not one, and an unclosed fence is not one, so
@@ -103,7 +103,7 @@ def _identifier_pattern():
     if not parts:
         raise SweepUnavailable(f"the identifier pattern file {path.name} holds no patterns")
     try:
-        return re.compile("|".join(parts), re.I)
+        return re.compile("|".join(parts), re.IGNORECASE)
     except re.error:
         raise SweepUnavailable(
             f"the identifier patterns in {path.name} do not combine into one pattern"

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+from typing import Any
 
 
 def main(argv):
@@ -45,7 +46,7 @@ def main(argv):
     with open(routes_path, encoding="utf-8") as handle:
         routes = json.load(handle)
     key = f"{method} {path}"
-    response = {"status": 404, "body": {"message": "no fake route for " + key}}
+    response: dict[str, Any] = {"status": 404, "body": {"message": "no fake route for " + key}}
     for route in routes:
         if re.fullmatch(route["pattern"], key):
             used = route.get("used", 0)

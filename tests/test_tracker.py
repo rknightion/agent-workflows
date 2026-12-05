@@ -22,9 +22,9 @@ if str(_TOOL) not in _sys.path:
 import io
 import json
 import re
-from pathlib import Path
 import subprocess
 import unittest
+from pathlib import Path
 
 import tracker
 from harness import REPO, FakeGh, comment, issue
@@ -94,7 +94,7 @@ class NoAppNoProject(Base):
             TRACKER_ISSUE_IDENTITY="app",
             TRACKER_PROJECT_IDENTITY="user",
         )
-        code, data, err = self.run_cmd(
+        code, _, err = self.run_cmd(
             "claim", "5", "--lane", "L1", "--holder", HOLDER, "--project", "7", env=env
         )
         self.assertEqual(code, 0, err)
@@ -182,7 +182,7 @@ class Queue(Base):
 
     def test_a_listing_that_is_not_a_list_is_an_error(self):
         self.gh.route(rf"GET {I}\?.*", {"message": "odd"})
-        code, data, err = self.run_cmd("queue")
+        code, _, err = self.run_cmd("queue")
         self.assertEqual(code, 4)
         self.assertIn("not a list", err)
 
