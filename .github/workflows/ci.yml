@@ -42,7 +42,7 @@ jobs:
           python3 --version
           python3 -c 'import os, sys; v = "%d.%d" % sys.version_info[:2]; sys.exit(0 if v == os.environ["EXPECTED"] else f"python3 is {v}, expected the matrix version")'
 
-      - uses: rknightion/.github/.github/actions/setup-uv@1fdc4c4815f201294b83e6be34932db5e9f1ecd0 # v1.43.0
+      - uses: rknightion/.github/.github/actions/setup-uv@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
 
       - name: Sync locked Python tools
         run: uv sync --locked --python "$(command -v python3)"
