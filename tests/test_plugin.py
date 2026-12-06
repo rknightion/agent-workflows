@@ -89,7 +89,7 @@ class Manifests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(PLUGIN, script)), script)
 
     def test_the_bin_programs_are_executable(self):
-        for name in ("run-check", "run-coordinator", "run-drive", "wait-until"):
+        for name in ("run-check", "run-coordinator", "run-drive", "run-status", "wait-until"):
             with self.subTest(program=name):
                 self.assertTrue(os.access(os.path.join(BIN, name), os.X_OK))
 
@@ -153,6 +153,12 @@ class Programs(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(PROTOCOL, "run-coordinator.md")))
         self.assertTrue(os.access(os.path.join(BIN, "run-coordinator"), os.X_OK))
         self.assertIn("<plugin root>/bin/run-coordinator", read(PROTOCOL, "run-coordinator.md"))
+
+    def test_the_coordinator_brief_names_the_shipped_run_status(self):
+        self.assertIn(
+            "`run-status --json <checkout>`", unwrap_markdown(read(PROTOCOL, "run-coordinator.md"))
+        )
+        self.assertTrue(os.access(os.path.join(BIN, "run-status"), os.X_OK))
 
     def test_carry_review_brief_links_to_the_approved_policy(self):
         brief = unwrap_markdown(read(PROTOCOL, "run.md"))
@@ -309,6 +315,130 @@ class WaitUntilStart(unittest.TestCase):
         result = self.run_it("/bin/sh", "-c", "exit 0")
         self.assertEqual(result.returncode, 127, result.stdout + result.stderr)
         self.assertIn("python@3.15", result.stderr)
+
+
+class RunStatus(unittest.TestCase):
+    """run-status, the run reader the coordinator brief names, in a private copy of the plugin layout.
+
+    Its launcher starts only Homebrew's Python 3.15 and never consults PATH or uv, so the copy points its two
+    Homebrew paths at a stand-in for this interpreter, or at nothing.
+    """
+
+    HOMEBREW = ("/opt/homebrew/bin/python3.15", "/home/linuxbrew/.linuxbrew/bin/python3.15")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.brew = os.path.join(self.root, "brew", "python3.15")
+        source = read(BIN, "run-status")
+        for candidate in self.HOMEBREW:
+            self.assertEqual(source.count(candidate), 1, candidate)
+        source = source.replace(self.HOMEBREW[0], self.brew).replace(
+            self.HOMEBREW[1], self.brew + "-absent"
+        )
+        self.program = self.write("plugin/bin/run-status", source)
+        self.elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(self.elsewhere)
+
+    def write(self, rel, text, mode=0o755):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def with_homebrew_python(self):
+        self.write("brew/python3.15", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+
+    def run_it(self, *args):
+        return subprocess.run(
+            [self.program, *args],
+            cwd=self.elsewhere,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def test_it_starts_through_homebrew_python(self):
+        self.with_homebrew_python()
+        result = self.run_it("--help")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for option in ("--json", "--check-snapshot"):
+            self.assertIn(option, result.stdout)
+
+    def test_without_homebrew_python_it_says_what_it_needs(self):
+        # python3.15 may well be on PATH here; the reader still refuses rather than use it.
+        result = self.run_it("--help")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Homebrew Python 3.15 is required", result.stderr)
+
+    def test_it_reads_the_newest_run_of_a_checkout_from_another_directory(self):
+        self.with_homebrew_python()
+        checkout = os.path.join(self.root, "checkout")
+        os.makedirs(checkout)
+        subprocess.run(
+            ["git", "init", "--quiet", checkout], check=True, capture_output=True, timeout=30
+        )
+        self.write(
+            "checkout/codex/run-20300101-1/AUTHORITY.md",
+            "# Authority: example run-20300101-1\n",
+            0o644,
+        )
+        run = "checkout/codex/run-20300101-2"
+        self.write(
+            f"{run}/AUTHORITY.md", "# Authority: example run-20300101-2\nprotocol: v5\n", 0o644
+        )
+        self.write(f"{run}/UNATTENDED", "", 0o644)
+        self.write(
+            f"{run}/sweep.json",
+            json.dumps(
+                {
+                    "at": "2030-01-01T10:00:00+00:00",
+                    "needs_you": [{"lane": "docs", "pr": 7, "what": "approve the wording"}],
+                }
+            ),
+            0o644,
+        )
+        self.write(f"{run}/PARKED.md", "# Parked\n\n## Which licence\n\nAsk first.\n", 0o644)
+        self.write(
+            f"{run}/status.json",
+            json.dumps({"at": "2030-01-01T10:05:00+00:00", "stage": "working", "ceiling": 3}),
+            0o644,
+        )
+        result = self.run_it("--json", checkout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        status = json.loads(result.stdout)
+        # A checkout with no origin on GitHub is read locally, without asking gh anything.
+        self.assertEqual((status["version"], status["repo"]), (1, None))
+        run = status["run"]
+        self.assertEqual(
+            (run["id"], run["protocol"], run["unattended"], run["closed"]),
+            ("run-20300101-2", "v5", True, False),
+        )
+        self.assertEqual(
+            run["needsYou"], [{"lane": "docs", "pr": 7, "what": "approve the wording"}]
+        )
+        self.assertEqual(run["parked"], [{"title": "Which licence"}])
+        self.assertIsNone(run["lastMergedAt"])
+        coordination = run["coordination"]
+        self.assertEqual(
+            (coordination["stage"], coordination["ceiling"], coordination["landingQueue"]),
+            ("working", 3, []),
+        )
+        self.assertIsNone(coordination["coordinator"])
+        self.assertIsNone(coordination["main"])
+
+    def test_check_snapshot_refuses_a_malformed_status(self):
+        self.with_homebrew_python()
+        good = self.write("good.json", json.dumps({"stage": "working", "ceiling": 2}), 0o644)
+        bad = self.write("bad.json", json.dumps({"stage": "working", "ceiling": -1}), 0o644)
+        self.assertEqual(self.run_it("--check-snapshot", good).returncode, 0)
+        result = self.run_it("--check-snapshot", bad)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("ceiling has the wrong shape", result.stderr)
 
 
 class LoopSkill(unittest.TestCase):

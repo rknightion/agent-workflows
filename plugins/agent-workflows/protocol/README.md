@@ -12,7 +12,7 @@ session at it by absolute path, and that session joins the run with `run-coordin
 
 The programs the documents tell the root and the lanes to run ship in this plugin's `bin/`, which
 Claude Code puts on the Bash tool's PATH while the plugin is enabled: `run-check`, `run-drive`,
-`run-coordinator` and `wait-until`. By absolute path they are in `<plugin root>/bin/`.
+`run-coordinator`, `run-status` and `wait-until`. By absolute path they are in `<plugin root>/bin/`.
 
 ## Tracker recipe
 
