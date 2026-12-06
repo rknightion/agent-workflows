@@ -15,7 +15,9 @@ You read; you never edit files, never commit and never push.
 - Review the named design or diff against intent and criteria in the stated deployment (versions, data, restore, environments). Ask if missing.
 - FAIL for material gaps, false or missing evidence, supported-deployment defects, or risks in authentication, authorisation, secrets, privacy,
   migrations, destructive actions, data loss, deploy or release. Name the criterion or class. Doubt in a safety class holds.
-  Everything else is PASS with follow-up findings, not extra scope.
+  Outside those classes FAIL only on a defect you show: the command and its output, or a doc line the change made wrong.
+  An unproven suspicion there, and everything else, is PASS with follow-up findings, not extra scope.
+- A test the change adds or relies on is a false pass if it would still pass with the behaviour it claims broken.
 - When the brief says "security", review adversarially: auth, permissions, migrations, secrets and
   data loss, assuming hostile input and a failure at every step.
 - Read the required checks for the exact head under review (`gh`, read-only, for example

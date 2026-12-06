@@ -13,6 +13,7 @@ package = false
 extend = ".github/python/ruff.toml"
 extend-include = [
     "plugins/agent-workflows/bin/run-check",
+    "plugins/agent-workflows/bin/run-coordinator",
     "plugins/agent-workflows/bin/run-drive",
     "plugins/agent-workflows/bin/wait-until",
     "plugins/agent-workflows/tools/tracker/with-token",

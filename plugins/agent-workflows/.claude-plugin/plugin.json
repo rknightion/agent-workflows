@@ -1,7 +1,7 @@
 {
   "name": "agent-workflows",
-  "version": "4.6.7",
-  "description": "Run mode for Claude Code: the loop skill that starts a run in your session, six pinned lane agents, the unattended run gate and lane-return hooks, run-check, run-drive, wait-until, the tracker and dsreview tools and the protocol documents.",
+  "version": "4.8.0",
+  "description": "Run mode for Claude Code: the loop skill that starts a run in your session, the coordinate skill that joins one as its coordinator, six pinned lane agents, the unattended run gate and lane-return hooks, run-check, run-drive, run-coordinator, wait-until, the tracker and dsreview tools and the protocol documents.",
   "author": {
     "name": "Rob Knight",
     "url": "https://rob-knight.com"
@@ -9,5 +9,5 @@
   "homepage": "https://rob-knight.com/loop/",
   "repository": "https://github.com/rknightion/agent-workflows",
   "license": "Apache-2.0",
-  "keywords": ["loop", "subagents", "github-issues", "backlog", "hooks"]
+  "keywords": ["loop", "subagents", "github-issues", "hooks"]
 }

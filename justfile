@@ -2,7 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Python 3.15, found the way the hooks find it.
 py := "sh plugins/agent-workflows/scripts/py3"
-extensionless_python := "plugins/agent-workflows/bin/run-check plugins/agent-workflows/bin/run-drive plugins/agent-workflows/bin/wait-until plugins/agent-workflows/tools/tracker/with-token"
+extensionless_python := "plugins/agent-workflows/bin/run-check plugins/agent-workflows/bin/run-coordinator plugins/agent-workflows/bin/run-drive plugins/agent-workflows/bin/wait-until plugins/agent-workflows/tools/tracker/with-token"
 
 # List supported tasks.
 default:

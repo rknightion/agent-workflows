@@ -1,0 +1,944 @@
+#!/bin/sh
+''''unset py u found
+ok() {
+  case "$1" in
+    /*) [ -x "$1" ] && "$1" -c 'import sys; sys.exit(sys.version_info < (3, 15))' 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+safe() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  d=$PWD
+  while :; do
+    case "$1" in "$d"/.venv/*) return 1 ;; esac
+    [ "$d" = / ] && break
+    d=${d%/*}
+    d=${d:-/}
+  done
+  case "$1" in "${VIRTUAL_ENV:-/nonexistent}"/*) return 1 ;; esac
+  ok "$1"
+}
+inpath() {
+  rest=$PATH:
+  while [ -n "$rest" ]; do
+    dir=${rest%%:*}
+    rest=${rest#*:}
+    case "$dir" in
+      /*) [ -f "$dir/$1" ] && [ -x "$dir/$1" ] && "$2" "$dir/$1" && { found=$dir/$1; return 0; } ;;
+    esac
+  done
+  return 1
+}
+inpath python3.15 ok && py=$found
+if [ -z "${py-}" ]; then
+  for p in /opt/homebrew/bin/python3.15 /home/linuxbrew/.linuxbrew/bin/python3.15; do
+    ok "$p" && { py=$p; break; }
+  done
+fi
+[ -n "${py-}" ] || { inpath python3 ok && py=$found; }
+[ -n "${py-}" ] && exec "$py" "$0" "$@"
+inpath uv true && u=$found
+case "${u-}" in
+  /*)
+    uvrun() { (cd / && VIRTUAL_ENV= CONDA_PREFIX= "$u" --directory / "$@" </dev/null); }
+    p=$(uvrun python find --no-project --no-config --no-python-downloads 3.15 2>/dev/null)
+    safe "$p" || { uvrun python install --no-config 3.15 >&2; p=$(uvrun python find --no-project --no-config --no-python-downloads 3.15 2>/dev/null); }
+    safe "$p" && exec "$p" "$0" "$@" ;;
+esac
+echo "${0##*/}: needs Python 3.15 or newer and found none. Install it with 'brew install python@3.15', or install uv (https://docs.astral.sh/uv/) and run this again." >&2
+exit 2 # '''  # fmt: skip
+
+# The block above is a shell launcher that is also a Python string: sh starts the tool on Python 3.15 before
+# Python parses the file, and Python reads the block as a string and ignores it. Keep it identical in every
+# bin/ Python tool and self-contained: no import and no sibling file. uv only resolves an interpreter, from /
+# with the environment and config cleared, and the tool then runs the path it gave back. Neither uv nor PATH
+# is allowed to reach into the caller's directory (a repository's .venv, or a ./python3.15 through a relative
+# or empty PATH element would run that repository's own files): PATH is walked by hand, absolute entries only.
+__doc__ = """run-coordinator: record the coordinator, its lease, peer mail and lane control."""
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from typing import Any
+
+
+def run_drive():
+    """bin/run-drive, loaded as it loads run-check: one State class and one state.json lock, not a copy."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "run-drive")
+    loader = importlib.machinery.SourceFileLoader("run_drive_shared", path)
+    # Typeshed's loader protocol still requires load_module, which Python 3.15 removed.
+    spec = importlib.util.spec_from_loader(loader.name, loader)  # ty: ignore[invalid-argument-type]
+    if spec is None:
+        raise ImportError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+rd = run_drive()
+Fail, now, iso = rd.Fail, rd.now, rd.iso
+AUTHORITY = re.compile(r"# Authority: \S+ run-\d{8}-\d+\s*")
+ORCA_RUN = re.compile(r"run_[A-Za-z0-9_-]+")
+HEADING = re.compile(r"(#{1,6})\s+(.*?)\s*#*\s*$")
+TTL, TTL_MAX_S = "60m", 2 * 3600
+QUOTE_MIN = 12  # a shorter quotation ("the", "yes") would be found in any file and limit nothing
+
+
+REFUSAL_CODES = {
+    "closed": "the run is closed",
+    "stopped": "the coordinator is stopped",
+    "lease-held": "another session holds the lease",
+    "no-lease": "no fresh lease",
+    "not-attached": "no coordinator record yet",
+    "same-run": "the two sides must use distinct Orca Runs",
+    "no-peer": "the sender or its peer has no recorded Run",
+    "not-peer": "the address is not the recorded peer",
+    "not-owner": "only the lane owner can hand it over",
+    "decision-missing": "the decision does not occur exactly once",
+    "decision-replaced": "a newer decision replaces it",
+    "decision-limit": "no valid Limit quote",
+    "lock-held": "another call holds a run lock",
+    "no-runnable": "no runnable tasks to dispatch",
+    "at-ceiling": "live lanes are at or above the ceiling",
+}
+
+
+class Refused(Exception):
+    """The run or the other side says no: exit 1."""
+
+    def __init__(self, code, text):
+        self.code = code
+        super().__init__(text)
+
+
+class Record:
+    """<run>/coordinator.json, held under its own lock for one call and replaced atomically.
+
+    Its lock is not state.json's: a sweep holds that one for as long as GitHub takes."""
+
+    def __init__(self, run_dir, lock=True):
+        self.run = run_dir
+        self.path = os.path.join(run_dir, "coordinator.json")
+        self.stop = os.path.join(run_dir, "coordinator.stop")
+        if lock:
+            self.hold()
+        self.data = load(self.path)
+
+    def hold(self):
+        # Hold the lock for the command's lifetime, not just for this acquisition loop.
+        self.lock = open(self.path + ".lock", "w")  # noqa: SIM115
+        for left in range(50, -1, -1):  # calls last milliseconds: five seconds means one is stuck
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if not left:
+                    raise Refused(
+                        "lock-held", f"another run-coordinator call holds {self.path}.lock"
+                    )
+                time.sleep(0.1)
+
+    def save(self):
+        replace(self.path, self.data)
+
+    def stopped(self):
+        return os.path.exists(self.stop)
+
+    def lease(self):
+        """The lease when it is fresh, else None."""
+        lease = (self.data or {}).get("lease")
+        try:
+            return lease if lease and lease["holder"] and rd.when(lease["until"]) > now() else None
+        except KeyError, TypeError, ValueError, AttributeError:
+            raise Fail(f"{self.path} has an unreadable lease")
+
+    def gate(self, holder):
+        """Refuse a closed or stopped run or another holder; return the fresh lease if there is one."""
+        if closed := run_closed(self.run):
+            raise Refused("closed", closed)
+        if self.stopped():
+            raise Refused("stopped", f"{self.stop} exists (run-coordinator resume clears it)")
+        lease = self.lease()
+        if lease and lease["holder"] != holder:
+            raise lease_held(lease)
+        return lease
+
+    def mine(self, holder):
+        """Refuse unless holder has the fresh lease and nothing stopped it."""
+        if not self.gate(holder):
+            raise Refused("no-lease", "no fresh lease; reclaim and read what changed, or stop")
+
+
+def lease_held(lease):
+    return Refused("lease-held", f"the lease is held by {lease['holder']} until {lease['until']}")
+
+
+def lease_notice(lease):
+    if lease:
+        return {}
+    print("no fresh lease", file=sys.stderr, flush=True)
+    return {"notice": "no fresh lease"}
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except OSError, ValueError:
+        raise Fail(f"{path} is not valid JSON")
+    if not isinstance(data, dict):
+        raise Fail(f"{path} must hold an object")
+    return data
+
+
+def replace(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".coordinator.", suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def authority(run_dir):
+    path = os.path.join(run_dir, "AUTHORITY.md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError, UnicodeError:
+        raise Fail(f"cannot read {path}")
+    if not AUTHORITY.fullmatch(text.partition("\n")[0]):
+        raise Fail(f"{path} first line must name the run")
+    return path, text
+
+
+def run_closed(run_dir):
+    authority(run_dir)
+    return (
+        "the run is closed: CLOSEOUT.md exists"
+        if os.path.exists(os.path.join(run_dir, "CLOSEOUT.md"))
+        else None
+    )
+
+
+def holder_of(a):
+    opencode = os.environ.get("AGENT_HARNESS") == "opencode"
+    holder = a.holder or (None if opencode else os.environ.get("ORCA_TERMINAL_HANDLE"))
+    if not holder:
+        raise Fail(
+            "OpenCode shares one service, so $ORCA_TERMINAL_HANDLE is not this session's: pass --as with its own "
+            "terminal handle (find it with `orca terminal list`)"
+            if opencode
+            else "no $ORCA_TERMINAL_HANDLE here: name this session with --as"
+        )
+    if holder == "root":
+        raise Fail('"root" is the root, not a coordinator session')
+    return holder
+
+
+def take(rec, a, holder):
+    ttl = rd.duration(a.ttl)
+    if not 60 <= ttl <= TTL_MAX_S:
+        raise Fail("--ttl must be between 1m and 2h")
+    t = now()
+    rec.data["lease"] = {
+        "holder": holder,
+        "at": iso(t),
+        "until": iso(t + dt.timedelta(seconds=ttl)),
+    }
+    rec.data["seen"] = iso(t)
+    rec.save()
+
+
+def picture(rec):
+    """The whole record, with the lane owners: what a session needs on every wake."""
+    return {
+        **rec.data,
+        "stopped": rec.stopped(),
+        "owners": (load(os.path.join(rec.run, "state.json")) or {}).get("owners", {}),
+    }
+
+
+def attach(rec, a, holder, *, orca_run=None, automation=None):
+    data: dict[str, Any] = rec.data or {
+        "version": 1,
+        "attached": iso(now()),
+        "root_run": None,
+        "automation": None,
+    }
+    if orca_run:
+        data["orca_run"] = orca_run
+    if not data.get("orca_run"):
+        raise Fail("no Orca Run recorded: make one and pass --orca-run")
+    if data["orca_run"] == data.get("root_run"):
+        raise Refused(
+            "same-run", f"{data['orca_run']} is the root's Run: the coordinator needs its own"
+        )
+    if automation:
+        data["automation"] = automation
+    session = (
+        None
+        if os.environ.get("AGENT_HARNESS") == "opencode"
+        else os.environ.get("CLAUDE_CODE_SESSION_ID")
+    )
+    if session and session not in data.setdefault("sessions", []):
+        data["sessions"].append(
+            session
+        )  # the plugin's unattended gate leaves these Claude sessions alone
+    rec.data = data
+    take(rec, a, holder)
+    return picture(rec)
+
+
+def cmd_attach(a):
+    holder, rec = holder_of(a), Record(a.run)
+    rec.gate(holder)
+    return attach(rec, a, holder, orca_run=a.orca_run, automation=a.automation)
+
+
+def cmd_reclaim(a):
+    holder, rec = holder_of(a), Record(a.run)
+    rec.gate(holder)
+    if not rec.data:
+        raise Refused("not-attached", "no coordinator is attached to this run; use attach first")
+    previous = rec.data.get("lease")
+    return {"previous_lease": previous, **attach(rec, a, holder)}
+
+
+def cmd_renew(a):
+    holder, rec = holder_of(a), Record(a.run)
+    rec.mine(holder)
+    take(rec, a, holder)
+    return picture(rec)
+
+
+def cmd_release(a):
+    holder, rec = holder_of(a), Record(a.run)
+    lease = rec.lease()
+    if lease and lease["holder"] != holder:
+        raise lease_held(lease)
+    if lease:
+        rec.data.update(lease=None, seen=iso(now()))
+        rec.save()
+    return {"released": bool(lease)}
+
+
+def cmd_precheck(a):
+    rec = Record(a.run, lock=False)  # writes nothing, the lock file included
+    if not rec.data:
+        raise Refused("not-attached", "no fresh lease; no coordinator is attached to this run")
+    lease = rec.gate(a.holder)
+    return {
+        **lease_notice(lease),
+        "wake": True,
+        "orca_run": rec.data.get("orca_run"),
+        "seen": rec.data.get("seen"),
+    }
+
+
+def cmd_join(a):
+    rec = Record(a.run)
+    if not rec.data:
+        raise Refused("not-attached", "no coordinator is attached to this run")
+    if a.orca_run == rec.data.get("orca_run"):
+        raise Refused("same-run", f"{a.orca_run} is the coordinator's Run: the root needs its own")
+    if a.pi_run_dir is not None:
+        if not os.path.isabs(a.pi_run_dir) or not os.path.isdir(a.pi_run_dir):
+            raise Fail("--pi-run-dir must be the root launcher’s existing absolute run directory")
+        rec.data["pi_run_dir"] = os.path.realpath(a.pi_run_dir)
+    rec.data["root_run"] = a.orca_run
+    rec.save()
+    return picture(rec)
+
+
+def lane_dir(rec):
+    directory = (rec.data or {}).get("pi_run_dir", rec.run)
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        raise Fail(f"{rec.path} has an unreadable pi_run_dir")
+    return directory
+
+
+def is_count(value):
+    return type(value) is int and value >= 0
+
+
+def read_ceiling(run_dir, directory=None):
+    """Current live lane ceiling from status.json, falling back to lane-control.json target.max."""
+    status_path = os.path.join(run_dir, "status.json")
+    status = load(status_path)
+    if status is not None and "ceiling" in status:
+        value = status["ceiling"]
+        if value is not None and not is_count(value):
+            raise Fail(f"{status_path} ceiling has the wrong shape")
+        return value
+    if directory is not None:
+        control_path = os.path.join(directory, "lane-control.json")
+        control = load(control_path)
+        if control is not None:
+            target = control.get("target")
+            if target is not None:
+                if not isinstance(target, dict) or not is_count(target.get("max")):
+                    raise Fail(f"{control_path} target has the wrong shape")
+                return target["max"]
+    return None
+
+
+def read_status_runnable(run_dir):
+    status_path = os.path.join(run_dir, "status.json")
+    status = load(status_path)
+    if status is None:
+        return None
+    value = status.get("runnable")
+    if value is not None and not is_count(value):
+        raise Fail(f"{status_path} runnable has the wrong shape")
+    return value
+
+
+def live_count(run_dir, directory):
+    derived = live_lanes(directory)
+    if derived is not None:
+        return len(derived)
+    status_path = os.path.join(run_dir, "status.json")
+    status = load(status_path)
+    if status is not None and status.get("live") is not None:
+        live = status["live"]
+        if not isinstance(live, list) or not all(map(said, live)):
+            raise Fail(f"{status_path} live has the wrong shape")
+        return len(set(live))
+    return 0
+
+
+def cmd_ceiling(a):
+    authority(a.run)
+    rec = Record(a.run, lock=False)
+    return {"ceiling": read_ceiling(a.run, lane_dir(rec))}
+
+
+def cmd_lanes(a):
+    write = a.target is not None or a.nudge
+    rec = Record(a.run, lock=write)
+    authority(a.run)
+    if write:
+        rec.mine(holder_of(a))
+    directory = lane_dir(rec)
+    control_path = os.path.join(directory, "lane-control.json")
+    control = load(control_path) or {"target": None}
+    ledger = load(os.path.join(directory, "lanes.json"))
+    if write:
+        limit = 2**53 - 1  # maximum safe integer in the pi reader
+        target = control.get("target")
+        ceiling_changed = False
+        new_ceiling = None
+        if a.target == "off":
+            target = None
+            ceiling_changed = True
+            new_ceiling = None
+        elif a.target is not None:
+            match = re.fullmatch(r"([0-9]{1,16})-([0-9]{1,16})", a.target)
+            if not match or not 0 <= int(match[1]) <= int(match[2]) <= limit:
+                raise Fail("--target must be MIN-MAX, with 0 <= MIN <= MAX, or off")
+            target = {"min": int(match[1]), "max": int(match[2])}
+            ceiling_changed = True
+            new_ceiling = target["max"]
+        kick = control.get("kick", 0)
+        if type(kick) is not int or not 0 <= kick <= limit:
+            raise Fail(f"{control_path} has an unreadable kick")
+        if a.nudge:
+            runnable = read_status_runnable(a.run)
+            if runnable == 0:
+                raise Refused("no-runnable", "runnable is 0; no runnable tasks to dispatch")
+            ceiling = new_ceiling if ceiling_changed else read_ceiling(a.run, directory)
+            live = live_count(a.run, directory)
+            if ceiling is not None and live >= ceiling:
+                raise Refused(
+                    "at-ceiling",
+                    f"live ({live}) is already at or above ceiling ({ceiling})",
+                )
+            kick = max(kick + 1, int(now().timestamp() * 1000))
+            if kick > limit:
+                raise Fail(f"{control_path} has exhausted its kick counter")
+        status_path = os.path.join(a.run, "status.json")
+        existing_status: dict[str, Any] | None = (
+            (load(status_path) or {"version": 1}) if ceiling_changed else None
+        )
+        updated_at = iso(now()) if ceiling_changed else control.get("updated_at")
+        control = {"target": target, **({"kick": kick} if kick else {})}
+        if updated_at is not None:
+            control["updated_at"] = updated_at
+        replace(control_path, control)
+        if existing_status is not None:
+            existing_status["ceiling"] = new_ceiling
+            replace(status_path, existing_status)
+    return {"ledger": ledger, "control": control}
+
+
+def mail_runs(run_dir):
+    rec = Record(run_dir, lock=False)
+    if not rec.data:
+        raise Refused("not-attached", "no coordinator is attached to this run")
+    runs = {"coordinator": rec.data.get("orca_run"), "root": rec.data.get("root_run")}
+    for side, run in runs.items():
+        if run is not None and (not isinstance(run, str) or not ORCA_RUN.fullmatch(run)):
+            raise Fail(f"{rec.path} has an unreadable {side} Run id")
+    if runs["coordinator"] and runs["coordinator"] == runs["root"]:
+        raise Refused(
+            "same-run",
+            "the coordinator and root have the same recorded Run; attach or join a distinct Run",
+        )
+    return runs
+
+
+def cmd_mail_to(a):
+    runs = mail_runs(a.run)
+    sender = runs[a.sender]
+    peer = runs["root" if a.sender == "coordinator" else "coordinator"]
+    if sender and a.to == f"run:{sender}":
+        raise Refused("same-run", f"{a.to} is the sender's own Run; send only to the peer")
+    if not sender or not peer:
+        raise Refused(
+            "no-peer", "attach and join must record both Runs before either side can send Run mail"
+        )
+    to = f"run:{peer}"
+    if a.to is not None and a.to != to:
+        raise Refused("not-peer", f"{a.to} is not the recorded peer; use {to}")
+    return {"to": to}
+
+
+def cmd_wake_runs(a):
+    runs, hashes = mail_runs(a.run), {}
+    directory = lane_dir(Record(a.run, lock=False))
+    for name in (
+        "AUTHORITY.md",
+        "RESUME.md",
+        "LOG.md",
+        "state.json",
+        "lanes.json",
+        "lane-history.json",
+    ):
+        try:
+            with open(
+                os.path.join(directory if name.startswith("lane") else a.run, name), "rb"
+            ) as f:
+                hashes[name] = hashlib.file_digest(f, "sha256").hexdigest()
+        except FileNotFoundError:
+            pass
+    return {"runs": [run for run in runs.values() if run], "hashes": hashes}
+
+
+def cmd_stop(a):
+    # No lock and no record: the owner's one command works whatever state the rest is in.
+    with open(os.path.join(a.run, "coordinator.stop"), "a"):
+        pass
+    return {"stopped": True}
+
+
+def cmd_resume(a):
+    try:
+        os.unlink(os.path.join(a.run, "coordinator.stop"))
+    except FileNotFoundError:
+        pass
+    return {"stopped": False}
+
+
+def cmd_handover(a):
+    # Take run-drive's own lock: no sweep reads or replaces state.json during the change.
+    try:
+        st = rd.State(a.run)
+    except Fail as e:
+        if str(e).startswith("another run-drive call holds "):
+            raise Refused("lock-held", str(e)) from e
+        raise
+    rec = Record(a.run)
+    if not rec.data:
+        raise Refused("not-attached", "no coordinator is attached to this run")
+    actor = "root" if a.holder == "root" else "coordinator"
+    if actor == "coordinator":
+        rec.mine(holder_of(a))
+    owners = st.data.setdefault("owners", {})
+    owner = owners.get(a.lane, {}).get("owner", "root")
+    if owner == a.to:
+        return {"lane": a.lane, "owner": owner, "changed": False}
+    if owner != actor and not (actor == "root" and rec.stopped() and not rec.lease()):
+        raise Refused(
+            "not-owner",
+            f"{a.lane} is owned by the {owner}, which alone can hand it over"
+            + (
+                "; the root can take it back once the coordinator is stopped and its lease has ended"
+                if actor == "root"
+                else ""
+            ),
+        )
+    if a.to == "coordinator":
+        if rec.stopped():
+            raise Refused("stopped", "the coordinator is stopped")
+        if closed := run_closed(a.run):
+            raise Refused("closed", closed)
+    owners[a.lane] = {"owner": a.to, "by": actor, "at": iso(now()), "why": a.why}
+    st.save()
+    return {"lane": a.lane, "owner": a.to, "changed": True}
+
+
+def split_decisions(text):
+    """AUTHORITY.md as (lines of the Coordinator decisions section with their numbers, everything else)."""
+    inside, outside, level = [], [], 0
+    for n, line in enumerate(text.splitlines(), 1):
+        m = HEADING.fullmatch(line)
+        if m and (not level or len(m[1]) <= level):
+            level = len(m[1]) if m[2].lower() == "coordinator decisions" else 0
+        if level:
+            inside.append((n, line))
+        else:
+            outside.append(line)
+    return inside, outside
+
+
+def decisions(inside):
+    """Every "- D<n>" entry: its id, line number and folded text. A bullet, a heading or a blank line not followed
+    by an indented line ends an entry."""
+    found, entry, blank = [], None, False
+    for n, line in inside:
+        m = re.match(r"[-*]\s+\**(D[1-9]\d*)\b(.*)", line)
+        if m:
+            entry = (m[1], n, [line])
+            found.append(entry)
+        elif not line.strip():
+            blank = True
+            continue
+        elif entry and not re.match(r"[-*#]", line) and not (blank and not line[0].isspace()):
+            entry[2].append(line)
+        else:
+            entry = None
+        blank = False
+    return [(i, n, fold(lines)) for i, n, lines in found]
+
+
+def fold(lines):
+    return " ".join(" ".join(lines).split())
+
+
+def cmd_decision(a):
+    path, text = authority(a.run)
+    inside, outside = split_decisions(text)
+    entries = decisions(inside)
+    mine = [e for e in entries if e[0] == a.id]
+    if len(mine) != 1:
+        raise Refused(
+            "decision-missing",
+            f'{a.id} is recorded {len(mine)} times under "Coordinator decisions" in {path}, not once',
+        )
+    _, line, said = mine[0]
+    replaced = [
+        i
+        for i, _, t in entries
+        if i != a.id
+        and (m := re.search(r"\bReplaces:\s*([D\d, ]+)", t))
+        and a.id in re.findall(r"D\d+", m[1])
+    ]
+    if replaced:
+        raise Refused("decision-replaced", f"{a.id} is replaced by {', '.join(replaced)}")
+    m = re.search(r"\bLimit:\s*(\S.*)", said)
+    limit = m[1] if m else ""
+    quotes = re.findall(r'"([^"]+)"', limit)
+    if not quotes:
+        raise Refused(
+            "decision-limit",
+            f"{a.id} states no limit: it needs Limit: and a quotation from AUTHORITY.md",
+        )
+    rest = fold(outside)
+    for q in quotes:
+        if len(q.strip()) < QUOTE_MIN or fold([q]) not in rest:
+            raise Refused(
+                "decision-limit",
+                f'{a.id} limit "{q}" is not in {path} outside Coordinator decisions, '
+                f"or is under {QUOTE_MIN} characters",
+            )
+    return {"id": a.id, "file": path, "line": line, "text": said, "limit": limit}
+
+
+def said(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def live_lanes(run_dir):
+    path = os.path.join(run_dir, "lanes.json")
+    snapshot = load(path)
+    if snapshot is None:
+        return None  # not every harness writes a lane census
+    live = snapshot.get("live")
+    if not isinstance(live, list) or any(
+        not isinstance(row, dict) or not said(row.get("lane")) for row in live
+    ):
+        raise Fail(f"{path} has an unreadable live lane list")
+    return sorted({row["lane"] for row in live})
+
+
+def held_lanes(run_dir):
+    state = os.path.join(run_dir, "state.json")
+    sweep = os.path.join(run_dir, "sweep.json")
+    prs = (load(state) or {}).get("prs", {})
+    if not isinstance(prs, dict) or any(not isinstance(pr, dict) for pr in prs.values()):
+        raise Fail(f"{state} has an unreadable PR ledger")
+    needs = (load(sweep) or {}).get("needs_you", [])
+    if not isinstance(needs, list) or any(
+        not isinstance(row, dict) or not said(row.get("lane")) or not said(row.get("what"))
+        for row in needs
+    ):
+        raise Fail(f"{sweep} has an unreadable needs_you list")
+    holds = {}
+    for row in needs:
+        lane = row["lane"]
+        pr = prs.get(lane)
+        if pr and pr.get("status") != "merged" and pr.get("pr") == row.get("pr"):
+            holds.setdefault(lane, {})[row["what"]] = None
+    return [{"lane": lane, "reason": "; ".join(reasons)} for lane, reasons in sorted(holds.items())]
+
+
+def cmd_status(a):
+    try:
+        if a.file == "-":
+            data = json.load(sys.stdin)
+        else:
+            with open(a.file, encoding="utf-8") as f:
+                data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read {a.file}: {e}")
+    required = {
+        "questions": lambda v: isinstance(v, list) and all(map(said, v)),
+        "stage": lambda v: v is None or said(v),
+    }
+    optional = {
+        "runnable": lambda v: v is None or is_count(v),
+        "held_tasks": lambda v: v is None or is_count(v),
+        "live": lambda v: isinstance(v, list) and all(map(said, v)),
+    }
+    legacy = {
+        "held": lambda v: (
+            isinstance(v, list)
+            and all(
+                isinstance(h, dict) and set(h) == {"lane", "reason"} and all(map(said, h.values()))
+                for h in v
+            )
+        ),
+    }
+    accepted = required | optional | legacy
+    if not isinstance(data, dict) or not required.keys() <= data.keys() <= accepted.keys():
+        raise Fail("status needs questions and stage (optional: runnable, held_tasks, live)")
+    for key, value in data.items():
+        if not accepted[key](value):
+            raise Fail(f"status {key} has the wrong shape")
+    authority(a.run)
+    # Lock coordinator.json only when attached so status never races with lanes --target
+    # while a run without a coordinator still creates no lock file.
+    rec = Record(a.run, lock=os.path.exists(os.path.join(a.run, "coordinator.json")))
+    lease = rec.lease()
+    directory = lane_dir(rec)
+    derived_live = live_lanes(directory)
+    live = derived_live if derived_live is not None else sorted(set(data.get("live", [])))
+    snapshot = {
+        "version": 1,
+        "at": iso(now()),
+        **{key: data[key] for key in required},
+        "runnable": data.get("runnable"),
+        "held_tasks": data.get("held_tasks"),
+        "ceiling": read_ceiling(a.run, directory),
+        "live": live,
+        "held": held_lanes(a.run),
+    }
+    replace(os.path.join(a.run, "status.json"), snapshot)
+    return {**lease_notice(lease), **snapshot}
+
+
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--run", required=True, help="the run folder")
+    common.add_argument(
+        "--json", action="store_true", help="also render refusals and errors as JSON on stdout"
+    )
+    codes = "\n".join(f"  {code}: {text}" for code, text in REFUSAL_CODES.items())
+    p = argparse.ArgumentParser(
+        prog="run-coordinator",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Use run-coordinator <verb> --help for arguments and usage.\n"
+        "Exit 0: JSON result. Exit 1: refused: <code>: <text>. Do not act.\n"
+        "Exit 2: invalid inputs or tool error.\n\nRefusal codes:\n" + codes,
+    )
+    sub = p.add_subparsers(dest="verb", required=True, metavar="<verb>")
+    verbs = {
+        "attach": (
+            "take the lease and record the coordinator",
+            (
+                "First attach needs --orca-run. Later attaches keep the recorded Run unless supplied. "
+                "Claude sessions are recorded for the unattended gate; OpenCode must pass its own --as."
+            ),
+        ),
+        "renew": (
+            "keep the lease",
+            "Renew before changing anything. If refused, reclaim or stop; do not carry on.",
+        ),
+        "reclaim": (
+            "take an available lease without changing the Runs",
+            (
+                "Re-attach using the recorded Runs if no other session holds a fresh lease. "
+                "Returns previous_lease and the updated record. If refused, stop."
+            ),
+        ),
+        "release": ("give the lease up", "Release only your own lease. Safe if already free."),
+        "precheck": (
+            "check whether an alarm may wake the coordinator",
+            (
+                "Read-only. Without --as, only a free lease passes. A free lease reports no fresh lease; "
+                "reclaim before acting. Exit 0 is not permission to act."
+            ),
+        ),
+        "join": (
+            "record the root's Orca Run",
+            "Use after attach. The root's Run must be distinct.",
+        ),
+        "mail-to": (
+            "resolve or validate the peer mail address",
+            (
+                "This does not send mail. Only on success, use the returned to value with "
+                "orca orchestration send --to. Never send to your own recorded Run."
+            ),
+        ),
+        "wake-runs": (
+            "list Run IDs to check on an alarm",
+            (
+                "Read-only. On each alarm, call orca orchestration check --run once per returned runs entry. "
+                "Until join, only the coordinator Run is present. Compare SHA-256 hashes before rereading files."
+            ),
+        ),
+        "lanes": (
+            "read the pi ledger or change its refill control",
+            (
+                "Read-only without flags. The lease holder can set a target (writing ceiling to status.json), "
+                "clear it, or nudge the idle root (refused when runnable is 0 or live >= ceiling). "
+                "Returns the current ledger and the control; the next pi observation updates the ledger."
+            ),
+        ),
+        "ceiling": (
+            "read the run's live lane ceiling as one short line",
+            (
+                'Read-only. Prints {"ceiling": N} or {"ceiling": null} from status.json '
+                "(falling back to lane-control.json). Writes nothing."
+            ),
+        ),
+        "stop": ("stop the coordinator", "Sets the stop flag without waiting for any lock."),
+        "resume": ("clear the stop", "Clears the stop flag, but does not acquire a lease."),
+        "handover": (
+            "move a lane to the other side",
+            "Only its owner can give a lane away. The root can take it back after stop and lease expiry.",
+        ),
+        "decision": (
+            "check a decision and its limit",
+            (
+                "One unreplaced entry under Coordinator decisions in AUTHORITY.md. "
+                f"Each Limit quote must be at least {QUOTE_MIN} characters and occur outside that section."
+            ),
+        ),
+        "status": (
+            "publish a derived snapshot and the root's questions, stage and task counts",
+            (
+                'Input is {"questions": [text], "stage": text or null, "runnable": int or null, '
+                '"held_tasks": int or null, "live": [text]} (runnable, held_tasks and live optional). '
+                "Live lanes come from lanes.json when present, else caller-supplied live; legacy held "
+                "input is ignored (derived from sweep.json joined to state.json); ceiling is preserved "
+                "from coordinator lanes --target. "
+                "A missing or expired lease is reported without blocking the root from publishing."
+            ),
+        ),
+    }
+    extras = {
+        "attach": "--orca-run run_example",
+        "join": "--orca-run run_other",
+        "mail-to": "--from root",
+        "lanes": "--target 3-7 --nudge",
+        "handover": "--lane L1 --to coordinator",
+        "decision": "--id D1",
+        "status": "--file /tmp/coord-status.json",
+    }
+    s = {
+        v: sub.add_parser(
+            v,
+            parents=[common],
+            help=h,
+            description=d,
+            epilog=f"Example: run-coordinator {v} --run codex/run-20300101-1 {extras.get(v, '')} --json",
+        )
+        for v, (h, d) in verbs.items()
+    }
+    for v in ("attach", "renew", "reclaim", "release", "precheck", "handover", "lanes"):
+        help_text = {
+            "precheck": "optional holder to compare; never reads the environment",
+            "handover": "session handle, or root for the root (default: $ORCA_TERMINAL_HANDLE)",
+        }
+        s[v].add_argument(
+            "--as",
+            dest="holder",
+            help=help_text.get(v, "session handle (default: $ORCA_TERMINAL_HANDLE)"),
+        )
+    for v in ("attach", "renew", "reclaim"):
+        s[v].add_argument(
+            "--ttl", default=TTL, help=f"how long the lease lasts (default {TTL}, at most 2h)"
+        )
+    for v in ("attach", "join"):
+        s[v].add_argument("--orca-run", required=v == "join", help="the Orca Run id, run_...")
+    s["attach"].add_argument("--automation", help="the Orca automation that wakes the coordinator")
+    s["join"].add_argument(
+        "--pi-run-dir", help="the root launcher’s absolute $LOOP_PI_RUN_DIR, if separate"
+    )
+    s["lanes"].add_argument("--target", help="MIN-MAX, or off to clear the target")
+    s["lanes"].add_argument(
+        "--nudge", action="store_true", help="request one idle-boundary refill check"
+    )
+    s["mail-to"].add_argument(
+        "--from",
+        dest="sender",
+        required=True,
+        choices=["root", "coordinator"],
+        help="the sending side",
+    )
+    s["mail-to"].add_argument("--to", help="optional proposed address, run:<id>, to validate")
+    s["handover"].add_argument("--lane", required=True)
+    s["handover"].add_argument("--to", required=True, choices=["root", "coordinator"])
+    s["handover"].add_argument("--why")
+    s["decision"].add_argument("--id", required=True, help="D<n>")
+    s["status"].add_argument("--file", required=True, help="the JSON to publish, or - for stdin")
+    a = p.parse_args(argv)
+    if getattr(a, "orca_run", None) and not ORCA_RUN.fullmatch(a.orca_run):
+        p.error("--orca-run must be an Orca Run id, run_...")
+    if a.verb == "decision" and not re.fullmatch(r"D[1-9]\d*", a.id):
+        p.error("--id must be D<n>")
+    a.run = os.path.abspath(a.run)
+    try:
+        if not os.path.isdir(a.run):
+            raise Fail(f"no such run folder: {a.run}")
+        command = globals()["cmd_" + a.verb.replace("-", "_")]
+        result = command(a)
+        print(json.dumps(result) if a.verb == "ceiling" else json.dumps(result, indent=1))
+    except Refused as e:
+        message = " ".join(str(e).splitlines())
+        print(f"refused: {e.code}: {message}", file=sys.stderr, flush=True)
+        if a.json:
+            print(json.dumps({"refusal": {"code": e.code, "text": message}, "exit": 1}))
+        return 1
+    except (Fail, OSError) as e:
+        print(f"run-coordinator: {e}", file=sys.stderr)
+        if a.json:
+            print(json.dumps({"error": str(e), "exit": 2}))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -14,7 +14,14 @@ preparation session, charter, launch file or lint.
    when it loads this skill; if one does not start with `/`, the path was not substituted: stop and
    say so.
 2. Do what they say, beginning with Start while the owner is present: read the repository, ask everything in
-   one batch with the question prompt, write the run files, then work.
+   one batch with the question prompt, write the run files, then work. At plan time, stage runnable
+   work of at least twice the starting ceiling (lane target), or include a backlog-expansion step
+   where `scout` lanes turn `ready` or `needs-triage` issues into briefs when the queue runs short.
+
+   Ask for the initial lane cap in the Start question batch, also when preparing a launch for another harness.
+   Offer 6, 10, 15, 20 and 25; default 15. In Claude, use four options: 15 (default), 10, 20 and 25;
+   name 6 in the question as free text under Other. Record the owner's answer in the run's rulings;
+   with no answer, record 15 as the default, not an owner ruling.
 
 What this plugin's hooks expect:
 

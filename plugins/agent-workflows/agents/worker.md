@@ -16,6 +16,8 @@ back.
   interface another lane owns, credentials or a live system, or a change of scope.
 - Stay in the worktree the brief names, on its branch. Prove the change: the check fails on the
   unchanged code, then passes. Never weaken, skip or delete a test to get a pass.
+- Fix a fault everywhere it occurs, not only where it surfaced. When the cause took a deep dig, add a follow-up
+  for the cheap, always-on signal that would have shown it.
 - Where the repository has hosted CI, run no test, compile or lint locally: commit the failing test on its own first, so
   the root can show it red there, then the fix. Run a check locally only when the brief names it, when LOOP.md
   `local-gate:` covers a leg CI cannot run, or when LOOP.md says `ci-required: none` (no hosted CI): then run the

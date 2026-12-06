@@ -63,9 +63,11 @@ import os
 import re
 import subprocess
 import sys
+from bisect import bisect_right
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import TypedDict
+from typing import Any, TypedDict
 
 CLEAR, ERROR, REFUSED, NOT_READY = 0, 2, 3, 4
 HANDBACK = {"return.md", "PR.md", "candidate.patch"}
@@ -514,6 +516,920 @@ def ci_budget(a):
     a.data = data
 
 
+LANE_HISTORY_RING_CAP = 200
+INTERVAL_MAX_SECONDS = 24 * 3600
+LOG_LEAD_TS = re.compile(
+    r"^\s*(?:[-*]\s+|#{1,6}\s+)?\[?"
+    r"(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})|"
+    r"\s+\d{2}:\d{2}(?::\d{2})?\s+UTC))\]?"
+)
+REFILL_KEYED_4 = re.compile(
+    r"\blive\s*[=:]?\s*(\d+)\s*[/,;]\s*ceiling\s*[=:]?\s*(\d+|none|null|off|-)\s*[/,;]\s*"
+    r"runnable\s*[=:]?\s*(\d+)(?:\s*[/,;]\s*held(?:_tasks)?\s*[=:]?\s*(\d+))?",
+    re.IGNORECASE,
+)
+REFILL_KEYED_3 = re.compile(
+    r"\blive\s*[=:]?\s*(\d+)\s*[/,;]\s*runnable\s*[=:]?\s*(\d+)\s*[/,;]\s*"
+    r"held(?:_tasks)?\s*[=:]?\s*(\d+)",
+    re.IGNORECASE,
+)
+REFILL_POS_4 = re.compile(
+    r"(?:live\s*/\s*ceiling\s*/\s*runnable\s*/\s*held(?:_tasks)?|"
+    r"refill(?:\s+[\w.-]+)?)\s*[:=]\s*(\d+)\s*/\s*(\d+|none|null|off|-)\s*/\s*(\d+)\s*/\s*(\d+)",
+    re.IGNORECASE,
+)
+REFILL_POS_3 = re.compile(
+    r"(?:live\s*/\s*runnable\s*/\s*held(?:_tasks)?|"
+    r"refill(?:\s+[\w.-]+)?)\s*[:=]\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)"
+    r"(?!\s*/\s*(?:\d+|none|null|off|-))",
+    re.IGNORECASE,
+)
+REFILL_BAND = re.compile(r"\b(?:band|target)\s*[=:]\s*(\d+)\s*[-–]\s*(\d+)\b", re.IGNORECASE)
+DOC_CEILING_PATTERNS = (
+    re.compile(r"\bstarting\s+(?:lane\s+)?ceiling\s*[:=]\s*(\d+)\b", re.IGNORECASE),
+    re.compile(r"\*\*ceiling\*\*\s*:\s*(?:starting\s+at\s+)?(\d+)\b", re.IGNORECASE),
+    re.compile(r"\blane\s+ceiling\s*[:=]\s*(\d+)\b", re.IGNORECASE),
+    re.compile(r"\btarget\s*=\s*min\(\s*(\d+)\s*,", re.IGNORECASE),
+)
+DOC_BAND_PATTERNS = (
+    re.compile(r'how\s+many\s+lanes[^\n]*\n\s*A:\s*"(\d+)\s*[-–]\s*(\d+)"', re.IGNORECASE),
+    re.compile(r"\b(?:lane\s+)?(?:target|band)\s*[:=]\s*(\d+)\s*[-–]\s*(\d+)\b", re.IGNORECASE),
+)
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
+@dataclass(frozen=True)
+class LaneState:
+    live: int
+    ceiling: int | None
+    band_min: int | None
+    band_max: int | None
+    runnable: int | None
+
+
+@dataclass(frozen=True)
+class StateEvent:
+    at: datetime
+    order: int
+    source: str
+    live: int | None = None
+    ceiling: int | None | _UnsetType = _UNSET
+    band: tuple[int, int] | None = None
+    runnable: int | None | _UnsetType = _UNSET
+
+
+def parse_interval_seconds(text):
+    m = re.fullmatch(r"(\d+)\s*([smh])", (text or "").strip())
+    if not m:
+        raise Fail("--interval must be a positive duration like 60s, 5m or 1h", "usage")
+    seconds = int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]]
+    if not 1 <= seconds <= INTERVAL_MAX_SECONDS:
+        raise Fail("--interval must be between 1s and 24h", "usage")
+    return seconds
+
+
+def parse_utc_ts(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(" UTC"):
+        text = text[:-4].strip().replace(" ", "T") + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def iso_utc(value):
+    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def format_duration(seconds):
+    whole = round(seconds)
+    hours, rem = divmod(whole, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes}m{secs}s"
+    if minutes:
+        return f"{minutes}m{secs}s"
+    return f"{secs}s"
+
+
+def is_nonneg_int(value):
+    return type(value) is int and value >= 0
+
+
+def parse_band(value, label):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise Fail(f"{label} target must be an object or null")
+    lo, hi = value.get("min"), value.get("max")
+    if not is_nonneg_int(lo) or not is_nonneg_int(hi) or lo > hi:
+        raise Fail(f"{label} target must have non-negative integer min <= max")
+    return (lo, hi)
+
+
+def read_json_optional(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise Fail(f"{path} is not valid JSON: {e}") from e
+
+
+def resolve_lane_dir(run_dir, explicit_lane_dir, notes):
+    if explicit_lane_dir:
+        return os.path.realpath(explicit_lane_dir)
+    coord_path = os.path.join(run_dir, "coordinator.json")
+    coord = read_json_optional(coord_path)
+    if coord is not None:
+        if not isinstance(coord, dict):
+            raise Fail(f"{coord_path} must contain an object")
+        pi_dir = coord.get("pi_run_dir")
+        if isinstance(pi_dir, str) and pi_dir:
+            if os.path.isdir(pi_dir):
+                return os.path.realpath(pi_dir)
+            notes.append(f"pi_run_dir {pi_dir} not found locally; reading run folder only")
+    return os.path.realpath(run_dir)
+
+
+def pick_lane_file(lane_dir, run_dir, name):
+    primary = os.path.join(lane_dir, name)
+    if os.path.isfile(primary):
+        return primary
+    if os.path.realpath(lane_dir) != os.path.realpath(run_dir):
+        fallback = os.path.join(run_dir, name)
+        if os.path.isfile(fallback):
+            return fallback
+    return None
+
+
+def extract_interval(row, idx, label):
+    if not isinstance(row, dict):
+        raise Fail(f"{label}[{idx}] must be an object")
+    lane_id = row.get("lane") or row.get("id") or row.get("session_id") or f"{label}-{idx}"
+    started_raw = row.get("started") or row.get("started_at") or row.get("dispatched_at")
+    ended_raw = row.get("ended") or row.get("ended_at") or row.get("returned_at")
+    started = parse_utc_ts(started_raw)
+    if started is None:
+        raise Fail(f"{label}[{idx}] is missing a valid UTC start timestamp")
+    ended = None
+    if ended_raw is not None:
+        ended = parse_utc_ts(ended_raw)
+        if ended is None:
+            raise Fail(f"{label}[{idx}] has an invalid UTC end timestamp")
+        ended = max(ended, started)
+    return str(lane_id), started, ended
+
+
+def parse_ceiling_token(token):
+    return None if token.lower() in ("none", "null", "off", "-") else int(token)
+
+
+def parse_log_refill_line(line, order):
+    lead = LOG_LEAD_TS.match(line)
+    if not lead:
+        return None
+    at = parse_utc_ts(lead[1])
+    if at is None:
+        return None
+    rest = line[lead.end() :]
+    band = None
+    if bm := REFILL_BAND.search(rest):
+        lo, hi = int(bm[1]), int(bm[2])
+        if lo <= hi:
+            band = (lo, hi)
+    if m := REFILL_KEYED_4.search(rest):
+        ceiling = parse_ceiling_token(m[2])
+        if band is not None and ceiling is not None and band[1] != ceiling:
+            band = None
+        return StateEvent(
+            at=at,
+            order=order,
+            source="log",
+            live=int(m[1]),
+            ceiling=ceiling,
+            band=band,
+            runnable=int(m[3]),
+        )
+    if m := REFILL_POS_4.search(rest):
+        ceiling = parse_ceiling_token(m[2])
+        if band is not None and ceiling is not None and band[1] != ceiling:
+            band = None
+        return StateEvent(
+            at=at,
+            order=order,
+            source="log",
+            live=int(m[1]),
+            ceiling=ceiling,
+            band=band,
+            runnable=int(m[3]),
+        )
+    if m := REFILL_KEYED_3.search(rest):
+        return StateEvent(
+            at=at,
+            order=order,
+            source="log",
+            live=int(m[1]),
+            band=band,
+            runnable=int(m[2]),
+        )
+    if m := REFILL_POS_3.search(rest):
+        return StateEvent(
+            at=at,
+            order=order,
+            source="log",
+            live=int(m[1]),
+            band=band,
+            runnable=int(m[2]),
+        )
+    return None
+
+
+def read_doc_target(path):
+    """Fallback static (ceiling, band) from PLAN.md or AUTHORITY.md."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None, None
+    except (OSError, UnicodeError) as e:
+        raise Fail(f"cannot read {path}: {e}") from e
+    for pattern in DOC_BAND_PATTERNS:
+        if m := pattern.search(text):
+            lo, hi = int(m[1]), int(m[2])
+            if 0 <= lo <= hi <= 200:
+                return hi, (lo, hi)
+    for pattern in DOC_CEILING_PATTERNS:
+        if m := pattern.search(text):
+            value = int(m[1])
+            if 0 <= value <= 200:
+                return value, None
+    return None, None
+
+
+def weighted_percentile(segments, total_seconds, p):
+    """Continuous-time nearest-rank percentile of live lane counts."""
+    by_live: dict[int, float] = {}
+    for dur, state in segments:
+        by_live[state.live] = by_live.get(state.live, 0.0) + dur
+    target = (p / 100.0) * total_seconds
+    seen = 0.0
+    for live in sorted(by_live):
+        seen += by_live[live]
+        if seen >= target - 1e-12:
+            return live
+    return max(by_live)
+
+
+def lanes(a):
+    interval_s = parse_interval_seconds(a.interval)
+    run_dir = os.path.realpath(a.run)
+    notes: list[str] = []
+    sources: list[str] = []
+    lane_dir = resolve_lane_dir(run_dir, a.lane_dir, notes)
+
+    completed: list[tuple[str, datetime, datetime]] = []
+    open_lanes: list[tuple[str, datetime]] = []
+    completed_ids: set[str] = set()
+    seen_intervals: set[tuple[str, datetime, datetime | None]] = set()
+
+    def record_interval(lane_id, started, ended):
+        key = (lane_id, started, ended)
+        if key in seen_intervals:
+            return
+        seen_intervals.add(key)
+        if ended is None:
+            open_lanes.append((lane_id, started))
+        else:
+            completed.append((lane_id, started, ended))
+            completed_ids.add(lane_id)
+
+    history_capped = False
+    history_ends: list[datetime] = []
+    history_path = pick_lane_file(lane_dir, run_dir, "lane-history.json")
+    if history_path is not None:
+        raw_history = read_json_optional(history_path)
+        if not isinstance(raw_history, list):
+            raise Fail(f"{history_path} must contain an array")
+        sources.append("lane-history.json")
+        history_capped = len(raw_history) >= LANE_HISTORY_RING_CAP
+        for idx, row in enumerate(raw_history):
+            lane_id, started, ended = extract_interval(row, idx, "lane-history.json")
+            record_interval(lane_id, started, ended)
+            if ended is not None:
+                history_ends.append(ended)
+
+    if a.sessions_json:
+        raw_sessions = read_json_optional(a.sessions_json)
+        if isinstance(raw_sessions, dict):
+            raw_sessions = raw_sessions.get("sessions", raw_sessions.get("lanes"))
+        if not isinstance(raw_sessions, list):
+            raise Fail(f"{a.sessions_json} must contain an array of session intervals")
+        sources.append(os.path.basename(a.sessions_json))
+        for idx, row in enumerate(raw_sessions):
+            record_interval(*extract_interval(row, idx, a.sessions_json))
+
+    lanes_at: datetime | None = None
+    lanes_band: tuple[int, int] | None = None
+    lanes_path = pick_lane_file(lane_dir, run_dir, "lanes.json")
+    if lanes_path is not None:
+        raw_lanes = read_json_optional(lanes_path)
+        if not isinstance(raw_lanes, dict):
+            raise Fail(f"{lanes_path} must contain an object")
+        if "live" not in raw_lanes and all(isinstance(v, str) for v in raw_lanes.values()):
+            notes.append("lanes.json has legacy flat format (no live list); ignored")
+        else:
+            sources.append("lanes.json")
+            if raw_lanes.get("at") is not None:
+                lanes_at = parse_utc_ts(raw_lanes["at"])
+                if lanes_at is None:
+                    raise Fail(f"{lanes_path} at must be a valid UTC timestamp")
+            lanes_band = parse_band(raw_lanes.get("target"), lanes_path)
+            live_rows = raw_lanes.get("live", [])
+            if not isinstance(live_rows, list):
+                raise Fail(f"{lanes_path} live must be an array")
+            for idx, row in enumerate(live_rows):
+                lane_id, started, ended = extract_interval(row, idx, "lanes.json")
+                if lane_id not in completed_ids:
+                    record_interval(lane_id, started, ended)
+
+    control_band: tuple[int, int] | None = None
+    control_ceiling: int | None | _UnsetType = _UNSET
+    control_updated_at: datetime | None = None
+    control_history: list[StateEvent] = []
+    control_path = pick_lane_file(lane_dir, run_dir, "lane-control.json")
+    if control_path is not None:
+        raw_control = read_json_optional(control_path)
+        if not isinstance(raw_control, dict):
+            raise Fail(f"{control_path} must contain an object")
+        sources.append("lane-control.json")
+        control_band = parse_band(raw_control.get("target"), control_path)
+        control_updated_at = parse_utc_ts(raw_control.get("updated_at"))
+        if "ceiling" in raw_control:
+            if raw_control["ceiling"] is not None and not is_nonneg_int(raw_control["ceiling"]):
+                raise Fail(f"{control_path} ceiling must be a non-negative integer or null")
+            control_ceiling = raw_control["ceiling"]
+        elif control_band is not None:
+            control_ceiling = control_band[1]
+        elif "target" in raw_control:
+            control_ceiling = None
+        raw_hist = raw_control.get("history")
+        if raw_hist is not None:
+            if not isinstance(raw_hist, list):
+                raise Fail(f"{control_path} history must be an array")
+            for idx, entry in enumerate(raw_hist):
+                if not isinstance(entry, dict):
+                    raise Fail(f"{control_path} history[{idx}] must be an object")
+                ev_at = parse_utc_ts(entry.get("at"))
+                if ev_at is None:
+                    raise Fail(f"{control_path} history[{idx}] needs a valid UTC timestamp")
+                ev_band = parse_band(entry.get("target"), f"{control_path} history[{idx}]")
+                ev_ceiling: int | None = None
+                if "ceiling" in entry and entry["ceiling"] is not None:
+                    if not is_nonneg_int(entry["ceiling"]):
+                        raise Fail(
+                            f"{control_path} history[{idx}] ceiling must be a non-negative integer or null"
+                        )
+                    ev_ceiling = entry["ceiling"]
+                elif ev_band is not None:
+                    ev_ceiling = ev_band[1]
+                control_history.append(
+                    StateEvent(
+                        at=ev_at,
+                        order=idx,
+                        source="control",
+                        ceiling=ev_ceiling,
+                        band=ev_band,
+                    )
+                )
+
+    status_event: StateEvent | None = None
+    ceiling_edit: StateEvent | None = None
+    status_path = os.path.join(run_dir, "status.json")
+    raw_status = read_json_optional(status_path)
+    if raw_status is not None:
+        if not isinstance(raw_status, dict):
+            raise Fail(f"{status_path} must contain an object")
+        st_at = parse_utc_ts(raw_status.get("at"))
+        if st_at is not None:
+            st_ceiling: int | None | _UnsetType = raw_status.get("ceiling", _UNSET)
+            if (
+                not isinstance(st_ceiling, _UnsetType)
+                and st_ceiling is not None
+                and not is_nonneg_int(st_ceiling)
+            ):
+                raise Fail(f"{status_path} ceiling has the wrong shape")
+            st_runnable: int | None | _UnsetType = raw_status.get("runnable", _UNSET)
+            if (
+                not isinstance(st_runnable, _UnsetType)
+                and st_runnable is not None
+                and not is_nonneg_int(st_runnable)
+            ):
+                raise Fail(f"{status_path} runnable has the wrong shape")
+            st_live_raw = raw_status.get("live")
+            if st_live_raw is not None and not isinstance(st_live_raw, list):
+                raise Fail(f"{status_path} live has the wrong shape")
+            st_live = len(st_live_raw) if isinstance(st_live_raw, list) else None
+            if (
+                not isinstance(st_ceiling, _UnsetType)
+                or not isinstance(st_runnable, _UnsetType)
+                or st_live is not None
+            ):
+                sources.append("status.json")
+                # The coordinator patches ceiling without republishing the live and runnable counts.
+                if (
+                    not isinstance(st_ceiling, _UnsetType)
+                    and st_ceiling == control_ceiling
+                    and control_updated_at is not None
+                    and control_updated_at > st_at
+                ):
+                    ceiling_edit = StateEvent(
+                        at=control_updated_at, order=0, source="status", ceiling=st_ceiling
+                    )
+                    st_ceiling = _UNSET
+                status_event = StateEvent(
+                    at=st_at,
+                    order=0,
+                    source="status",
+                    live=st_live,
+                    ceiling=st_ceiling,
+                    runnable=st_runnable,
+                )
+
+    log_events: list[StateEvent] = []
+    log_names = sorted(
+        n
+        for n in os.listdir(run_dir)
+        if re.fullmatch(r"LOG(?:-\d+)?\.md", n) and os.path.isfile(os.path.join(run_dir, n))
+    )
+    seq = 0
+    used_logs: list[str] = []
+    for name in log_names:
+        path = os.path.join(run_dir, name)
+        matched = False
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                ev = parse_log_refill_line(line, seq)
+                if ev is not None:
+                    log_events.append(ev)
+                    seq += 1
+                    matched = True
+        if matched:
+            used_logs.append(name)
+    sources.extend(used_logs)
+
+    plan_ceiling, plan_band = read_doc_target(os.path.join(run_dir, "PLAN.md"))
+    auth_ceiling, auth_band = read_doc_target(os.path.join(run_dir, "AUTHORITY.md"))
+    if plan_ceiling is not None and isinstance(control_ceiling, _UnsetType) and lanes_band is None:
+        sources.append("PLAN.md")
+    elif (
+        auth_ceiling is not None and isinstance(control_ceiling, _UnsetType) and lanes_band is None
+    ):
+        sources.append("AUTHORITY.md")
+
+    band_for_ceiling: dict[int, tuple[int, int]] = {}
+    for cand in (auth_band, plan_band, lanes_band, control_band):
+        if cand is not None:
+            band_for_ceiling[cand[1]] = cand
+
+    has_intervals = bool(completed or open_lanes)
+    live_obs_events = [
+        *log_events,
+        *([status_event] if status_event and status_event.live is not None else []),
+    ]
+    if not has_intervals and not live_obs_events:
+        if not isinstance(control_ceiling, _UnsetType):
+            static_ceiling: int | None = control_ceiling
+            static_band: tuple[int, int] | None = control_band
+        elif lanes_band is not None:
+            static_ceiling, static_band = lanes_band[1], lanes_band
+        elif plan_ceiling is not None:
+            static_ceiling, static_band = plan_ceiling, plan_band
+        else:
+            static_ceiling, static_band = auth_ceiling, auth_band
+        if static_band is not None and static_band[1] != static_ceiling:
+            static_band = None
+        run_name = os.path.basename(run_dir)
+        a.lines.append(f"{run_name}: no lane intervals or refill observations found")
+        if sources:
+            a.lines.append("sources: " + ", ".join(dict.fromkeys(sources)))
+        for note in notes:
+            a.lines.append(f"note: {note}")
+        a.data = {
+            "run": run_dir,
+            "lane_dir": lane_dir,
+            "interval_seconds": interval_s,
+            "sources": list(dict.fromkeys(sources)),
+            "notes": notes,
+            "window": {"start": None, "end": None, "duration_seconds": 0.0},
+            "summary": {
+                "samples": 0,
+                "lane_intervals": 0,
+                "refill_observations": 0,
+                "live_mean": None,
+                "live_p50": None,
+                "live_p90": None,
+                "live_peak": None,
+                "ceiling": static_ceiling,
+                "ceilings": [static_ceiling] if static_ceiling is not None else [],
+                "band": {"min": static_band[0], "max": static_band[1]} if static_band else None,
+                "share_at_or_above_band_min": None,
+                "band_known_seconds": 0.0,
+                "share_at_zero": None,
+                "share_under_ceiling_with_runnable": None,
+                "share_of_runnable_time": None,
+                "under_ceiling_with_runnable_seconds": None,
+                "runnable_positive_seconds": None,
+                "known_seconds": 0.0,
+                "unknown_seconds": 0.0,
+            },
+            "samples": [],
+        }
+        return
+
+    all_events: list[StateEvent] = [
+        *control_history,
+        *log_events,
+        *([status_event] if status_event is not None else []),
+    ]
+
+    if has_intervals:
+        interval_starts = [s for _, s, _ in completed] + [s for _, s in open_lanes]
+        interval_ends = [e for _, _, e in completed] + [s for _, s in open_lanes]
+        points: list[datetime] = [*interval_starts, *interval_ends]
+        if lanes_at is not None:
+            points.append(lanes_at)
+        if history_capped and history_ends:
+            # lane-history.json evicts by completion order, so the live census is complete only
+            # from the earliest retained completion onward (pre-boundary active lanes are carried in).
+            earliest_complete = min(history_ends)
+            notes.append(
+                f"lane-history.json has {LANE_HISTORY_RING_CAP}+ entries (ring cap reached; "
+                f"window clamped to earliest retained completion {iso_utc(earliest_complete)} for complete coverage)"
+            )
+            points += [ev.at for ev in all_events if ev.at >= earliest_complete]
+            window_start = earliest_complete
+            window_end = max(points)
+        else:
+            points += [ev.at for ev in all_events]
+            window_start, window_end = min(points), max(points)
+    else:
+        obs_times = [ev.at for ev in live_obs_events]
+        window_start, window_end = min(obs_times), max(obs_times)
+
+    # A ceiling-only edit does not extend the observed live window.
+    if ceiling_edit is not None:
+        all_events.append(ceiling_edit)
+    source_rank = {"control": 0, "log": 1, "status": 2}
+    all_events.sort(key=lambda e: (e.at, source_rank[e.source], e.order))
+
+    # Determine initial ceiling and band before the first timestamped event.
+    ts_ceiling_events = [ev for ev in all_events if not isinstance(ev.ceiling, _UnsetType)]
+    doc_ceiling, doc_band = (
+        (plan_ceiling, plan_band) if plan_ceiling is not None else (auth_ceiling, auth_band)
+    )
+    if control_history or (ts_ceiling_events and ts_ceiling_events[0] is ceiling_edit):
+        cur_ceiling: int | None = doc_ceiling
+        cur_band: tuple[int, int] | None = doc_band
+    elif ts_ceiling_events:
+        earliest_ceiling = ts_ceiling_events[0].ceiling
+        if (
+            not isinstance(control_ceiling, _UnsetType)
+            and control_ceiling is not None
+            and control_ceiling == earliest_ceiling
+        ):
+            cur_ceiling, cur_band = control_ceiling, control_band
+        elif lanes_band is not None and lanes_band[1] == earliest_ceiling:
+            cur_ceiling, cur_band = lanes_band[1], lanes_band
+        else:
+            cur_ceiling, cur_band = doc_ceiling, doc_band
+    else:
+        if not isinstance(control_ceiling, _UnsetType):
+            cur_ceiling, cur_band = control_ceiling, control_band
+        elif lanes_band is not None:
+            cur_ceiling, cur_band = lanes_band[1], lanes_band
+        else:
+            cur_ceiling, cur_band = doc_ceiling, doc_band
+    if cur_band is not None and cur_band[1] != cur_ceiling:
+        cur_band = None
+
+    cur_runnable: int | None = None
+    cur_live = 0
+
+    def apply_state_event(ev: StateEvent) -> None:
+        nonlocal cur_live, cur_ceiling, cur_band, cur_runnable
+        if not has_intervals and ev.live is not None:
+            cur_live = ev.live
+        if ev.source == "control":
+            if not isinstance(ev.ceiling, _UnsetType):
+                cur_ceiling = ev.ceiling
+            cur_band = ev.band if ev.band is not None and ev.band[1] == cur_ceiling else None
+        elif ev.source == "log":
+            if not isinstance(ev.runnable, _UnsetType):
+                cur_runnable = ev.runnable
+            if not isinstance(ev.ceiling, _UnsetType):
+                cur_ceiling = ev.ceiling
+                if ev.band is not None:
+                    cur_band = ev.band
+                elif cur_ceiling is None:
+                    cur_band = None
+                elif cur_band is None or cur_band[1] != cur_ceiling:
+                    cur_band = band_for_ceiling.get(cur_ceiling)
+            elif ev.band is not None:
+                cur_band = ev.band
+                cur_ceiling = ev.band[1]
+        elif ev.source == "status":
+            if not isinstance(ev.runnable, _UnsetType):
+                cur_runnable = ev.runnable
+            if not isinstance(ev.ceiling, _UnsetType):
+                cur_ceiling = ev.ceiling
+                if cur_ceiling is None:
+                    cur_band = None
+                elif cur_band is None or cur_band[1] != cur_ceiling:
+                    cur_band = band_for_ceiling.get(cur_ceiling)
+
+    # Apply any events strictly before window_start (e.g. earlier control history).
+    for ev in all_events:
+        if ev.at < window_start:
+            apply_state_event(ev)
+
+    deltas: dict[datetime, int] = {}
+    if has_intervals:
+        for _, s, e in completed:
+            if s < e:
+                if s < window_start:
+                    cur_live += 1
+                elif s <= window_end:
+                    deltas[s] = deltas.get(s, 0) + 1
+                if e < window_start:
+                    cur_live -= 1
+                elif e <= window_end:
+                    deltas[e] = deltas.get(e, 0) - 1
+        for _, s in open_lanes:
+            if s < window_start:
+                cur_live += 1
+            elif s <= window_end:
+                deltas[s] = deltas.get(s, 0) + 1
+
+    events_by_time: dict[datetime, list[StateEvent]] = {}
+    for ev in all_events:
+        if window_start <= ev.at <= window_end:
+            events_by_time.setdefault(ev.at, []).append(ev)
+
+    knots = sorted({window_start, window_end, *deltas.keys(), *events_by_time.keys()})
+    knot_states: list[LaneState] = []
+    for t in knots:
+        if has_intervals:
+            cur_live += deltas.get(t, 0)
+        for ev in events_by_time.get(t, ()):
+            apply_state_event(ev)
+        knot_states.append(
+            LaneState(
+                live=cur_live,
+                ceiling=cur_ceiling,
+                band_min=cur_band[0] if cur_band is not None else None,
+                band_max=cur_band[1] if cur_band is not None else None,
+                runnable=cur_runnable,
+            )
+        )
+
+    segments: list[tuple[float, LaneState]] = []
+    for idx in range(len(knots) - 1):
+        dur = (knots[idx + 1] - knots[idx]).total_seconds()
+        if dur > 0:
+            segments.append((dur, knot_states[idx]))
+
+    total_seconds = (window_end - window_start).total_seconds()
+    ceilings_seen: list[int] = []
+    for st in knot_states:
+        if st.ceiling is not None and (not ceilings_seen or ceilings_seen[-1] != st.ceiling):
+            ceilings_seen.append(st.ceiling)
+    final_state = knot_states[-1]
+    final_band = (
+        {"min": final_state.band_min, "max": final_state.band_max}
+        if final_state.band_min is not None and final_state.band_max is not None
+        else None
+    )
+
+    if total_seconds > 0 and segments:
+        live_mean = sum(st.live * d for d, st in segments) / total_seconds
+        live_p50 = weighted_percentile(segments, total_seconds, 50)
+        live_p90 = weighted_percentile(segments, total_seconds, 90)
+        live_peak = max(max(st.live for _, st in segments), final_state.live)
+        share_at_zero = sum(d for d, st in segments if st.live == 0) / total_seconds
+        band_known_s = sum(d for d, st in segments if st.band_min is not None)
+        share_band_min = (
+            sum(d for d, st in segments if st.band_min is not None and st.live >= st.band_min)
+            / band_known_s
+            if band_known_s > 0
+            else None
+        )
+        known_s = sum(d for d, st in segments if st.ceiling is not None and st.runnable is not None)
+        unknown_s = max(0.0, total_seconds - known_s)
+        if known_s > 0:
+            runnable_pos_s = sum(
+                d
+                for d, st in segments
+                if st.ceiling is not None and st.runnable is not None and st.runnable > 0
+            )
+            under_s = sum(
+                d
+                for d, st in segments
+                if st.ceiling is not None
+                and st.runnable is not None
+                and st.runnable > 0
+                and st.live < st.ceiling
+            )
+            share_under: float | None = under_s / known_s
+            share_of_runnable: float | None = (
+                under_s / runnable_pos_s if runnable_pos_s > 0 else None
+            )
+        else:
+            runnable_pos_s = None
+            under_s = None
+            share_under = None
+            share_of_runnable = None
+    else:
+        st0 = knot_states[0]
+        live_mean = float(st0.live)
+        live_p50 = st0.live
+        live_p90 = st0.live
+        live_peak = st0.live
+        share_at_zero = 1.0 if st0.live == 0 else 0.0
+        band_known_s = 0.0
+        share_band_min = (
+            (1.0 if st0.live >= st0.band_min else 0.0) if st0.band_min is not None else None
+        )
+        known_s = 0.0
+        unknown_s = 0.0
+        if st0.ceiling is not None and st0.runnable is not None:
+            under_flag = st0.live < st0.ceiling and st0.runnable > 0
+            share_under = 1.0 if under_flag else 0.0
+            share_of_runnable = (
+                (1.0 if st0.live < st0.ceiling else 0.0) if st0.runnable > 0 else None
+            )
+            under_s = 0.0
+            runnable_pos_s = 0.0
+        else:
+            share_under = None
+            share_of_runnable = None
+            under_s = None
+            runnable_pos_s = None
+
+    grid: list[datetime] = []
+    step = timedelta(seconds=interval_s)
+    cursor = window_start
+    while cursor < window_end:
+        grid.append(cursor)
+        cursor += step
+    if not grid or grid[-1] < window_end:
+        grid.append(window_end)
+
+    samples: list[dict[str, Any]] = []
+    for g in grid:
+        pos = bisect_right(knots, g) - 1
+        st = knot_states[max(pos, 0)]
+        under_val = (
+            None
+            if st.ceiling is None or st.runnable is None
+            else bool(st.live < st.ceiling and st.runnable > 0)
+        )
+        samples.append(
+            {
+                "at": iso_utc(g),
+                "live": st.live,
+                "ceiling": st.ceiling,
+                "band_min": st.band_min,
+                "band_max": st.band_max,
+                "runnable": st.runnable,
+                "under_ceiling_with_runnable": under_val,
+            }
+        )
+
+    run_name = os.path.basename(run_dir)
+    a.lines.append(
+        f"{run_name}: {iso_utc(window_start)} .. {iso_utc(window_end)} "
+        f"({format_duration(total_seconds)}), {len(samples)} sample(s) at {a.interval}"
+    )
+    a.lines.append("sources: " + ", ".join(dict.fromkeys(sources)))
+    for note in notes:
+        a.lines.append(f"note: {note}")
+    a.lines.append(
+        f"live: mean={live_mean:.2f}, p50={live_p50}, p90={live_p90}, peak={live_peak} "
+        f"({len(completed) + len(open_lanes)} lane(s), {len(log_events)} refill(s))"
+    )
+    ceil_text = " -> ".join(map(str, ceilings_seen)) if ceilings_seen else "unknown"
+    band_text = f"{final_band['min']}-{final_band['max']}" if final_band else "none"
+    a.lines.append(f"ceiling: {ceil_text} | band: {band_text}")
+    if share_band_min is not None:
+        a.lines.append(
+            f"at or above band min: {share_band_min * 100:.1f}% of {format_duration(band_known_s)}"
+            if band_known_s > 0
+            else f"at or above band min: {share_band_min * 100:.1f}%"
+        )
+    else:
+        a.lines.append("at or above band min: unknown (no band recorded)")
+    a.lines.append(
+        f"at 0 lanes: {share_at_zero * 100:.1f}% of {format_duration(total_seconds)}"
+        if total_seconds > 0
+        else f"at 0 lanes: {share_at_zero * 100:.1f}%"
+    )
+    if share_under is not None:
+        detail = f"{share_under * 100:.1f}%"
+        if known_s > 0:
+            detail += f" of {format_duration(known_s)} known ({format_duration(under_s or 0.0)})"
+            if share_of_runnable is not None and runnable_pos_s is not None:
+                detail += (
+                    f"; {share_of_runnable * 100:.1f}% of "
+                    f"{format_duration(runnable_pos_s)} with runnable > 0"
+                )
+            if unknown_s > 0:
+                detail += f" ({format_duration(unknown_s)} unknown)"
+        a.lines.append(f"under ceiling while runnable > 0: {detail}")
+    else:
+        why = "ceiling not recorded" if not ceilings_seen else "runnable not recorded"
+        a.lines.append(f"under ceiling while runnable > 0: unknown ({why})")
+
+    a.lines.append("samples:")
+    for row in samples:
+        c_str = str(row["ceiling"]) if row["ceiling"] is not None else "?"
+        b_str = (
+            f"{row['band_min']}-{row['band_max']}"
+            if row["band_min"] is not None and row["band_max"] is not None
+            else "-"
+        )
+        r_str = str(row["runnable"]) if row["runnable"] is not None else "?"
+        u_str = (
+            "unknown"
+            if row["under_ceiling_with_runnable"] is None
+            else ("yes" if row["under_ceiling_with_runnable"] else "no")
+        )
+        a.lines.append(
+            f"  {row['at']}  live={row['live']}  ceiling={c_str}  "
+            f"band={b_str}  runnable={r_str}  shortfall={u_str}"
+        )
+
+    a.data = {
+        "run": run_dir,
+        "lane_dir": lane_dir,
+        "interval_seconds": interval_s,
+        "sources": list(dict.fromkeys(sources)),
+        "notes": notes,
+        "window": {
+            "start": iso_utc(window_start),
+            "end": iso_utc(window_end),
+            "duration_seconds": round(total_seconds, 3),
+        },
+        "summary": {
+            "samples": len(samples),
+            "lane_intervals": len(completed) + len(open_lanes),
+            "refill_observations": len(log_events),
+            "live_mean": round(live_mean, 4),
+            "live_p50": live_p50,
+            "live_p90": live_p90,
+            "live_peak": live_peak,
+            "ceiling": final_state.ceiling,
+            "ceilings": ceilings_seen,
+            "band": final_band,
+            "share_at_or_above_band_min": round(share_band_min, 4)
+            if share_band_min is not None
+            else None,
+            "band_known_seconds": round(band_known_s, 3),
+            "share_at_zero": round(share_at_zero, 4),
+            "share_under_ceiling_with_runnable": round(share_under, 4)
+            if share_under is not None
+            else None,
+            "share_of_runnable_time": round(share_of_runnable, 4)
+            if share_of_runnable is not None
+            else None,
+            "under_ceiling_with_runnable_seconds": round(under_s, 3)
+            if under_s is not None
+            else None,
+            "runnable_positive_seconds": round(runnable_pos_s, 3)
+            if runnable_pos_s is not None
+            else None,
+            "known_seconds": round(known_s, 3),
+            "unknown_seconds": round(unknown_s, 3),
+        },
+        "samples": samples,
+    }
+
+
 SHA = re.compile(r"[0-9a-f]{40}")
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -896,6 +1812,58 @@ def reap(a):
         git(common, "worktree", "remove", "--force", wt)
         git(common, "branch", "-D", branch)
         a.lines.append(f"removed {wt} and branch {branch} (#{pr['number']} merged)")
+    seen = set()
+    for repo in repos:
+        if common_dir(repo) not in seen:
+            seen.add(common_dir(repo))
+            reap_red_proof_branches(a, repo, prefix, owns, refs)
+
+
+RED_PROOF_SUFFIX = "-red-never-merge"
+
+
+def reap_red_proof_branches(a, repo, prefix, owns, retained):
+    """Delete the run's red-proof branches from origin once their draft PR is closed unmerged.
+
+    A pi root's loop-guard refuses `git push --delete` written by the model, so this tool does it.
+    Only a branch under the run prefix ending `-red-never-merge`, whose newest same-repository PR
+    the run owns, is CLOSED, and still has the remote tip that PR last had, is deleted, and the
+    delete carries that tip as its lease. A branch the closeout retains as evidence is kept."""
+    listing = git(repo, "ls-remote", "--heads", "origin", check=False)
+    if listing.returncode:
+        a.lines.append(f"kept red-proof branches of {repo}: cannot list origin's branches")
+        return
+    for line in listing.stdout.splitlines():
+        tip, _, ref = line.partition("\t")
+        branch = ref.removeprefix("refs/heads/")
+        if not (on_run(branch, prefix) and branch.endswith(RED_PROOF_SUFFIX)):
+            continue
+        if (common_dir(repo), branch) in retained:
+            a.lines.append(f"kept remote branch {branch}: retained evidence")
+            continue
+        pr = pr_for(repo, branch, owns)
+        if not pr or pr["state"] != "CLOSED":
+            state = (
+                f"pull request #{pr['number']} {pr['state'].lower()}"
+                if pr
+                else "no owned pull request"
+            )
+            a.lines.append(f"kept remote branch {branch}: {state}")
+            continue
+        if tip != pr.get("headRefOid", ""):
+            a.lines.append(
+                f"kept remote branch {branch}: its tip moved after #{pr['number']} closed"
+            )
+            continue
+        if not a.apply:
+            a.lines.append(f"would delete remote branch {branch} (#{pr['number']} closed)")
+            continue
+        lease = f"--force-with-lease=refs/heads/{branch}:{tip}"
+        r = git(repo, "push", lease, "origin", "--delete", branch, check=False)
+        if r.returncode:
+            a.lines.append(f"kept remote branch {branch}: delete failed: {r.stderr.strip()[:200]}")
+        else:
+            a.lines.append(f"deleted remote branch {branch} (#{pr['number']} closed)")
 
 
 RESUME_CAP, LOG_CAP = 12000, 65536  # LOG_CAP is for copied CI logs, not LOG.md.
@@ -976,6 +1944,17 @@ def run_folder_findings(run_dir, checkpoint=False):
 
 def folder(a):
     found = run_folder_findings(a.run, checkpoint=True)
+    snapshot = os.path.join(a.run, "status.json")
+    reader = os.path.join(os.path.dirname(os.path.realpath(__file__)), "run-status")
+    # The exported run-check is standalone. Reuse the reader's schema when it ships beside us.
+    if os.path.isfile(snapshot) and os.path.isfile(reader):
+        result = run(
+            [sys.executable, "-I", "-S", "-B", reader, "--check-snapshot", "--", snapshot],
+            check=False,
+        )
+        if result.returncode:
+            detail = result.stderr.strip() or "run-status could not validate status.json"
+            found.append(f"run folder: {detail}")
     a.lines.extend(found)
     if found:
         raise Fail(f"{len(found)} run folder finding(s)", "folder-findings", REFUSED)
@@ -1569,7 +2548,9 @@ def parser():
         "reap",
         "Find merged lane worktrees",
         "Dry run unless --apply. With --run, only an owned PR can prove a merge. "
-        "The default branch and worktrees with uncovered work are never removed.",
+        "The default branch and worktrees with uncovered work are never removed. "
+        "With a run prefix it also deletes the run's -red-never-merge branches from origin "
+        "once their owned PR is closed and the branch tip has not moved.",
         "--run codex/run-20300101-1 --json",
     )
     r.add_argument("--run", help=RUN_HELP)
@@ -1607,9 +2588,9 @@ def parser():
     )
     f = verb(
         "folder",
-        "Check run folder size and loose top-level entries",
+        "Check run folder size, loose entries and status.json",
         "Read-only. Caps in bytes: RESUME.md 12000, AUTHORITY.md 32768, LOG.md and COORDINATOR.log 262144 each, "
-        "other .log files 65536.",
+        "other .log files 65536. Validates status.json when run-status is installed beside run-check.",
         "--run codex/run-20300101-1 --json",
     )
     f.add_argument("--run", required=True, help="run folder to inspect")
@@ -1637,6 +2618,31 @@ def parser():
         metavar="GLOB",
         help="job name glob of the required gate, instead of ci-required (repeatable)",
     )
+    ln = verb(
+        "lanes",
+        "Measure live lanes against the run's ceiling and band over time",
+        "Read-only. Reconstructs a continuous timeline from lane-history.json, lanes.json, lane-control.json, "
+        "status.json and LOG*.md refill lines (following coordinator.json pi_run_dir when present; optional "
+        "--sessions-json adds exported intervals). Computes exact time-weighted live mean/p50/p90/peak, share "
+        "at or above band min, share at 0 lanes, and share of time under the ceiling while runnable > 0 "
+        "(reporting unknown rather than 0% whenever ceiling or runnable was not recorded).",
+        "--run codex/run-20300101-1 --interval 5m --json",
+    )
+    ln.add_argument("--run", required=True, help="run folder to inspect")
+    ln.add_argument(
+        "--interval",
+        default="60s",
+        metavar="DUR",
+        help="sample cadence for the time series, e.g. 60s, 5m, 1h (default 60s)",
+    )
+    ln.add_argument(
+        "--lane-dir",
+        help="override the directory holding lanes.json, lane-history.json and lane-control.json",
+    )
+    ln.add_argument(
+        "--sessions-json",
+        help="optional JSON file of exported lane/session intervals (started/ended UTC timestamps)",
+    )
     return p
 
 
@@ -1656,9 +2662,19 @@ def main(argv=None):
             raise Fail("--tracker-repo must be OWNER/REPO", "usage")
         if a.verb == "ci-budget" and (not SLUG.fullmatch(a.repo) or not 1 <= a.days <= 90):
             raise Fail("--repo must be OWNER/REPO and --days between 1 and 90", "usage")
-        {"land": land, "reap": reap, "close": close, "folder": folder, "ci-budget": ci_budget}[
-            a.verb
-        ](a)
+        if a.verb == "lanes":
+            if a.lane_dir and not os.path.isdir(a.lane_dir):
+                raise Fail(f"no such lane directory: {a.lane_dir}", "usage")
+            if a.sessions_json and not os.path.isfile(a.sessions_json):
+                raise Fail(f"no such sessions file: {a.sessions_json}", "usage")
+        {
+            "land": land,
+            "reap": reap,
+            "close": close,
+            "folder": folder,
+            "ci-budget": ci_budget,
+            "lanes": lanes,
+        }[a.verb](a)
     except (Fail, OSError, UnicodeError) as caught:
         e = caught if isinstance(caught, Fail) else Fail(str(caught))
         status, refusal = e.status, {"code": e.code, "text": str(e)}

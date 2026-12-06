@@ -15,8 +15,8 @@ back.
 
 - Decide what the goal implies and record each decision with its reason. Stop and return only for an
   interface another lane owns, credentials or a live system, or a change of scope.
-- State the evidence behind each decision. For a check that could pass on a wrong answer, show what
-  would make it fail.
+- State the evidence behind each decision. For a check that could pass on a wrong answer, show what would make it fail.
+  After a deep dig, fix the fault everywhere and file a follow-up for the cheap signal that would have shown it.
 - Stay in the worktree the brief names, on its branch. Prove the change: the check fails on the
   unchanged code, then passes. Never weaken, skip or delete a test to get a pass.
 - Where the repository has hosted CI, run no test, compile or lint locally: commit the failing test on its own first, so

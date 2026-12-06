@@ -15,6 +15,10 @@ Everything lives in `plugins/agent-workflows/`.
 
 - `skills/loop/`: the `loop` skill (`/agent-workflows:loop <what you want>`). It starts a run in the
   session you invoke it in: the root reads `protocol/loop/run.md` and its Claude appendix and begins.
+- `skills/coordinate/`: the `coordinate` skill (`/agent-workflows:coordinate [run folder]`), which you
+  type yourself in a second session to make it the optional coordinator of a run that is going. It reads
+  `protocol/loop/run-coordinator.md` and attaches with `run-coordinator`. A coordinator needs the Orca
+  CLI for its mail between the two sessions.
 - `agents/`: the six lane roles, each with its model and effort pinned. A brief gives the goal, the
   check that proves it, what is in and out of scope, and what to send back; the lane decides what the
   goal implies and returns plain text whose first line is `Status: complete`, `partial`, `blocked`
@@ -54,6 +58,9 @@ Everything lives in `plugins/agent-workflows/`.
     of the run and enables auto-merge on an exact head only when its reviews, threads, checks and
     `run-check land` are all clear; `answer` and `repair-pushed` handle review threads and repairs.
     It never merges and never waits.
+  - `run-coordinator`: the coordinator's record in the run folder: its lease, the two sessions' Orca
+    Runs for mail, lane handover between root and coordinator, the lane ceiling and the status
+    snapshot the root publishes. It loads `run-drive` from beside it.
   - `wait-until`: a bounded wait. It runs a test command until it exits 0 or a timeout passes, and
     exits 124 on the timeout, so a root or lane never waits without a deadline.
 - `tools/dsreview/`: `dsreview`, a code reviewer for lanes. It sends a candidate change and its
@@ -66,8 +73,8 @@ Everything lives in `plugins/agent-workflows/`.
   them as your `gh` login. `close` posts an evidence comment, then closes the issue. A
   `just tracker <command>` recipe of your own can run it: see
   `protocol/README.md` and `tools/tracker/README.md`.
-- `protocol/`: the run brief (`loop/run.md`) and its Claude Code and pi appendices. See
-  `protocol/README.md`.
+- `protocol/`: the run brief (`loop/run.md`), its Claude Code and pi appendices and the optional
+  coordinator brief (`loop/run-coordinator.md`). See `protocol/README.md`.
 
 ## Requirements
 
@@ -86,6 +93,8 @@ Everything lives in `plugins/agent-workflows/`.
 - For the tracker tool, only if you use it: `gh` signed in.
 - Optional: `dsreview` (in this plugin, needs a Cloudflare AI Gateway with a
   DeepSeek key), a cheap reviewer a root can run on a lane's change.
+- Only for a coordinator: the Orca CLI (`orca`), which carries mail between the root and the
+  coordinator.
 
 ## Install
 
@@ -104,7 +113,7 @@ claude plugin install agent-workflows@rob-knight
 ```
 
 Start a new session (or run `/reload-plugins`). `claude plugin details agent-workflows` should list
-one skill, six agents and the hooks.
+two skills, six agents and the hooks.
 
 ## Prepare a repository
 
@@ -151,15 +160,16 @@ one skill, six agents and the hooks.
 
 - pi and Codex runtimes. The pi appendix is in `protocol/loop/` for reference, but this plugin
   supplies only the Claude Code hooks and agents. Codex is not a run root.
-- Tools from the author's own setup: syncing `codex/` between machines, the session catalogue that reports a run's usage, the remote gate
+- Tools from the author's own setup: `run-status`, the run reader the coordinator brief mentions,
+  syncing `codex/` between machines, the session catalogue that reports a run's usage, the remote gate
   runner, the watchdog and scheduled verification. The protocol mentions some of them; skip those
   steps.
 
 ## Development
 
 `just check` runs the syntax checks and the tests in `tests/`, which drive the hooks over
-Claude-shaped input, check that `run-check` and `run-drive` start, run `wait-until` to a pass and to a
-timeout, and drive `dsreview` against a local fake gateway. It also runs the tracker tests, which drive
+Claude-shaped input, check that `run-check`, `run-drive` and `run-coordinator` start, run
+`wait-until` to a pass and to a timeout, and drive `dsreview` against a local fake gateway. It also runs the tracker tests, which drive
 the tracker against a stand-in `gh`.
 `claude plugin validate .` checks the manifests.
 

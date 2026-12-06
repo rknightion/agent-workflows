@@ -2,7 +2,7 @@
 
 Appendix to `run.md`.
 
-- **Root.** Use the context's loop-pi launcher: `gpt-6.2-sol` at high. Guard refuses model/thinking overrides.
+- **Root.** Use the `loop-pi` launcher: `gpt-6.2-sol` at high. Guard refuses model/thinking overrides.
 - **Launch.** pi has no `/loop` or run command: a launch prompt is plain text with no leading `/`, opening
   `Run protocol v5: read <plugin root>/protocol/loop/run.md and run-pi.md, then <goal>.` No v3 turn-end nudge.
   Separate error recovery uses `LOOP_PI_RUN_DIR`.
@@ -10,8 +10,8 @@ Appendix to `run.md`.
   No inherited root context. Async `subagent {agent, task}`: paths, check, scope, return, `Rules:` path.
   Writers: `worktree: true`, `Landing: returns candidate`, patch outside worktree. The extension fetches the base before
   spawn or refuses, and nudges once on invalid status without holding returns. Root resumes same lane for repairs.
-  pi enforces a hard cap of 35 live async lanes per root. Attempt at most 30 live lanes.
-  Aim for 25 independent useful lanes when work is available. No dummy lanes.
+  pi enforces a hard cap of 50 live async lanes (`concurrency: 50`), a runaway backstop only;
+  follow the run's ceiling (`run.md`). No dummy lanes.
 - **Waits.** `watch_start` runs one `run-drive wait --run <run folder> --json` per run for PRs (0: change, sweep;
   `--timeout <dur>`, max 60m), else `wait-until --timeout <duration> --what "<what>" -- <test>`; exits: 0 met, 124 timed out, 3 cannot tell.
   No shell (`sh -c '...'`); a probe that exits 2 on "not yet" ends it with 3. `watch_process` runs one foreground command and kills it

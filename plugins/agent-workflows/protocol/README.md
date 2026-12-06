@@ -3,14 +3,16 @@
 These are the documents a run follows. `loop/run.md` is the whole protocol on one page, with one
 appendix per harness: `loop/run-claude.md` (Claude Code, the harness this plugin supplies) and
 `loop/run-pi.md` (pi, for reference; this plugin does not supply its launchers or agents). The `loop`
-skill points the root at the brief and the Claude Code appendix by absolute path. The brief and
+skill points the root at the brief and the Claude Code appendix by absolute path.
+`loop/run-coordinator.md` is the optional coordinator's brief: the `coordinate` skill points a second
+session at it by absolute path, and that session joins the run with `run-coordinator`. The brief and
 `run-drive carry-review --help` point to [the carry-review rules](loop/carry-review.md).
 
 ## Programs
 
 The programs the documents tell the root and the lanes to run ship in this plugin's `bin/`, which
-Claude Code puts on the Bash tool's PATH while the plugin is enabled: `run-check`, `run-drive` and
-`wait-until`. By absolute path they are in `<plugin root>/bin/`.
+Claude Code puts on the Bash tool's PATH while the plugin is enabled: `run-check`, `run-drive`,
+`run-coordinator` and `wait-until`. By absolute path they are in `<plugin root>/bin/`.
 
 ## Tracker recipe
 
@@ -41,8 +43,8 @@ command and the optional guard that refuses raw `gh` writes to a GitHub Project.
 ## Placeholders
 
 - `<plugin root>` is the absolute path of this plugin's installed version, the directory that
-  holds `protocol/`. Claude Code writes the real path into the `loop` skill when it loads it; never
-  type the placeholder into a run file.
+  holds `protocol/`. Claude Code writes the real path into the `loop` and `coordinate` skills when it
+  loads them; never type the placeholder into a run file.
 - Names from the author's setup (an operator, a review table in the agent home, a remote gate) are
   kept generic. Adapt or skip those steps.
 
