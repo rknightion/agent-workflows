@@ -1,0 +1,500 @@
+#!/bin/sh
+''''unset py
+system_python() {
+  candidate=$1
+  [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+  # Check both the named path and symlink targets before running a version probe.
+  while :; do
+    case "$candidate" in */.venv/*) return 1 ;; esac
+    dir=$(CDPATH= cd -P "${candidate%/*}/" && pwd -P) || return 1
+    case "$dir/" in */.venv/*) return 1 ;; esac
+    [ ! -f "$dir/pyvenv.cfg" ] && [ ! -f "$dir/../pyvenv.cfg" ] || return 1
+    [ -L "$candidate" ] || return 0
+    link=$(/usr/bin/readlink "$candidate") || return 1
+    case "$link" in /*) candidate=$link ;; *) candidate=$dir/$link ;; esac
+  done
+}
+try_python() {
+  if { system_python "$1" && "$1" -I -S -B -c 'import sys; sys.exit(sys.version_info < (3, 15))'; } </dev/null >/dev/null 2>&1; then
+    py=$1
+    return 0
+  fi
+  return 1
+}
+# The reader starts from other checkouts and over SSH, so never consult PATH or uv for Python.
+for p in /opt/homebrew/bin/python3.15 /home/linuxbrew/.linuxbrew/bin/python3.15; do
+  try_python "$p" && exec "$py" -I -S -B "$0" "$@"
+done
+echo 'run-status: Homebrew Python 3.15 is required; install python@3.15 in a standard Homebrew prefix.' >&2
+exit 2 # '''  # fmt: skip
+
+# The shell launcher above is a Python string when invoked directly with Python.
+__doc__ = """Read run-status v1. This standalone reader uses Homebrew Python 3.15."""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from time import monotonic
+from urllib.parse import urlsplit
+
+RUN_NAME = re.compile(r"run-([0-9]{8})-([0-9]+)")
+AUTHORITY = re.compile(rf"# Authority: \S+ ({RUN_NAME.pattern})")
+SECTION = re.compile(r"^(#{1,2})[ \t]+(\S.*?)(?:[ \t]+#+)?[ \t]*$")
+CLOSEOUT_SECTIONS = {"Landed": "landed", "Parked": "parked", "Decisions needed": "decisions"}
+READ_LIMIT = 9  # Leave room for interpreter start and process exit in the caller's 10 s budget.
+
+
+class StatusError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise StatusError(message)
+
+
+def command(args, timeout, env=None):
+    return subprocess.run(
+        args,
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        encoding="utf-8",
+        timeout=timeout,
+        env=env,
+    )
+
+
+def github_repo(remote):
+    # gh below is pointed at GitHub, so a local or other server's remote must not select a namesake there.
+    scp = re.fullmatch(r"(?:[^\s/@:]+@)?github\.com:(\S+)", remote, re.IGNORECASE)
+    if scp:
+        path = scp[1]
+    else:
+        try:
+            url = urlsplit(remote)
+            hosts = ("github.com", "ssh.github.com") if url.scheme == "ssh" else ("github.com",)
+            if url.scheme not in ("https", "http", "ssh", "git") or url.hostname not in hosts:
+                return None
+        except ValueError:
+            return None
+        path = url.path
+    name = path.removeprefix("/").removesuffix("/").removesuffix(".git")
+    match = re.fullmatch(r"[A-Za-z0-9-]+/([A-Za-z0-9_.-]+)", name)
+    return name if match and match[1] not in (".", "..") else None
+
+
+def origin(checkout):
+    try:
+        result = command(["git", "-C", str(checkout), "remote", "get-url", "origin"], 2)
+    except subprocess.TimeoutExpired:
+        raise StatusError("git remote get-url timed out") from None
+    except OSError, UnicodeError:
+        raise StatusError("cannot read git remote get-url output") from None
+    if result.returncode == 2:  # Git found no remote of that name.
+        return None
+    if result.returncode != 0:
+        raise StatusError("git remote get-url failed; check that checkout is a Git repository")
+    return github_repo(result.stdout.strip())
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def is_timestamp(value):
+    return parse_timestamp(value) is not None
+
+
+LAST_MERGED_Q = (
+    "query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
+    "{pullRequests(states:MERGED,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{mergedAt}}}}"
+)
+
+MAIN_Q = (
+    "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid "
+    "... on Commit{statusCheckRollup{state}}}}}}"
+)
+
+
+def graphql(query, repo, deadline):
+    timeout = min(
+        5, deadline - monotonic() - 1
+    )  # Leave time to reap gh and print the local result.
+    if repo is None or timeout <= 0:
+        return None
+    owner, name = repo.split("/", 1)
+    try:
+        result = command(
+            [
+                "gh",
+                "api",
+                "graphql",
+                "--hostname",
+                "github.com",
+                "-f",
+                f"query={query}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"name={name}",
+            ],
+            timeout,
+            dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1"),
+        )
+        if result.returncode == 0:
+            return json.loads(result.stdout, parse_constant=invalid_constant)["data"]["repository"]
+    except OSError, subprocess.TimeoutExpired, ValueError, RecursionError, KeyError, TypeError:
+        pass
+    return None
+
+
+def last_merged(repo, deadline):
+    repository = graphql(LAST_MERGED_Q, repo, deadline)
+    if not isinstance(repository, dict):
+        return None
+    pull_requests = repository.get("pullRequests")
+    if not isinstance(pull_requests, dict):
+        return None
+    nodes = pull_requests.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    best = None
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        value = node.get("mergedAt")
+        parsed = parse_timestamp(value)
+        if parsed is None:
+            continue
+        comparable = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.UTC)
+        if best is None or comparable > best[0]:
+            best = (comparable, value)
+    return best[1] if best is not None else None
+
+
+def main_state(repo, deadline):
+    repository = graphql(MAIN_Q, repo, deadline)
+    if not isinstance(repository, dict):
+        return None
+    try:
+        ref = repository["defaultBranchRef"]
+        rollup = ref["target"]["statusCheckRollup"]
+        return {
+            "branch": ref["name"],
+            "head": ref["target"]["oid"],
+            "state": rollup["state"] if rollup else None,
+        }
+    except KeyError, TypeError:
+        return None
+
+
+def file_mode(path):
+    try:
+        return path.stat().st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def newest_run(checkout):
+    codex = checkout / "codex"
+    try:
+        paths = list(codex.iterdir())
+    except FileNotFoundError:
+        return None
+    runs = []
+    for path in paths:
+        match = RUN_NAME.fullmatch(path.name)
+        if match and stat.S_ISDIR(file_mode(path)):
+            runs.append((match[1], int(match[2]), path.name, path))
+    return max(runs)[-1] if runs else None
+
+
+def read_file(path, optional=False):
+    try:
+        # Refuse special files without blocking on a named pipe instead of a run file.
+        with open(
+            path, encoding="utf-8", opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)
+        ) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise StatusError(f"{path.name} is not a regular file")
+            return stream.read(), info.st_mtime
+    except FileNotFoundError:
+        if optional:
+            return None, None
+        raise StatusError(f"{path.name} is missing") from None
+    except OSError, UnicodeError:
+        raise StatusError(f"cannot read {path.name} as UTF-8") from None
+
+
+def invalid_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def read_sweep(path):
+    text, _ = read_file(path, optional=True)
+    if text is None:
+        return [], None
+    try:
+        sweep = json.loads(text, parse_constant=invalid_constant)
+    except ValueError, RecursionError:
+        raise StatusError("sweep.json is not valid JSON") from None
+    if not isinstance(sweep, dict):
+        raise StatusError("sweep.json must contain an object")
+    at, entries = sweep.get("at"), sweep.get("needs_you", [])
+    if at is not None and not is_timestamp(at):
+        raise StatusError("sweep.json at must be an ISO 8601 timestamp or null")
+    if not isinstance(entries, list):
+        raise StatusError("sweep.json needs_you must be an array")
+    needs = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise StatusError(f"sweep.json needs_you[{i}] must be an object")
+        lane, pr, what = entry.get("lane"), entry.get("pr"), entry.get("what")
+        if (
+            (lane is not None and not isinstance(lane, str))
+            or (pr is not None and type(pr) is not int)
+            or not isinstance(what, str)
+        ):
+            raise StatusError(
+                f"sweep.json needs_you[{i}] needs what (text), lane (text or null), and pr (integer or null)"
+            )
+        needs.append({"lane": lane, "pr": pr, "what": what})
+    return needs, at
+
+
+def read_object(path):
+    text, _ = read_file(path, optional=True)
+    if text is None:
+        return {}
+    try:
+        data = json.loads(text, parse_constant=invalid_constant)
+    except ValueError, RecursionError:
+        raise StatusError(f"{path.name} is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise StatusError(f"{path.name} must contain an object")
+    return data
+
+
+def field(data, key, name, good, default=None):
+    value = data.get(key, default)
+    if value is not None and not good(value):
+        raise StatusError(f"{name} {key} has the wrong shape")
+    return value
+
+
+def is_text(value):
+    return isinstance(value, str)
+
+
+def is_count(value):
+    return type(value) is int and value >= 0
+
+
+def is_texts(value):
+    return isinstance(value, list) and all(map(is_text, value))
+
+
+def is_held(value):
+    return isinstance(value, list) and all(
+        isinstance(h, dict) and is_text(h.get("lane")) and is_text(h.get("reason")) for h in value
+    )
+
+
+def is_table(value):
+    return isinstance(value, dict) and all(isinstance(v, dict) for v in value.values())
+
+
+def is_lease(value):
+    return (
+        isinstance(value, dict)
+        and is_text(value.get("holder"))
+        and is_timestamp(value.get("until"))
+        and dt.datetime.fromisoformat(value["until"]).tzinfo is not None
+    )
+
+
+def read_snapshot(path):
+    """Read just the published snapshot, without the ledger or any GitHub queries."""
+    status = read_object(path)
+    return {
+        "statusAt": field(status, "at", path.name, is_timestamp),
+        "liveLanes": field(status, "live", path.name, is_texts),
+        "held": field(status, "held", path.name, is_held),
+        "questions": field(status, "questions", path.name, is_texts),
+        "stage": field(status, "stage", path.name, is_text),
+        "runnable": field(status, "runnable", path.name, is_count),
+        "heldTasks": field(status, "held_tasks", path.name, is_count),
+        "ceiling": field(status, "ceiling", path.name, is_count),
+    }
+
+
+def read_coordination(path):
+    """What run-coordinator records, with the landing ledger it belongs beside; None for a run without any of it."""
+    stopped = file_mode(path / "coordinator.stop") != 0
+    if not stopped and not any(file_mode(path / n) for n in ("status.json", "coordinator.json")):
+        return None
+    snapshot = read_snapshot(path / "status.json")
+    record = read_object(path / "coordinator.json")
+    ledger, sweep = read_object(path / "state.json"), read_object(path / "sweep.json")
+    prs = field(ledger, "prs", "state.json", is_table, {}) or {}
+    owners = (
+        field(
+            ledger,
+            "owners",
+            "state.json",
+            lambda v: is_table(v) and all(is_text(o.get("owner")) for o in v.values()),
+            {},
+        )
+        or {}
+    )
+    results = sweep.get("result")
+    action = (
+        {r.get("lane"): r.get("action") for r in results if isinstance(r, dict)}
+        if isinstance(results, list)
+        else {}
+    )
+    row = lambda lane, e: {"lane": lane, **{k: e.get(k) for k in ("repo", "pr", "url")}}
+    merged = [
+        (e["merged_seen"], lane)
+        for lane, e in prs.items()
+        if e.get("status") == "merged" and is_timestamp(e.get("merged_seen"))
+    ]
+    last = max(merged, default=None)
+    lease = field(record, "lease", "coordinator.json", is_lease)
+    now = dt.datetime.now(dt.UTC)
+    return {
+        **snapshot,
+        "landingQueue": [
+            {**row(lane, e), "autoMerge": bool(e.get("auto_merge")), "action": action.get(lane)}
+            for lane, e in sorted(prs.items())
+            if e.get("status") == "open"
+        ],
+        "lastLanding": {**row(last[1], prs[last[1]]), "seenAt": last[0]} if last else None,
+        "owners": {lane: o["owner"] for lane, o in sorted(owners.items())},
+        "coordinator": {
+            "orcaRun": field(record, "orca_run", "coordinator.json", is_text),
+            "rootRun": field(record, "root_run", "coordinator.json", is_text),
+            "automation": field(record, "automation", "coordinator.json", is_text),
+            "seenAt": field(record, "seen", "coordinator.json", is_timestamp),
+            "stopped": stopped,
+            "lease": {
+                "holder": lease["holder"],
+                "until": lease["until"],
+                "fresh": dt.datetime.fromisoformat(lease["until"]) > now,
+            }
+            if lease
+            else None,
+        }
+        if record or stopped
+        else None,
+    }
+
+
+def read_parked(path):
+    text, _ = read_file(path, optional=True)
+    return [
+        {"title": match[2]}
+        for line in (text or "").splitlines()
+        if (match := SECTION.fullmatch(line)) and match[1] == "##"
+    ]
+
+
+def read_closeout(path):
+    text, _ = read_file(path, optional=True)
+    if text is None:
+        return None
+    summary, section = {key: [] for key in CLOSEOUT_SECTIONS.values()}, None
+    for line in text.splitlines():
+        match = SECTION.fullmatch(line)
+        if match:
+            section = CLOSEOUT_SECTIONS.get(match[2]) if match[1] == "##" else None
+        elif section and line.startswith("- "):
+            summary[section].append(line[2:])
+    return summary
+
+
+def describe(checkout, deadline):
+    repo, path = origin(checkout), newest_run(checkout)
+    status = {"version": 1, "checkout": str(checkout), "repo": repo, "run": None}
+    if path is None:
+        return status
+    authority, mtime = read_file(path / "AUTHORITY.md")
+    first, _, rest = authority.partition("\n")
+    match = AUTHORITY.fullmatch(first.rstrip())
+    if not match:
+        raise StatusError("AUTHORITY.md first line must name the run")
+    protocol = "v5" if rest.partition("\n")[0].strip() == "protocol: v5" else None
+    needs, at = read_sweep(path / "sweep.json")
+    parked = read_parked(path / "PARKED.md")
+    closeout = read_closeout(path / "CLOSEOUT.md")
+    coordination = read_coordination(path)
+    status["run"] = {
+        "id": match[1],
+        "dir": str(path),
+        "protocol": protocol,
+        "startedAt": dt.datetime.fromtimestamp(mtime, dt.UTC).isoformat(),
+        "unattended": stat.S_ISREG(file_mode(path / "UNATTENDED")),
+        "closed": closeout is not None,
+        "needsYou": needs,
+        "needsYouAt": at,
+        "parked": parked,
+        "closeout": closeout,
+        "lastMergedAt": last_merged(repo, deadline),
+    }
+    if coordination is not None:
+        status["run"]["coordination"] = {**coordination, "main": main_state(repo, deadline)}
+    return status
+
+
+def timed_out(_signum, _frame):
+    raise StatusError("status read timed out")
+
+
+def main():
+    parser = Parser(prog="run-status", description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--json", action="store_true", help="describe a checkout")
+    mode.add_argument("--check-snapshot", action="store_true", help="validate a status.json file")
+    parser.add_argument("checkout", help="checkout, or status.json with --check-snapshot")
+    try:
+        # Direct invocation must refuse unsupported interpreters as the shell launcher does.
+        if sys.version_info < (3, 15):  # noqa: UP036 - explicit invocation bypasses the launcher.
+            raise StatusError("Python 3.15 or newer is required")
+        args = parser.parse_args()
+        deadline = monotonic() + READ_LIMIT
+        signal.signal(signal.SIGALRM, timed_out)
+        signal.alarm(READ_LIMIT)
+        if args.check_snapshot:
+            read_snapshot(Path(args.checkout))
+            return 0
+        try:
+            checkout = Path(args.checkout).resolve(strict=True)
+            if not checkout.is_dir():
+                raise StatusError("checkout is not a directory")
+        except (OSError, RuntimeError, ValueError) as error:
+            raise StatusError(f"cannot open checkout: {error}") from None
+        print(json.dumps(describe(checkout, deadline)))
+    except (StatusError, OSError, ValueError) as error:
+        print("run-status: " + " ".join(str(error).splitlines()), file=sys.stderr)
+        return 2
+    finally:
+        signal.alarm(0)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

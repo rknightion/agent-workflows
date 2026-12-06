@@ -15,6 +15,7 @@ extend-include = [
     "plugins/agent-workflows/bin/run-check",
     "plugins/agent-workflows/bin/run-coordinator",
     "plugins/agent-workflows/bin/run-drive",
+    "plugins/agent-workflows/bin/run-status",
     "plugins/agent-workflows/bin/wait-until",
     "plugins/agent-workflows/tools/tracker/with-token",
 ]

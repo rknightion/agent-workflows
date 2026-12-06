@@ -61,6 +61,12 @@ Everything lives in `plugins/agent-workflows/`.
   - `run-coordinator`: the coordinator's record in the run folder: its lease, the two sessions' Orca
     Runs for mail, lane handover between root and coordinator, the lane ceiling and the status
     snapshot the root publishes. It loads `run-drive` from beside it.
+  - `run-status`: a read-only JSON summary of a checkout's newest run, `run-status --json <checkout>`:
+    its run files, what needs you, what is parked, the landing queue and the coordinator's record. When
+    the checkout's origin is on GitHub it also asks `gh` for the last merge and, for a run with a
+    coordinator, the default branch's checks. It never writes. Its launcher looks only for Homebrew's
+    Python 3.15 (`/opt/homebrew/bin` or `/home/linuxbrew/.linuxbrew/bin`), never on PATH or through uv;
+    elsewhere run it as `python3.15 <plugin root>/bin/run-status`.
   - `wait-until`: a bounded wait. It runs a test command until it exits 0 or a timeout passes, and
     exits 124 on the timeout, so a root or lane never waits without a deadline.
 - `tools/dsreview/`: `dsreview`, a code reviewer for lanes. It sends a candidate change and its
@@ -160,15 +166,14 @@ two skills, six agents and the hooks.
 
 - pi and Codex runtimes. The pi appendix is in `protocol/loop/` for reference, but this plugin
   supplies only the Claude Code hooks and agents. Codex is not a run root.
-- Tools from the author's own setup: `run-status`, the run reader the coordinator brief mentions,
-  syncing `codex/` between machines, the session catalogue that reports a run's usage, the remote gate
+- Tools from the author's own setup: syncing `codex/` between machines, the session catalogue that reports a run's usage, the remote gate
   runner, the watchdog and scheduled verification. The protocol mentions some of them; skip those
   steps.
 
 ## Development
 
 `just check` runs the syntax checks and the tests in `tests/`, which drive the hooks over
-Claude-shaped input, check that `run-check`, `run-drive` and `run-coordinator` start, run
+Claude-shaped input, check that `run-check`, `run-drive`, `run-coordinator` and `run-status` start, run
 `wait-until` to a pass and to a timeout, and drive `dsreview` against a local fake gateway. It also runs the tracker tests, which drive
 the tracker against a stand-in `gh`.
 `claude plugin validate .` checks the manifests.
