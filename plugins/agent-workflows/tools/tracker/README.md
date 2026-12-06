@@ -133,9 +133,6 @@ live, as they would with plain `gh`.
 `with-token` is a retired name kept so recipes that run `tracker-with-token` keep working. It reads no credentials
 and mints nothing: it runs the tracker with the same arguments and passes its exit status through.
 
-`appmint.py` (GitHub App token minting) stays in this directory only because the Backlog importer
-(`tools/tracker-import`) imports it; the tracker does not.
-
 ## Guard
 
 `guard.py` refuses a shell command that writes a GitHub Project: any `gh project` subcommand except the reads

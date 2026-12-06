@@ -1,4 +1,4 @@
-"""Checks on the published plugin: manifests, the loop skill, the lane agents and the bin/ programs.
+"""Checks on the published plugin: manifests, the loop and coordinate skills, the lane agents and the bin/ programs.
 
 The hooks have their own tests beside this file (test_run_gate.py and test_lane_return.py).
 
@@ -89,7 +89,7 @@ class Manifests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(PLUGIN, script)), script)
 
     def test_the_bin_programs_are_executable(self):
-        for name in ("run-check", "run-drive", "wait-until"):
+        for name in ("run-check", "run-coordinator", "run-drive", "wait-until"):
             with self.subTest(program=name):
                 self.assertTrue(os.access(os.path.join(BIN, name), os.X_OK))
 
@@ -114,6 +114,45 @@ class Programs(unittest.TestCase):
                 result = self.run_program(name, "--help")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(verb, result.stdout)
+
+    def test_run_coordinator_starts_and_shows_its_verbs(self):
+        result = self.run_program("run-coordinator", "--help")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for verb in (
+            "attach",
+            "renew",
+            "reclaim",
+            "release",
+            "precheck",
+            "join",
+            "mail-to",
+            "wake-runs",
+            "lanes",
+            "ceiling",
+            "stop",
+            "resume",
+            "handover",
+            "decision",
+            "status",
+        ):
+            with self.subTest(verb=verb):
+                self.assertRegex(result.stdout, r"(?m)^\s+" + re.escape(verb) + r"\s")
+
+    def test_run_coordinator_reads_a_run_through_the_run_drive_beside_it(self):
+        with tempfile.TemporaryDirectory() as run:
+            with open(os.path.join(run, "AUTHORITY.md"), "w", encoding="utf-8") as fh:
+                fh.write("# Authority: example run-20300101-1\n")
+            result = self.run_program("run-coordinator", "ceiling", "--run", run)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"ceiling": None})
+
+    def test_the_run_brief_names_the_shipped_coordinator(self):
+        brief = read(PROTOCOL, "run.md")
+        self.assertIn("`run-coordinator ceiling", brief)
+        self.assertIn("(`run-coordinator.md`)", brief)
+        self.assertTrue(os.path.isfile(os.path.join(PROTOCOL, "run-coordinator.md")))
+        self.assertTrue(os.access(os.path.join(BIN, "run-coordinator"), os.X_OK))
+        self.assertIn("<plugin root>/bin/run-coordinator", read(PROTOCOL, "run-coordinator.md"))
 
     def test_carry_review_brief_links_to_the_approved_policy(self):
         brief = unwrap_markdown(read(PROTOCOL, "run.md"))
@@ -279,6 +318,15 @@ class LoopSkill(unittest.TestCase):
         self.assertEqual(sorted(paths), ["protocol/loop/run-claude.md", "protocol/loop/run.md"])
         for rel in paths:
             self.assertTrue(os.path.isfile(os.path.join(PLUGIN, rel)), rel)
+
+    def test_the_coordinate_skill_reads_the_shipped_coordinator_brief(self):
+        skill = read(PLUGIN, "skills", "coordinate", "SKILL.md")
+        paths = re.findall(r"\$\{CLAUDE_PLUGIN_ROOT\}/([\w./<>-]+)", skill)
+        self.assertEqual(paths, ["protocol/loop/run-coordinator.md"])
+        self.assertTrue(os.path.isfile(os.path.join(PLUGIN, paths[0])))
+        self.assertIn("the path was not substituted", skill)
+        # Only the owner starts it: a root that could invoke it would lift its own unattended gate.
+        self.assertIn("\ndisable-model-invocation: true\n", skill)
 
     def test_the_lane_agents_return_a_v3_block(self):
         for name in ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout"):

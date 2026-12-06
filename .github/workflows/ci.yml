@@ -42,7 +42,7 @@ jobs:
           python3 --version
           python3 -c 'import os, sys; v = "%d.%d" % sys.version_info[:2]; sys.exit(0 if v == os.environ["EXPECTED"] else f"python3 is {v}, expected the matrix version")'
 
-      - uses: rknightion/.github/.github/actions/setup-uv@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+      - uses: rknightion/.github/.github/actions/setup-uv@bd1afed34c6e9f33f4d91b4ec90ba1ebbe6bc5b0 # v1.42.0
 
       - name: Sync locked Python tools
         run: uv sync --locked --python "$(command -v python3)"
@@ -52,7 +52,7 @@ jobs:
 
   plugin-validation:
     name: Validate Claude Code marketplace and plugin
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -84,20 +84,34 @@ jobs:
       - name: Validate marketplace
         run: claude plugin validate --strict .
 
+      # The plugin ships bin/ on purpose: Claude Code puts it on the Bash tool's PATH and the protocol
+      # runs its programs by bare name. Claude Code 2.1.336 and later warn that claude.ai refuses a
+      # plugin with files in bin/, which --strict turns into a failure, and the plugin is not published
+      # to claude.ai. A single warning cannot be accepted, so check the whole plugin without --strict
+      # (every error fails) and a copy without bin/ with --strict (every other warning fails).
       - name: Validate plugin
-        run: claude plugin validate --strict plugins/agent-workflows
+        run: claude plugin validate plugins/agent-workflows
+
+      - name: Validate plugin strictly, without bin/
+        shell: bash
+        run: |
+          set -euo pipefail
+          copy="$RUNNER_TEMP/agent-workflows-without-bin"
+          cp -R plugins/agent-workflows "$copy"
+          rm -r "${copy:?}/bin"
+          claude plugin validate --strict "$copy"
 
   actionlint:
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/actionlint.yml@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+    uses: rknightion/.github/.github/workflows/actionlint.yml@bd1afed34c6e9f33f4d91b4ec90ba1ebbe6bc5b0 # v1.42.0
 
   zizmor:
     permissions:
       contents: read
       actions: read
       security-events: write # Required by the reusable even with SARIF upload off.
-    uses: rknightion/.github/.github/workflows/zizmor.yml@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+    uses: rknightion/.github/.github/workflows/zizmor.yml@bd1afed34c6e9f33f4d91b4ec90ba1ebbe6bc5b0 # v1.42.0
     with:
       enforce: true
       upload-sarif: false
