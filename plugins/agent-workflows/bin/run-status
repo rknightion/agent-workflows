@@ -376,6 +376,8 @@ def read_coordination(path):
     last = max(merged, default=None)
     lease = field(record, "lease", "coordinator.json", is_lease)
     now = dt.datetime.now(dt.UTC)
+    # is_lease admits only an offset-aware "until", so this compares aware with aware.
+    until: dt.datetime | None = dt.datetime.fromisoformat(lease["until"]) if lease else None
     return {
         **snapshot,
         "landingQueue": [
@@ -394,7 +396,7 @@ def read_coordination(path):
             "lease": {
                 "holder": lease["holder"],
                 "until": lease["until"],
-                "fresh": dt.datetime.fromisoformat(lease["until"]) > now,
+                "fresh": until is not None and until > now,
             }
             if lease
             else None,
