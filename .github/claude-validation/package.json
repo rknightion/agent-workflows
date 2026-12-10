@@ -2,6 +2,6 @@
   "name": "agent-workflows-ci-validation",
   "private": true,
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.337"
+    "@anthropic-ai/claude-code": "2.1.341"
   }
 }
