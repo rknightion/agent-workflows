@@ -104,14 +104,14 @@ jobs:
   actionlint:
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/actionlint.yml@b55269dec73ed4b3c36a161f92be4d03fc77e676 # v1.51.0
+    uses: rknightion/.github/.github/workflows/actionlint.yml@328084f2c0f92919a1fb4216dd2423fe2cf05842 # v1.52.0
 
   zizmor:
     permissions:
       contents: read
       actions: read
       security-events: write # Required by the reusable even with SARIF upload off.
-    uses: rknightion/.github/.github/workflows/zizmor.yml@b55269dec73ed4b3c36a161f92be4d03fc77e676 # v1.51.0
+    uses: rknightion/.github/.github/workflows/zizmor.yml@328084f2c0f92919a1fb4216dd2423fe2cf05842 # v1.52.0
     with:
       enforce: true
       upload-sarif: false
