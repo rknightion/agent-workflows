@@ -539,6 +539,32 @@ class Create(Base):
         self.assertEqual(code, 2)
         self.assertEqual(self.gh.calls(), [])
 
+    def test_create_refuses_conflicting_explicit_status_sources(self):
+        for flags in (
+            ["--status", "ready", "--field", "Status=blocked"],
+            ["--field", "Status=ready", "--field", "Status=blocked"],
+        ):
+            with self.subTest(flags=flags):
+                code, _, _ = self.run_cmd(
+                    "create", "--title", "New", "--body-stdin", *flags, stdin="body"
+                )
+                self.assertEqual(code, 2)
+        self.assertEqual(self.gh.calls(), [])
+        self.gh.route(rf"POST {I}", {"status": 201, "body": issue(12)})
+        code, data, err = self.run_cmd(
+            "create",
+            "--title",
+            "New",
+            "--body-stdin",
+            "--status",
+            "ready",
+            "--field",
+            "Status=Ready",
+            stdin="body",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["labels"], ["ready"])
+
 
 class Claim(Base):
     def routes(
@@ -810,6 +836,56 @@ class Claim(Base):
         self.assertEqual(
             self.write_paths(), [("POST", f"{I}/5/labels"), ("DELETE", f"{I}/5/labels/ready")]
         )
+
+    def test_claim_rejects_invalid_run_date_in_holder(self):
+        for bad in ("example-org/repo:run-20269999-1", "example-org/repo:run-20260230-1"):
+            with self.subTest(bad=bad):
+                code, _, err = self.claim(bad)
+                self.assertEqual(code, 2, err)
+        self.assertEqual(self.gh.calls(), [])
+
+    def test_latest_claim_rejects_invalid_holder_or_invalid_utc_timestamp(self):
+        for bad_line in (
+            "Claim: queued by bad/holder at 2026-01-12T04:00:01Z",
+            "Claim: queued by session-123 at 2026-02-30T04:00:01Z",
+            "Claim: queued by session-123 at 2026-01-12T04:00:01+02:00",
+        ):
+            with self.subTest(line=bad_line):
+                self.gh.routes.clear()
+                comment_row = dict(
+                    comment(1, bad_line),
+                    author_association="MEMBER",
+                    created_at="2026-01-12T04:00:01Z",
+                    updated_at="2026-01-12T04:00:01Z",
+                )
+                self.routes(["queued"], [comment_row])
+                code, data, err = self.claim("session-123")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(data.get("skipped"), "claim-held-by-another-or-unverified")
+                self.assertEqual(self.gh.writes(), [])
+        # Invalid timestamp on an old Claim comment must not block a ready issue as stale-in-progress-audit.
+        self.gh.routes.clear()
+        bad_stale = dict(
+            comment(1, "Claim: in-progress by session-123 at 2026-99-99T00:00:00Z"),
+            author_association="MEMBER",
+            created_at="2026-01-12T04:00:01Z",
+            updated_at="2026-01-12T04:00:01Z",
+        )
+        self.routes(["ready"], [bad_stale])
+        code, data, err = self.claim("session-123")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data.get("added"), ["in-progress"])
+        # Valid +00:00 UTC ISO 8601 is accepted.
+        self.gh.routes.clear()
+        utc_plus = dict(
+            comment(1, f"Claim: queued by {HOLDER} at 2026-01-12T04:00:01+00:00"),
+            author_association="MEMBER",
+            created_at="2026-01-12T04:00:01Z",
+            updated_at="2026-01-12T04:00:01Z",
+        )
+        self.routes(["queued"], [utc_plus])
+        code, data, err = self.claim(HOLDER)
+        self.assertEqual((code, data.get("removed")), (0, ["queued"]), err)
 
 
 def claim_comment(label, holder, association="MEMBER"):
@@ -1092,6 +1168,31 @@ class Labels(Base):
         code, data, err = self.run_cmd("priority", "5", "high")
         self.assertEqual(code, 0, err)
         self.assertEqual((data["priority"], data["added"], data["removed"]), ("p1", ["p1"], ["p3"]))
+
+    def test_status_rejects_malformed_claim_comment_text(self):
+        self.gh.route(rf"GET {I}/5", issue(5))
+        for bad in (
+            "Claim: in-progress by bad/holder at 2026-01-12T00:00:00Z",
+            "Claim: in-progress by session-1 at 2026-02-30T00:00:00Z",
+            "Claim: done by session-1 at 2026-01-12T00:00:00Z",
+        ):
+            with self.subTest(bad=bad):
+                code, _, err = self.run_cmd("status", "5", "--text", bad)
+                self.assertEqual(code, 2, err)
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_relabel_prevents_setting_multiple_status_labels(self):
+        t = tracker.Tracker(REPO, self.gh.env(), io.StringIO(""), io.StringIO(), str(self.gh.root))
+        with self.assertRaises(tracker.Fail) as ctx:
+            t._relabel(5, add=["ready", "blocked"], remove=[], current=set())
+        self.assertEqual(ctx.exception.code, tracker.USAGE)
+        with self.assertRaises(tracker.Fail) as ctx:
+            t._relabel(5, add=["ready"], remove=[], current={"blocked"})
+        self.assertEqual(ctx.exception.code, tracker.REFUSED)
+        self.gh.route(rf"POST {I}/5/labels", [{"name": "ready"}, {"name": "blocked"}])
+        with self.assertRaises(tracker.Fail) as ctx:
+            t._relabel(5, add=["ready"], remove=[], current=set())
+        self.assertEqual(ctx.exception.code, tracker.GITHUB)
 
 
 class Tick(Base):

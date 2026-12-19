@@ -39,22 +39,55 @@ SKIP_WORDS = {
     "while",
     "until",
     "time",
-    "builtin",
     "exec",
-    "command",
     "nohup",
     "setsid",
     "caffeinate",
 }
 # Wrapper commands whose own options (and the value of those listed) come before the real command.
 WRAPPERS = {
-    "env": {"-u"},
-    "xargs": {"-n", "-I", "-P", "-L", "-d", "-E", "-s", "-a"},
-    "sudo": {"-u", "-g", "-h", "-p", "-C", "-U"},
-    "nice": {"-n"},
-    "timeout": {"-k", "-s"},
-    "stdbuf": set(),
+    "env": {"-u", "--unset", "-C", "--chdir", "--argv0", "--file"},
+    "xargs": {
+        "-n",
+        "-I",
+        "-P",
+        "-L",
+        "-d",
+        "-E",
+        "-s",
+        "-a",
+        "--max-args",
+        "--max-procs",
+        "--max-chars",
+        "--delimiter",
+        "--arg-file",
+    },
+    "sudo": {
+        "-u",
+        "-g",
+        "-h",
+        "-p",
+        "-C",
+        "-D",
+        "-U",
+        "--user",
+        "--group",
+        "--host",
+        "--prompt",
+        "--close-from",
+        "--chdir",
+        "--role",
+        "--type",
+        "--other-user",
+    },
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+    "gtimeout": {"-k", "-s", "--kill-after", "--signal"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
 }
+SHELL_VALUE_LETTERS = "oO"
+SHELL_VALUE_LONG = {"--rcfile", "--init-file"}
+MAX_SCAN_DEPTH = 16
 API_VALUE_FLAGS = {
     "-X",
     "--method",
@@ -74,7 +107,7 @@ API_VALUE_FLAGS = {
     "-p",
     "--preview",
 }
-REPO_FLAGS = {"-R", "--repo"}
+REPO_FLAGS = {"-R", "--repo", "--hostname"}
 SEPARATORS = re.compile(r"[;&|()<>\n]+")
 HELP = "the Project is closed and nothing writes it; track work with issues and labels (agent-workflows tools/tracker/README.md)"
 
@@ -275,17 +308,34 @@ def _segments(tokens):
 
 def _program(tokens):
     """Skip assignments and wrapper commands; return the real program word and its arguments."""
+    tokens = list(tokens)
     index = 0
+    splits_left = 8
     while index < len(tokens):
         token = tokens[index]
         name = os.path.basename(token)
         if ASSIGNMENT.fullmatch(token) or token in SKIP_WORDS or token == "--":
             # A bare `--` ends a wrapper's options (`command -- gh ...`); the program is the word after it.
             index += 1
+        elif token == "builtin":
+            index += 1
+            if index < len(tokens) and tokens[index] == "--":
+                index += 1
+        elif token == "command":
+            probe = index + 1
+            inspect_only = False
+            while probe < len(tokens) and tokens[probe].startswith("-") and tokens[probe] != "--":
+                if any(ch in "vV" for ch in tokens[probe][1:]):
+                    inspect_only = True
+                    break
+                probe += 1
+            if inspect_only:
+                return token, tokens[index + 1 :]
+            index = probe + (1 if probe < len(tokens) and tokens[probe] == "--" else 0)
         elif name in WRAPPERS:
             index += 1
             takes = WRAPPERS[name]
-            if name == "timeout":
+            if name in ("timeout", "gtimeout"):
                 while (
                     index < len(tokens) and tokens[index] != "--" and tokens[index].startswith("-")
                 ):
@@ -299,7 +349,31 @@ def _program(tokens):
                 and tokens[index] != "--"
                 and (tokens[index].startswith("-") or ASSIGNMENT.fullmatch(tokens[index]))
             ):
-                index += 2 if tokens[index] in takes else 1
+                opt = tokens[index]
+                if name == "env" and (
+                    opt in ("-S", "--split-string")
+                    or opt.startswith("--split-string=")
+                    or (opt.startswith("-S") and len(opt) > 2)
+                ):
+                    if splits_left <= 0:
+                        break
+                    if opt.startswith("--split-string="):
+                        raw_split = opt[len("--split-string=") :]
+                        index += 1
+                    elif opt.startswith("-S") and len(opt) > 2:
+                        raw_split = opt[2:]
+                        index += 1
+                    else:
+                        raw_split = tokens[index + 1] if index + 1 < len(tokens) else ""
+                        index += 2
+                    try:
+                        pieces = shlex.split(raw_split)
+                    except ValueError:
+                        break
+                    tokens[index:index] = pieces
+                    splits_left -= 1
+                    continue
+                index += 2 if opt in takes else 1
         else:
             return name, tokens[index + 1 :]
     return None, []
@@ -385,9 +459,54 @@ def _gh(args):
     return None
 
 
-def _scan(text, found):
+def _shell_c_commands(args):
+    """Return every inline command string a shell's -c option would execute."""
+    found = []
+    # Attached `-c<script>` / `-lc<script>` form (`sh -c'gh project close 5'`).
+    for arg in args:
+        if arg == "--" or not arg.startswith("-"):
+            break
+        attached = re.fullmatch(r"-[a-zA-Z]*?c(.*\s.*)", arg, re.DOTALL)
+        if attached:
+            found.append(attached.group(1))
+            return found
+    # Option-value-aware scan (`bash -euo pipefail -c -- '...'`, `bash +e -c '...'`, `bash --rcfile /dev/null -c '...'`).
+    command_flag, i = False, 0
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            i += 1
+            break
+        if token.startswith("--"):
+            i += 2 if token in SHELL_VALUE_LONG else 1
+        elif len(token) > 1 and token[0] in "-+":
+            i += 1 + sum(letter in SHELL_VALUE_LETTERS for letter in token[1:])
+            command_flag = command_flag or (token[0] == "-" and "c" in token[1:])
+        else:
+            break
+    if command_flag and i < len(args):
+        found.append(args[i])
+    # Direct short-flag scan (handles shells where -O takes no option argument).
+    for position, arg in enumerate(args):
+        if arg == "--" or not arg.startswith("-"):
+            break
+        if not arg.startswith("--") and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
+            target = position + 1
+            if target < len(args) and args[target] == "--":
+                target += 1
+            if target < len(args) and args[target] not in found:
+                found.append(args[target])
+            break
+    return found
+
+
+def _scan(text, found, depth=0):
+    if depth > MAX_SCAN_DEPTH:
+        hits = [m.group(0).split("\n")[0][:40] for m in _FALLBACK.finditer(text)]
+        found.extend(hits or ["command nested beyond inspection depth"])
+        return
     for inner in _substitutions(text):
-        _scan(inner, found)
+        _scan(inner, found, depth + 1)
     for segment in _segments(_tokens(text)):
         program, args = _program(segment)
         if program == "gh":
@@ -396,16 +515,10 @@ def _scan(text, found):
                 found.append(hit)
         elif program in SHELLS or program == "eval":
             if program == "eval":
-                _scan(" ".join(args), found)
+                _scan(" ".join(args), found, depth + 1)
                 continue
-            for position, arg in enumerate(args):
-                attached = re.fullmatch(r"-[a-zA-Z]*?c(.*\s.*)", arg, re.DOTALL)
-                if attached:
-                    _scan(attached.group(1), found)
-                    break
-                if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg) and position + 1 < len(args):
-                    _scan(args[position + 1], found)
-                    break
+            for inner in _shell_c_commands(args):
+                _scan(inner, found, depth + 1)
 
 
 _FALLBACK = re.compile(

@@ -1,9 +1,9 @@
 # Loop protocol
 
-These are the documents a run follows. `loop/run.md` is the whole protocol on one page, with one
-appendix per harness: `loop/run-claude.md` (Claude Code, the harness this plugin supplies) and
-`loop/run-pi.md` (pi, for reference; this plugin does not supply its launchers or agents). The `loop`
-skill points the root at the brief and the Claude Code appendix by absolute path.
+Start with [the run brief](loop/run.md). Use [the reference](loop/run-reference.md) for edge cases
+and command details. The `loop` skill points the root at the brief and the Claude Code appendix
+(`loop/run-claude.md`) by absolute path. The Codex and pi appendices (`loop/run-codex.md` and
+`loop/run-pi.md`) are for reference. This plugin installs agents and hooks only for Claude Code.
 `loop/run-coordinator.md` is the optional coordinator's brief: the `coordinate` skill points a second
 session at it by absolute path, and that session joins the run with `run-coordinator`. The brief and
 `run-drive carry-review --help` point to [the carry-review rules](loop/carry-review.md).

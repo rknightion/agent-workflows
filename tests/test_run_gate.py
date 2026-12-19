@@ -314,6 +314,13 @@ class AskGate(GateCase):
                 self.authority(line + "\n\n## Goal\n")
                 self.assertIsNone(self.ask())
 
+    def test_codex_and_explicit_other_roots_leave_claude_sessions_alone(self):
+        self.leave()
+        for line in ("Root: Codex", "Root: codex (active session)", "Root: other (Example CLI)"):
+            with self.subTest(line=line):
+                self.authority(line + "\n\n## Goal\n")
+                self.assertIsNone(self.ask())
+
     def test_any_other_root_line_keeps_the_gate(self):
         self.leave()
         for text in (
@@ -321,6 +328,17 @@ class AskGate(GateCase):
             "Root: Claude Code (Opus)\n",
             "Root: pipeline\n",
             "Root: pi-like\n",
+            "Root: codex-like",
+            "Root: codex/Claude Code",
+            "Root: codexhelper",
+            "Root: other",
+            "Root: other ()",
+            "Root: other (   )",
+            "Root: other (a) extra",
+            "Root: other ((nested))",
+            "Root: other (a\nb)",
+            "Root: Claude Code\nRoot: Codex",
+            "## Goal\nRoot: Codex",
             "Root: Claude Code\n\n## Answers\nRoot: pi\n",
             "The old Root: pi closed.\n",
             "Root:\npi lanes do the reading.\n",
@@ -414,6 +432,13 @@ class StopGate(GateCase):
         self.leave()
         self.authority("Root: pi\n")
         self.assertIsNone(self.stop())
+
+    def test_codex_and_explicit_other_roots_hold_no_claude_session(self):
+        self.leave()
+        for line in ("Root: Codex", "Root: other (Example CLI)"):
+            with self.subTest(line=line):
+                self.authority(line + "\n")
+                self.assertIsNone(self.stop())
 
     def test_with_no_place_to_count_the_turn_ends(self):
         self.leave()

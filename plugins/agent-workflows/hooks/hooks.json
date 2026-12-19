@@ -2,6 +2,17 @@
   "hooks": {
     "PreToolUse": [
       {
+        "matcher": "^SubagentHandback$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/py3\" --hook \"${CLAUDE_PLUGIN_ROOT}/scripts/lane_return.py\" || exit 1",
+            "timeout": 5,
+            "onFailure": "continue"
+          }
+        ]
+      },
+      {
         "matcher": "AskUserQuestion",
         "hooks": [
           {
@@ -19,7 +30,7 @@
     ],
     "SubagentStop": [
       {
-        "matcher": "^agent-workflows:(worker|composer|senior|senior-escalation|reviewer|scout)$",
+        "matcher": "^agent-workflows:(worker|senior|reviewer|scout)$",
         "hooks": [
           {
             "type": "command",

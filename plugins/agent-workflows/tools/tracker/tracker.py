@@ -36,12 +36,12 @@ CLAIM_HELP = "for queued, see run-drive queue --help; for in-progress, see track
 STATUS_NAMES = {label.replace("-", " "): label for label in STATUS_LABELS} | {
     "needs input": "needs-owner"
 }
-RUN_NAME = r"run-[0-9]{8}-[0-9]+"
+RUN_NAME = r"run-([0-9]{4})([0-9]{2})([0-9]{2})-[0-9]+"
 RUN_HOLDER = re.compile(rf"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/([a-z0-9_.-]+):{RUN_NAME}")
 SESSION_HOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 CLAIM_TIME = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|\+00:00)"
-CLAIM_LINE = re.compile(rf"Claim: (queued|in-progress) by (\S+) at {CLAIM_TIME}")
-RELEASE_LINE = re.compile(rf"Released: \S+ by \S+ at {CLAIM_TIME}: .+")
+CLAIM_LINE = re.compile(rf"Claim: (queued|in-progress) by (\S+) at ({CLAIM_TIME})")
+RELEASE_LINE = re.compile(rf"Released: \S+ by \S+ at ({CLAIM_TIME}): .+")
 TRUSTED_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 RELEASE_HELP = (
     "inspect the issue labels and timeline; if the old claim has ended and no newer claim exists, "
@@ -149,20 +149,49 @@ def _trusted_line(comment):
     return ((comment.get("body") or "").splitlines() or [""])[0]
 
 
+def _valid_utc_iso(value):
+    if not re.fullmatch(CLAIM_TIME, value):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    offset = parsed.utcoffset()
+    return offset is not None and offset.total_seconds() == 0
+
+
+def parse_claim_line(line):
+    """Return (status, holder, timestamp) for a valid Claim: line, else None."""
+    match = CLAIM_LINE.fullmatch(line)
+    if not match:
+        return None
+    status, holder, at = match.groups()
+    if not _valid_holder(holder) or not _valid_utc_iso(at):
+        return None
+    return status, holder, at
+
+
 def _latest_claim(comments):
     """Read the latest trusted audit, and retain the comment for correlation with the timeline."""
     for comment in reversed(comments):
         line = _trusted_line(comment)
-        if RELEASE_LINE.fullmatch(line):
+        if (release := RELEASE_LINE.fullmatch(line)) and _valid_utc_iso(release.group(1)):
             break
-        if match := CLAIM_LINE.fullmatch(line):
-            return (*match.groups(), comment)
+        if parsed := parse_claim_line(line):
+            return (parsed[0], parsed[1], comment)
     return None
 
 
 def _valid_holder(holder):
     if run := RUN_HOLDER.fullmatch(holder):
-        return run[1] not in {".", ".."}
+        repo, y, m, d = run.groups()
+        if repo in {".", ".."}:
+            return False
+        try:
+            datetime(int(y), int(m), int(d))
+        except ValueError:
+            return False
+        return True
     return bool(SESSION_HOLDER.fullmatch(holder)) and not re.fullmatch(
         RUN_NAME, holder, re.IGNORECASE
     )
@@ -351,13 +380,25 @@ class Tracker:
 
     def _relabel(self, number, add=(), remove=(), *, current=None):
         """Add labels first, then drop the others, so an issue is never left without a status or priority it had."""
+        add_statuses = {n.casefold() for n in add} & set(STATUS_LABELS)
+        if len(add_statuses) > 1:
+            raise Fail(USAGE, "cannot set more than one status label simultaneously")
         if current is None:
             current = {n.casefold() for n in self._labels(number)}
+        if add_statuses:
+            competing = (current & set(STATUS_LABELS)) - add_statuses
+            remove_folded = {n.casefold() for n in remove}
+            if not competing <= remove_folded:
+                raise Fail(REFUSED, "cannot add a status label without removing competing statuses")
         adding = [n for n in add if n.casefold() not in current]
         dropping = [n for n in remove if n.casefold() in current and n not in add]
         if adding:
             self._ensure_labels(adding)
-            self.api("POST", f"{self._issue(number)}/labels", {"labels": adding})
+            written = self.api("POST", f"{self._issue(number)}/labels", {"labels": adding})
+            if add_statuses and isinstance(written, list) and written:
+                unexpected = (_statuses(written) - current) - add_statuses
+                if unexpected:
+                    raise Fail(GITHUB, "a conflicting status appeared while updating labels")
         for name in dropping:
             self.api(
                 "DELETE",
@@ -642,7 +683,10 @@ class Tracker:
             if not sep:
                 raise Fail(USAGE, "--field wants NAME=VALUE")
             if name.casefold() == "status":
-                status = _standalone_status(value)
+                field_status = _standalone_status(value)
+                if status is not None and field_status != status:
+                    raise Fail(USAGE, "give at most one status across --status and --field Status")
+                status = field_status
             elif name.casefold() == "priority":
                 priority = value
             else:
@@ -661,6 +705,8 @@ class Tracker:
                 )
             labels.append(PRIORITY_NAMES[priority.casefold()])
         labels = list(dict.fromkeys(labels))
+        if len({n.casefold() for n in labels} & set(STATUS_LABELS)) > 1:
+            raise Fail(USAGE, "cannot set more than one status label simultaneously")
         payload = {"title": self._checked("title", title), "body": self._checked("body", body)}
         for key, value in (("labels", labels), ("type", args.type), ("milestone", args.milestone)):
             if value:
@@ -791,7 +837,10 @@ class Tracker:
             if verified["state"] != "open" or _statuses(verified["labels"]) != {IN_PROGRESS}:
                 raise Fail(GITHUB, "GitHub did not confirm one current in-progress status")
             step = "audit"
-            result["comment"] = self._comment(number, audit_text(_utc_now()))
+            audit_body = audit_text(_utc_now())
+            if parse_claim_line(audit_body) is None:
+                raise Fail(USAGE, "malformed Claim: audit line")
+            result["comment"] = self._comment(number, audit_body)
             if not result["comment"]:
                 raise Fail(GITHUB, "GitHub did not confirm the claim comment")
         except (Fail, KeyError, TypeError, AttributeError, UnicodeError) as error:
@@ -812,6 +861,12 @@ class Tracker:
             raise Fail(USAGE, "status needs a state, --text or --file; see tracker status --help")
         label = _standalone_status(args.state) if args.state is not None else None
         if text is not None and text.strip():
+            first_line = (text.splitlines() or [""])[0].strip()
+            if re.match(r"Claim:(?:\s|$)", first_line) and parse_claim_line(first_line) is None:
+                raise Fail(
+                    USAGE,
+                    "malformed Claim: line; expected Claim: <queued|in-progress> by <holder> at <UTC ISO 8601>",
+                )
             self._checked("status text", text)
         result = {"number": args.number}
         if label is not None:

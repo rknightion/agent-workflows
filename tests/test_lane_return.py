@@ -5,6 +5,7 @@ branch and commit from prose. The same file runs from the public tree's tests/ d
 no provider or live session is used.
 """
 
+import datetime
 import json
 import os
 import subprocess
@@ -16,14 +17,14 @@ HERE = Path(__file__).resolve().parent
 PLUGIN = (
     HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
 )
-ROLES = ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout")
+ROLES = ("worker", "senior", "reviewer", "scout")
 SCRIPT = "scripts/lane_return.py"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 BASE_SHA = "a" * 40
 
 
-def v3_return(status="candidate", prose=""):
+def v3_return(status="candidate", prose="", **fields):
     block = {
         "v": 3,
         "lane": "example",
@@ -47,6 +48,7 @@ def v3_return(status="candidate", prose=""):
             }
         ],
     }
+    block.update(fields)
     return "```lane-return\n" + json.dumps(block) + "\n```\n\n" + prose
 
 
@@ -80,19 +82,19 @@ class LaneReturnHook(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name) / "state"
 
-    def registered_command(self):
+    def registered_command(self, event):
         path = registry()
         self.assertTrue(path.is_relative_to(PLUGIN.resolve()))
-        entries = json.loads(path.read_text())["hooks"].get("SubagentStop", [])
+        entries = json.loads(path.read_text())["hooks"].get(event, [])
         commands = [h for entry in entries for h in entry["hooks"] if SCRIPT in h["command"]]
         self.assertEqual(len(commands), 1)
         hook = commands[0]
         self.assertEqual(hook["type"], "command")
         return hook["command"]
 
-    def run_raw(self, stdin):
+    def run_raw(self, stdin, event="SubagentStop"):
         return subprocess.run(
-            self.registered_command(),
+            self.registered_command(event),
             shell=True,
             input=stdin,
             text=True,
@@ -106,8 +108,8 @@ class LaneReturnHook(unittest.TestCase):
             },
         )
 
-    def run_hook(self, payload):
-        result = self.run_raw(json.dumps(payload))
+    def run_hook(self, payload, event="SubagentStop"):
+        result = self.run_raw(json.dumps(payload), event)
         self.assertEqual(result.returncode, 0, result.stderr)
         # Nothing on stdout: no decision, so the lane's stop always goes through.
         self.assertEqual(result.stdout.strip(), "", result.stdout)
@@ -133,10 +135,73 @@ class LaneReturnHook(unittest.TestCase):
             return []
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    def test_registered_for_exactly_the_six_roles(self):
+    def test_registered_for_exactly_the_four_roles(self):
         entries = json.loads(registry().read_text())["hooks"]["SubagentStop"]
         (entry,) = [e for e in entries if any(SCRIPT in h["command"] for h in e["hooks"])]
         self.assertEqual(entry["matcher"], "^agent-workflows:(" + "|".join(ROLES) + ")$")
+
+    def handback(self, message, role="worker", tool="SubagentHandback"):
+        return self.run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "agent_type": "agent-workflows:" + role,
+                "agent_id": "lane-1",
+                "tool_input": {"message": message},
+            },
+            event="PreToolUse",
+        )
+
+    def test_observer_registration_fails_open_on_timeout(self):
+        entries = json.loads(registry().read_text())["hooks"]["PreToolUse"]
+        (entry,) = [e for e in entries if any(SCRIPT in h["command"] for h in e["hooks"])]
+        self.assertEqual(entry["matcher"], "^SubagentHandback$")
+        (hook,) = entry["hooks"]
+        self.assertEqual((hook["timeout"], hook["onFailure"]), (5, "continue"))
+
+    def test_observer_ignores_good_handbacks_other_roles_and_other_tools(self):
+        self.handback(v3_return())
+        self.handback(v3_return("complete"), role="senior")
+        self.handback(v3_return("blocked", check="", exit=None))
+        self.handback("no status", role="reviewer")
+        self.handback("no status", tool="SendMessage")
+        self.assertFalse(self.state.exists())
+
+    def test_missing_status_logs_one_gap_without_report_text(self):
+        self.handback("a private report")
+        (line,) = (self.state / "handback-gaps.jsonl").read_text().splitlines()
+        row = json.loads(line)
+        self.assertEqual(datetime.datetime.fromisoformat(row.pop("at")).tzinfo, datetime.UTC)
+        self.assertEqual(
+            row,
+            {"agent_type": "agent-workflows:worker", "status": None, "reason": "missing_status"},
+        )
+
+    def test_legacy_prose_is_not_a_v3_status(self):
+        self.handback(GOOD)
+        self.assertEqual(
+            json.loads((self.state / "handback-gaps.jsonl").read_text())["reason"], "missing_status"
+        )
+
+    def test_completed_work_needs_both_command_and_result(self):
+        self.handback(v3_return("complete", check=" "), role="senior")
+        self.handback(v3_return("candidate", exit=None))
+        rows = [
+            json.loads(line)
+            for line in (self.state / "handback-gaps.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual(
+            [(r["agent_type"], r["status"], r["reason"]) for r in rows],
+            [
+                ("agent-workflows:senior", "complete", "missing_check"),
+                ("agent-workflows:worker", "candidate", "missing_check"),
+            ],
+        )
+
+    def test_unwritable_log_allows_handback(self):
+        self.state.write_text("a file where the state directory should be")
+        result = self.handback("private report")
+        self.assertNotIn("private report", result.stderr)
 
     def test_a_v5_return_is_recorded_with_status_branch_and_commit(self):
         self.lane(GOOD)
