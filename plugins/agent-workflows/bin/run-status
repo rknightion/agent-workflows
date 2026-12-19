@@ -413,10 +413,17 @@ def read_parked(path):
     ]
 
 
-def read_closeout(path):
+def run_protocol(text):
+    line = text.partition("\n")[2].partition("\n")[0].strip()
+    return {"protocol: v5": "v5", "protocol: v5.5": "v5.5"}.get(line)
+
+
+def read_closeout(path, protocol):
     text, _ = read_file(path, optional=True)
     if text is None:
         return None
+    if protocol is None or run_protocol(text) != protocol:
+        raise StatusError("AUTHORITY.md and CLOSEOUT.md must name the same supported protocol")
     summary, section = {key: [] for key in CLOSEOUT_SECTIONS.values()}, None
     for line in text.splitlines():
         match = SECTION.fullmatch(line)
@@ -433,14 +440,14 @@ def describe(checkout, deadline):
     if path is None:
         return status
     authority, mtime = read_file(path / "AUTHORITY.md")
-    first, _, rest = authority.partition("\n")
+    first = authority.partition("\n")[0]
     match = AUTHORITY.fullmatch(first.rstrip())
     if not match:
         raise StatusError("AUTHORITY.md first line must name the run")
-    protocol = "v5" if rest.partition("\n")[0].strip() == "protocol: v5" else None
+    protocol = run_protocol(authority)
     needs, at = read_sweep(path / "sweep.json")
     parked = read_parked(path / "PARKED.md")
-    closeout = read_closeout(path / "CLOSEOUT.md")
+    closeout = read_closeout(path / "CLOSEOUT.md", protocol)
     coordination = read_coordination(path)
     status["run"] = {
         "id": match[1],
