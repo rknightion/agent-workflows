@@ -60,26 +60,35 @@ __doc__ = (
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
+from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 CODEX_BOT = "chatgpt-codex-connector[bot]"
 VERDICT_LIMIT_S = 10 * 60  # from the head's required checks going green, not from the request
+STALL_LIMIT_S = 3 * 60 * 60  # stop rule: three hours with no merged PR
 RUN_CHECK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "run-check")
 THREADS_Q = (
     "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name)"
-    "{pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}"
+    "{pullRequest(number:$pr){headRefOid reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}"
     "nodes{id isResolved path line comments(first:20){nodes{databaseId author{login} body}}}}}}}"
 )
 RESOLVE_Q = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
@@ -89,6 +98,17 @@ MAIN_Q = (
 )
 LOCK_WAIT_S = 60
 LOCK_POLL_S = 0.25
+FRICTION_KINDS = ("tool", "hook", "rule", "ci", "permission", "env")
+FRICTION_LINE_CAP = 4096
+FRICTION_SUMMARY_CAP = 500
+FRICTION_EVIDENCE_CAP = 1500
+FRICTION_LANE_CAP = 120
+FRICTION_LOCK_WAIT_S = 5.0
+FRICTION_LOCK_POLL_S = 0.05
+FRICTION_MIRROR_DEFAULT = "~/.local/state/agents/friction.jsonl"
+FRICTION_MIRROR_ENV = "RUN_DRIVE_FRICTION_MIRROR"
+AUTHORITY_ROOT_LINE = re.compile(r"^Root:[ \t]*(.+?)[ \t]*$", re.IGNORECASE)
+AUTHORITY_HEADER_LINE = re.compile(r"^# Authority:[ \t]*(\S+)[ \t]+run-\d{8}-\d+[ \t]*$")
 REPO = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+"
 ISSUE_REF = re.compile(
     rf"(?:(?:({REPO}))?#|https://github\.com/({REPO})/issues/)([1-9][0-9]*)(?![\w/])", re.IGNORECASE
@@ -116,6 +136,406 @@ CODES = (
     "usage, missing-run, invalid-state, lock-held, unknown-lane, invalid-branch, lane-conflict, "
     "head-mismatch, not-owner, not-ready, invalid-input, tool-error, python-floor"
 )
+AC_EVIDENCE_REFS_MIN_VERSION = (1, 49, 0)
+AC_EVIDENCE_MAX_WORKFLOW_BYTES = 1 << 20
+AC_EVIDENCE_USES = re.compile(
+    r"^[ \t]*uses:[ \t]*['\"]?[^\s'\"]*/\.github/workflows/(ac-evidence|pr-metadata)\.yml"
+    r"(?:@([^\s'\"#]+))?['\"]?[ \t]*(?:#[ \t]*v?(\d+)\.(\d+)\.(\d+))?",
+    re.IGNORECASE | re.MULTILINE,
+)
+AC_EVIDENCE_SEMVER_TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$", re.IGNORECASE | re.ASCII)
+AC_EVIDENCE_CHECK_ACCEPTANCE = re.compile(
+    r"^[ \t]*check-acceptance:[ \t]*['\"]?true['\"]?[ \t]*(?:#.*)?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+AC_EVIDENCE_ENFORCE_ALL = re.compile(
+    r"^[ \t]*enforce-all-prs:[ \t]*['\"]?true['\"]?[ \t]*(?:#.*)?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+AC_EVIDENCE_CLOSING = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?[ \t]+"
+    r"(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+"
+    r"|https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+)(?!\w)",
+    re.IGNORECASE | re.ASCII,
+)
+AC_EVIDENCE_LINE = re.compile(
+    r"^[ \t]*Evidence:[^\n\r]*[A-Za-z0-9]", re.IGNORECASE | re.MULTILINE | re.ASCII
+)
+AC_EVIDENCE_HEADING = re.compile(
+    r"^#{1,6}[ \t]+Acceptance evidence[ \t]*#*[ \t]*$", re.IGNORECASE | re.MULTILINE | re.ASCII
+)
+AC_EVIDENCE_TASK_NONE = re.compile(
+    r"^[ \t]*Task:[ \t]*none\b[ \t]*[-:,]?[ \t]*\(?[ \t]*\w",
+    re.IGNORECASE | re.MULTILINE | re.ASCII,
+)
+AC_EVIDENCE_REFS_LINE = re.compile(
+    r"^[ \t]*Refs?:?[ \t]+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9]\d*|#[1-9]\d*"
+    r"|https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9]\d*)(?!\w)",
+    re.IGNORECASE | re.MULTILINE | re.ASCII,
+)
+AC_EVIDENCE_REVIEW_LINE = re.compile(
+    r"^[ \t]*Review:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE | re.ASCII
+)
+AC_EVIDENCE_WORKFLOW_DIRS = (".github/workflows/", ".github/actions/")
+
+
+class PRStatus(StrEnum):
+    OPEN = "open"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
+class GitHubPRState(StrEnum):
+    OPEN = "OPEN"
+    MERGED = "MERGED"
+    CLOSED = "CLOSED"
+
+
+class Verdict(StrEnum):
+    CLEAR = "clear"
+    FINDINGS = "findings"
+
+
+class CarryKind(StrEnum):
+    BASE = "base"
+    TESTS = "tests"
+    FIX = "fix"
+
+
+class MainHealth(StrEnum):
+    SUCCESS = "SUCCESS"
+    PENDING = "PENDING"
+    EXPECTED = "EXPECTED"
+    FAILURE = "FAILURE"
+    ERROR = "ERROR"
+
+
+class SweepAction(StrEnum):
+    MERGED = "merged"
+    CLOSED = "closed"
+    DRAFT = "draft"
+    HELD = "held"
+    WAITING = "waiting"
+    OBSERVED = "observed"
+    AUTO_MERGE_ON = "auto-merge-on"
+    ARM_AUTO_MERGE = "arm-auto-merge"
+    REFUSED_BY_RUN_CHECK = "refused-by-run-check"
+
+
+class WaitOutcome(StrEnum):
+    CHANGED = "changed"
+    POLL = "poll"
+    DEADLINE = "deadline"
+    ERROR_LIMIT = "error-limit"
+
+
+class ClaimStatus(StrEnum):
+    QUEUED = "queued"
+    IN_PROGRESS = "in-progress"
+    RELEASED = "released"
+    UNRECORDED = "unrecorded"
+
+
+@dataclass(frozen=True)
+class ReviewAsk:
+    reviewer: str
+    head: str
+    at: str
+    via: str | None = None
+    comment_id: int | None = None
+    outcome: str | None = None
+    comment_at: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ReviewAsk:
+        return cls(
+            reviewer=str(raw.get("reviewer") or ""),
+            head=str(raw.get("head") or ""),
+            at=str(raw.get("at") or ""),
+            via=raw.get("via"),
+            comment_id=raw.get("comment_id"),
+            outcome=raw.get("outcome"),
+            comment_at=raw.get("comment_at"),
+        )
+
+
+@dataclass(frozen=True)
+class ReviewCarry:
+    from_sha: str
+    head: str
+    kind: CarryKind
+    reason: str
+    at: str
+    audit: str
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> ReviewCarry | None:
+        if not isinstance(raw, dict):
+            return None
+        from_sha = raw.get("from")
+        head = raw.get("head")
+        kind_raw = raw.get("kind")
+        reason = raw.get("reason")
+        at = raw.get("at")
+        audit = raw.get("audit")
+        if not (isinstance(from_sha, str) and isinstance(head, str) and isinstance(reason, str)):
+            return None
+        try:
+            kind = CarryKind(kind_raw) if isinstance(kind_raw, str) else CarryKind.BASE
+        except ValueError:
+            kind = CarryKind.BASE
+        return cls(
+            from_sha=from_sha,
+            head=head,
+            kind=kind,
+            reason=reason,
+            at=at if isinstance(at, str) else "",
+            audit=audit if isinstance(audit, str) else "",
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "from": self.from_sha,
+            "head": self.head,
+            "kind": str(self.kind),
+            "reason": self.reason,
+            "at": self.at,
+            "audit": self.audit,
+        }
+
+
+@dataclass(frozen=True)
+class AutoMergeRecord:
+    head: str
+    at: str
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AutoMergeRecord | None:
+        if not isinstance(raw, dict) or not isinstance(raw.get("head"), str):
+            return None
+        return cls(head=raw["head"], at=raw["at"] if isinstance(raw.get("at"), str) else "")
+
+    def to_dict(self) -> dict[str, str]:
+        return {"head": self.head, "at": self.at}
+
+
+@dataclass(frozen=True)
+class HoldRecord:
+    reason: str | None
+    at: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> HoldRecord | None:
+        if not isinstance(raw, dict):
+            return None
+        return cls(reason=raw.get("reason"), at=raw.get("at"))
+
+
+@dataclass(frozen=True)
+class WaitSnapshot:
+    state: str
+    head: str
+    failing: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
+    runs: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    gate_pending: tuple[str, ...] = ()
+    required_green_at: str | None = None
+    verdict: str | None = None
+    refused: str | None = None
+    threads: tuple[str, ...] = ()
+    merged_at: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> WaitSnapshot:
+        runs_raw = raw.get("runs") or {}
+        runs: dict[str, tuple[str | None, str | None]] = {}
+        if isinstance(runs_raw, dict):
+            for name, pair in runs_raw.items():
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    runs[str(name)] = (pair[0], pair[1])
+        return cls(
+            state=str(raw.get("state") or ""),
+            head=str(raw.get("head") or ""),
+            failing=tuple(raw.get("failing") or ()),
+            pending=tuple(raw.get("pending") or ()),
+            runs=runs,
+            gate_pending=tuple(raw.get("gate_pending") or ()),
+            required_green_at=raw.get("required_green_at"),
+            verdict=raw.get("verdict"),
+            refused=raw.get("refused"),
+            threads=tuple(raw.get("threads") or ()),
+            merged_at=normalize_ts(raw.get("merged_at") or raw.get("mergedAt")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"state": self.state, "head": self.head}
+        if self.state != GitHubPRState.OPEN:
+            if self.merged_at is not None:
+                out["merged_at"] = self.merged_at
+            return out
+        out.update(
+            failing=list(self.failing),
+            pending=list(self.pending),
+            runs={name: [pair[0], pair[1]] for name, pair in self.runs.items()},
+            gate_pending=list(self.gate_pending),
+            required_green_at=self.required_green_at,
+            verdict=self.verdict,
+            refused=self.refused,
+            threads=list(self.threads),
+        )
+        return out
+
+
+@dataclass(frozen=True)
+class PRRecord:
+    lane: str
+    repo: str
+    worktree: str
+    branch: str
+    pr: int
+    url: str
+    head: str
+    reviewers: tuple[str, ...] = ()
+    asks: tuple[ReviewAsk, ...] = ()
+    status: PRStatus = PRStatus.OPEN
+    auto_merge: AutoMergeRecord | None = None
+    auto_merge_live: bool | None = None
+    repairs: int = 0
+    repair_pending: bool = False
+    adopted: bool = False
+    ownership: str | None = None
+    hold: HoldRecord | None = None
+    review_carry: ReviewCarry | None = None
+    local_gate_checked: str | None = None
+    merged_seen: str | None = None
+    merged_at: str | None = None
+    merge_commit: str | None = None
+    observed_head: str | None = None
+    observed_at: str | None = None
+    wait_snapshot: WaitSnapshot | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PRRecord:
+        status_raw = str(raw.get("status") or PRStatus.OPEN)
+        try:
+            status = PRStatus(status_raw)
+        except ValueError:
+            status = PRStatus.OPEN
+        ws = raw.get("wait_snapshot")
+        return cls(
+            lane=str(raw.get("lane") or ""),
+            repo=str(raw.get("repo") or ""),
+            worktree=str(raw.get("worktree") or ""),
+            branch=str(raw.get("branch") or ""),
+            pr=int(raw.get("pr") or 0),
+            url=str(raw.get("url") or ""),
+            head=str(raw.get("head") or ""),
+            reviewers=tuple(str(r) for r in (raw.get("reviewers") or ())),
+            asks=tuple(
+                ReviewAsk.from_dict(a) for a in (raw.get("asks") or ()) if isinstance(a, dict)
+            ),
+            status=status,
+            auto_merge=AutoMergeRecord.from_dict(raw.get("auto_merge")),
+            auto_merge_live=raw.get("auto_merge_live"),
+            repairs=int(raw.get("repairs") or 0),
+            repair_pending=bool(raw.get("repair_pending")),
+            adopted=bool(raw.get("adopted")),
+            ownership=raw.get("ownership"),
+            hold=HoldRecord.from_dict(raw.get("hold")),
+            review_carry=ReviewCarry.from_dict(raw.get("review_carry")),
+            local_gate_checked=raw.get("local_gate_checked"),
+            merged_seen=raw.get("merged_seen"),
+            merged_at=raw.get("mergedAt"),
+            merge_commit=raw.get("merge_commit"),
+            observed_head=raw.get("observed_head"),
+            observed_at=raw.get("observed_at"),
+            wait_snapshot=WaitSnapshot.from_dict(ws) if isinstance(ws, dict) else None,
+        )
+
+    def asks_for(self, reviewer: str, head: str) -> tuple[ReviewAsk, ...]:
+        return tuple(a for a in self.asks if a.reviewer == reviewer and a.head == head)
+
+
+@dataclass(frozen=True)
+class VerdictEvaluation:
+    got: dict[str, Verdict | None]
+    required: tuple[str, ...]
+    refused: str | None
+    notes: tuple[str, ...] = ()
+    needs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SweepObservation:
+    github_state: GitHubPRState
+    head: str
+    is_draft: bool = False
+    base_ref: str | None = None
+    auto_merge_live: bool = False
+    merge_commit: str | None = None
+    merged_at: str | None = None
+    url: str | None = None
+    now_at: dt.datetime = field(default_factory=lambda: dt.datetime.now(dt.UTC))
+    mutate: bool = True
+    signed_off: str | None = None
+    repair_main: tuple[str, int, str] | None = None
+    main_health: MainHealth | None = None
+    default_branch: str | None = None
+    main_health_error: str | None = None
+    recovery_checkout_ok: bool = False
+    worktree_available: bool = True
+    checks_failing: tuple[str, ...] = ()
+    checks_pending: tuple[str, ...] = ()
+    required_green_at: str | None = None
+    codex_verdict: Verdict | None = None
+    codex_refused: str | None = None
+    unresolved_threads: tuple[str, ...] = ()
+    carry_suggestion: tuple[str, CarryKind, str, str] | None = None
+    run_check_code: int | None = None
+    run_check_lines: tuple[str, ...] = ()
+    can_arm_early: bool = False
+    recovery_recheck_ok: bool = True
+
+
+@dataclass(frozen=True)
+class SweepTransition:
+    action: SweepAction
+    action_text: str
+    next_status: PRStatus
+    should_arm_auto_merge: bool = False
+    should_disable_auto_merge: bool = False
+    should_run_land_check: bool = False
+    clear_auto_merge: bool = False
+    keep_existing_auto_merge: bool = False
+    recovery_designated: bool = False
+    needs: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    verdict: VerdictEvaluation | None = None
+
+
+@dataclass(frozen=True)
+class SweepPreflightResult:
+    terminal: SweepTransition | None = None
+    held: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    recovery: bool = False
+    carry_hint: str | None = None
+    carry_eligible_payload: dict[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class WaitPollState:
+    baselines: dict[str, WaitSnapshot] = field(default_factory=dict)
+    consecutive_errors: int = 0
+
+
+@dataclass(frozen=True)
+class WaitPollTransition:
+    outcome: WaitOutcome
+    next_state: WaitPollState
+    changes: tuple[dict[str, Any], ...] = ()
+    sleep_seconds: float | None = None
+    note: str | None = None
 
 
 class Fail(Exception):
@@ -147,11 +567,58 @@ def age(s):
     return (now() - when(s)).total_seconds()
 
 
+def parse_ts(value: Any) -> dt.datetime | None:
+    """Parse an ISO-8601 timestamp into an aware UTC datetime, or None if absent or invalid."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.year <= 1:
+        return None
+    return parsed.astimezone(dt.UTC)
+
+
+def normalize_ts(value: Any) -> str | None:
+    parsed = parse_ts(value)
+    return iso(parsed) if parsed is not None else None
+
+
+def authority_mtime_at(run_dir: str) -> dt.datetime | None:
+    try:
+        mtime = os.stat(os.path.join(run_dir, "AUTHORITY.md")).st_mtime
+    except OSError:
+        return None
+    return dt.datetime.fromtimestamp(mtime, tz=dt.UTC)
+
+
+def resolve_run_started_at(run_dir: str, data: dict[str, Any], now_at: dt.datetime) -> dt.datetime:
+    recorded = parse_ts(data.get("started_at"))
+    if recorded is not None:
+        return recorded
+    auth_at = authority_mtime_at(run_dir)
+    if auth_at is not None:
+        return auth_at
+    return now_at
+
+
+def fmt_dur(seconds: int) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s" if secs else f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s" if secs else f"{minutes}m"
+    return f"{secs}s"
+
+
 class Deadline(Exception):
     """wait's one deadline passed during a read: exit 124."""
 
 
-read_deadline = None  # set only while wait runs: every subprocess read is bounded by the time left
+read_deadline = None  # wait and drain bound subprocesses by the time left
 
 
 def run(cmd, cwd=None, check=True, stdin=None):
@@ -238,10 +705,12 @@ class State:
                 with open(self.path) as f:
                     self.data = json.load(f)
             except FileNotFoundError:
-                self.data = {"version": 1, "prs": {}}
+                self.data = {"version": 1, "prs": {}, "started_at": iso(now())}
             if not isinstance(self.data, dict) or not isinstance(self.data.get("prs"), dict):
                 # The handler below maps malformed ledger data to invalid-state.
                 raise ValueError("missing pull request map")  # noqa: TRY004
+            if parse_ts(self.data.get("started_at")) is None:
+                self.data["started_at"] = iso(resolve_run_started_at(run_dir, self.data, now()))
         except BaseException as err:
             self.__exit__()
             if isinstance(err, ValueError):
@@ -290,19 +759,160 @@ class State:
             f.write("\n")
         os.replace(tmp, self.path)
 
-    def save_sweep(self, result, needs):
+    def save_sweep(self, result, needs, *, clock=None, outcomes=None):
         """<run>/sweep.json: the latest sweep only, replaced atomically; never one file per sweep."""
         path = os.path.join(os.path.dirname(self.path), "sweep.json")
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".sweep.", suffix=".tmp")
+        payload: dict[str, Any] = {
+            "at": iso(now()),
+            "result": result,
+            "needs_you": needs,
+            "outcomes": outcomes,
+        }
+        if clock is not None:
+            payload["clock"] = clock
         with os.fdopen(fd, "w") as f:
-            json.dump(
-                {"at": iso(now()), "result": result, "needs_you": needs},
-                f,
-                indent=2,
-                sort_keys=True,
-            )
+            json.dump(payload, f, indent=2, sort_keys=True)
             f.write("\n")
         os.replace(tmp, path)
+
+
+def lane_operation(run_dir, lane):
+    return operation_lock(run_dir, "lane", lane)
+
+
+@contextmanager
+def operation_lock(run_dir, kind, key):
+    """Exclude overlapping mutations of one lane or one issue within the run."""
+    if not key:
+        yield
+        return
+    directory = Path(run_dir)
+    if not directory.is_dir():
+        raise Fail(f"no such run folder: {run_dir}", "missing-run")
+    locks = directory / "scratch" / f"{kind}-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / hashlib.sha256(key.encode()).hexdigest()).open("a") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as err:
+            if kind == "issue":
+                raise Fail(
+                    f"claim update in progress for {key}; retry this issue", "lock-held"
+                ) from err
+            raise Fail(f"another call is working on lane {key}", "lane-conflict") from err
+        yield
+
+
+class DriveState(State):
+    """Read a snapshot. Under the write lock apply only our changes, one lane or claim at a time."""
+
+    def __init__(self, run_dir):
+        super().__init__(run_dir, lock=False)
+        self.before = deepcopy(self.data)
+
+    def save(self):
+        with State(os.path.dirname(self.path), lock_wait=LOCK_WAIT_S) as live:
+            for key, value in self.data.items():
+                if key in ("prs", "claims", "repositories"):
+                    old, fresh = self.before.get(key, {}), live.data.setdefault(key, {})
+                    for name in old.keys() | value.keys():
+                        if old.get(name) == value.get(name) and (name in old) == (name in value):
+                            continue
+                        if fresh.get(name) not in (old.get(name), value.get(name)):
+                            raise Fail(
+                                f"concurrent change to {key}/{name}; re-read state", "lane-conflict"
+                            )
+                        if name in value:
+                            fresh[name] = value[name]
+                        else:
+                            fresh.pop(name, None)
+                elif key == "public_claim_sessions":
+                    live.data[key] = list(
+                        dict.fromkeys([*public_session_history(live.data), *value])
+                    )
+                elif key == "run_id" and live.owner_id:
+                    self.data[key] = live.owner_id
+                elif key not in live.data or self.before.get(key) != value:
+                    if live.data.get(key) not in (None, self.before.get(key), value):
+                        raise Fail(f"concurrent change to {key}; re-read state", "lane-conflict")
+                    live.data[key] = value
+            live.save()
+        self.before = deepcopy(self.data)
+
+
+def last_merge_time(st: State) -> dt.datetime | None:
+    stamps = []
+    for e in st.data["prs"].values():
+        if not st.owns(e) or e.get("status") != PRStatus.MERGED:
+            continue
+        ts = parse_ts(e.get("mergedAt")) or parse_ts(e.get("merged_seen"))
+        if ts is not None:
+            stamps.append(ts)
+    return max(stamps) if stamps else None
+
+
+def build_clock(
+    st: State,
+    now_at: dt.datetime | None = None,
+    *,
+    waited_s: int | None = None,
+) -> dict[str, Any]:
+    cur = now_at if now_at is not None else now()
+    started = resolve_run_started_at(os.path.dirname(st.path), st.data, cur)
+    last_merge = last_merge_time(st)
+    anchor = last_merge if last_merge is not None else started
+    run_elapsed = max(0, int((cur - started).total_seconds()))
+    since_merge = max(0, int((cur - anchor).total_seconds()))
+    remaining = max(0, STALL_LIMIT_S - since_merge)
+    clock: dict[str, Any] = {
+        "now": iso(cur),
+        "run_started_at": iso(started),
+        "run_elapsed_s": run_elapsed,
+        "last_merge_at": iso(last_merge) if last_merge is not None else None,
+        "since_last_merge_s": since_merge,
+        "stall_limit_s": STALL_LIMIT_S,
+        "stall_remaining_s": remaining,
+        "stalled": since_merge >= STALL_LIMIT_S,
+    }
+    if waited_s is not None:
+        clock["waited_s"] = max(0, int(waited_s))
+    return clock
+
+
+def stall_deadline_at(st: State, now_at: dt.datetime) -> dt.datetime:
+    started = resolve_run_started_at(os.path.dirname(st.path), st.data, now_at)
+    anchor = last_merge_time(st) or started
+    return anchor + dt.timedelta(seconds=STALL_LIMIT_S)
+
+
+def stall_notice(clock: dict[str, Any]) -> str:
+    elapsed = fmt_dur(clock["since_last_merge_s"])
+    limit = fmt_dur(clock["stall_limit_s"])
+    if clock["last_merge_at"]:
+        return (
+            f"run stalled: {elapsed} since last merge at {clock['last_merge_at']} "
+            f"(limit {limit}): stop and close out or hand off"
+        )
+    return (
+        f"run stalled: {elapsed} since run start at {clock['run_started_at']} with no merges "
+        f"(limit {limit}): stop and close out or hand off"
+    )
+
+
+def format_clock_line(clock: dict[str, Any]) -> str:
+    elapsed = fmt_dur(clock["run_elapsed_s"])
+    since = fmt_dur(clock["since_last_merge_s"])
+    merge_note = f"last {clock['last_merge_at']}" if clock["last_merge_at"] else "no merges"
+    stall_note = (
+        f"STALLED (limit {fmt_dur(clock['stall_limit_s'])})"
+        if clock["stalled"]
+        else f"stall_left {fmt_dur(clock['stall_remaining_s'])}"
+    )
+    parts = [f"elapsed {elapsed}", f"since_merge {since} ({merge_note})", stall_note]
+    if "waited_s" in clock:
+        parts.append(f"waited {fmt_dur(clock['waited_s'])}")
+    return "clock: " + "; ".join(parts)
 
 
 def run_prefix(a):
@@ -362,6 +972,13 @@ def register(st, repo, cwd, p, prefix, proof):
                 e["ownership"] = proof
                 if e.get("status") == "merged" and not p.get("merged_at"):
                     e["status"] = p["state"]
+            if (
+                st.owns(e)
+                and e.get("status") == "merged"
+                and not e.get("mergedAt")
+                and (merged_at := normalize_ts(p.get("merged_at")))
+            ):
+                e["mergedAt"] = merged_at
             return
     branch = p["head"]["ref"]
     lane = (branch[len(prefix) :].lstrip("/") or branch) if on_run(branch, prefix) else branch
@@ -388,7 +1005,9 @@ def register(st, repo, cwd, p, prefix, proof):
         "ownership": proof,
     }
     if status == "merged":
-        e.update(merged_seen=iso(now()), merge_commit=p.get("merge_commit_sha"))
+        seen = iso(now())
+        merged_at = normalize_ts(p.get("merged_at")) or seen
+        e.update(merged_seen=seen, mergedAt=merged_at, merge_commit=p.get("merge_commit_sha"))
     st.data["prs"][lane] = e
 
 
@@ -443,6 +1062,8 @@ def ask(e, reviewer, head, notes):
     m = re.search(r"#issuecomment-(\d+)", out)
     rec.update(via="comment", comment_id=int(m.group(1)) if m else None, outcome="requested")
     e["asks"].append(rec)
+    if e.get("pending_review") == head:
+        e.pop("pending_review")
     notes.append(f"asked {reviewer} for {head[:10]}: {rec['outcome']}")
     return rec
 
@@ -511,7 +1132,9 @@ def codex_read(e, head):
     return codex_verdict_from(e, head, comments, reviews)
 
 
-def threads(e):
+def thread_observation(e):
+    """Reuse the thread read to bracket the checks with PR heads, without another API call."""
+    head, stable = None, True
     owner, name = e["repo"].split("/", 1)
     out, after = [], None
     while True:
@@ -527,13 +1150,22 @@ def threads(e):
             "-F",
             f"pr={e['pr']}",
         ]
-        page = gh_one(*args, *(["-f", f"after={after}"] if after else []))["data"]["repository"][
+        pull = gh_one(*args, *(["-f", f"after={after}"] if after else []))["data"]["repository"][
             "pullRequest"
-        ]["reviewThreads"]
+        ]
+        current = pull.get("headRefOid")
+        if after is not None and current != head:
+            stable = False
+        head = current
+        page = pull["reviewThreads"]
         out += page["nodes"]
         if not page["pageInfo"]["hasNextPage"]:
-            return out
+            return out, head, stable
         after = page["pageInfo"]["endCursor"]
+
+
+def threads(e):
+    return thread_observation(e)[0]
 
 
 def thread_body(t):
@@ -557,7 +1189,7 @@ def read_checks(e):
             "-R",
             e["repo"],
             "--json",
-            "name,state,bucket,completedAt",
+            "name,state,bucket,completedAt,link",
         ],
         check=False,
     )
@@ -583,8 +1215,9 @@ def check_buckets(cs):
 
 
 def view(e, with_body=False):
-    fields = "state,isDraft,headRefOid,baseRefName,autoMergeRequest,mergeCommit,url" + (
-        ",body" if with_body else ""
+    fields = (
+        "state,isDraft,headRefOid,headRefName,isCrossRepository,baseRefName,baseRefOid,changedFiles,additions,deletions,autoMergeRequest,mergeCommit,mergedAt,mergeStateStatus,createdAt,url"
+        + (",body,title" if with_body else "")
     )
     return gh_one("pr", "view", str(e["pr"]), "-R", e["repo"], "--json", fields)
 
@@ -648,7 +1281,7 @@ def claim_event_time(event):
     return when(at)
 
 
-def current_claim(endpoint, status, audit):
+def current_claim(endpoint, status, audit, *, closed=False):
     """Match the exact unedited audit to the current assignment, not just to the label name."""
     try:
         audit_at = claim_event_time(audit)
@@ -664,6 +1297,9 @@ def current_claim(endpoint, status, audit):
             kind = event["event"]
             if not isinstance(kind, str):
                 return False
+            if kind == "closed" and closed and saw_audit:
+                closed = False
+                continue
             if kind in ("closed", "reopened") or (
                 kind in ("labeled", "unlabeled") and event["label"]["name"].casefold() == status
             ):
@@ -693,7 +1329,7 @@ def current_claim(endpoint, status, audit):
             if last_time is not None and at < last_time:
                 return False
             last_time = at
-        return saw_audit
+        return saw_audit and not closed
     except Fail, ValueError, KeyError, TypeError, AttributeError:
         return False
 
@@ -736,21 +1372,12 @@ def claim_holder(path):
     return f"{repo}:{name}"
 
 
-# Keep the public session format and harness selection in step with run-check.
+# Keep the public session history format in step with run-check.
 SESSION_UID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
 def public_session_uid():
-    value = os.environ.get("LOOP_PI_SESSION_ID")
-    if (
-        value is None
-        and os.environ.get("AGENT_HARNESS") in (None, "claude", "claude-code")
-        and not any(key in os.environ for key in ("LOOP_PI_RUN_DIR", "PI_SESSION_ID"))
-    ):
-        value = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if not value or not SESSION_UID.fullmatch(value):
-        raise Fail("public issues require a canonical harness session UUID")
-    return value
+    return run_check().public_session_uid()
 
 
 def public_session_history(state):
@@ -792,7 +1419,68 @@ def claim_visibility(repo, expected=None):
     return visibility
 
 
-def apply_claims(a, st, refs, target, lane="-"):
+@contextmanager
+def claim_operation(snapshot, ident):
+    # A publish may have started long before a concurrent queue operation completed.
+    # Re-read the receipt after taking the lock. Persist even a partial audit before release.
+    run_dir = os.path.dirname(snapshot.path)
+    with operation_lock(run_dir, "issue", ident.casefold()), DriveState(run_dir) as st:
+        try:
+            yield st
+        finally:
+            if st.data != st.before:
+                st.save()
+
+
+def refill_status(issue, label):
+    if issue["state"] != "open" or "pull_request" in issue:
+        return None
+    names = {item["name"] for item in issue["labels"]}
+    if label and label not in names:
+        return None
+    status = names & ISSUE_STATUSES
+    return next(iter(status)) if status in ({"ready"}, {"in-progress"}) else None
+
+
+def cmd_next(a, st):
+    """The harness supplies the current builders and other live lanes, including unpublished work."""
+    if a.ceiling < 0:
+        raise Fail("--ceiling must be non-negative", "usage")
+    free = max(0, a.ceiling - len(a.building))
+    closed = (Path(a.run) / "CLOSEOUT.md").exists()
+    result = {"free": free, "candidates": [], "dispatch": [], "closeout": closed}
+    if closed or not free:
+        return result, []
+
+    def ref(value):
+        repo, number = issue_ref(value, a.repo)
+        return repo.casefold(), number
+
+    live = {ref(value) for value in a.building + a.live if value != "-"}
+    repo = a.repo.casefold()
+    if a.dispatch:
+        candidate = ref(a.dispatch)
+        if candidate[0] != repo:
+            raise Fail("--dispatch must name an issue in --repo", "usage")
+        if candidate in live:
+            return result, []
+        claims, needs = apply_claims(a, st, [candidate], "in-progress", refill=True)
+        result["dispatch"] = [row["issue"] for row in claims]
+        return result, needs
+
+    # GitHub's labels filter is an intersection. Read all open pages once and take the union here.
+    for issue in gh_items(
+        f"repos/{repo}/issues?state=open&per_page=100", "--hostname", "github.com"
+    ):
+        status = refill_status(issue, a.label)
+        if status and (repo, issue["number"]) not in live:
+            result["candidates"].append(
+                {"issue": f"{repo}#{issue['number']}", "title": issue["title"], "status": status}
+            )
+    return result, []
+
+
+def apply_claims(a, st, refs, target, lane="-", *, refill=False):
     if not refs:
         return [], []
     try:
@@ -801,84 +1489,92 @@ def apply_claims(a, st, refs, target, lane="-"):
         return [], [{"lane": lane, "pr": 0, "what": f"no issue claims changed: {err}"}]
     result, needs = [], []
     for repo, number in dict.fromkeys((repo.casefold(), number) for repo, number in refs):
-        ident, endpoint = f"{repo}#{number}", f"repos/{repo}/issues/{number}"
+        ident = f"{repo}#{number}"
         try:
-            visibility = claim_visibility(repo)
-            public = visibility == "public"
-            holder = public_session_uid() if public else qualified
-            prior = public_session_history(st.data) if public else []
-            issue = gh_one("api", endpoint, "--hostname", "github.com")
-            labels = {label["name"] for label in issue["labels"]} & ISSUE_STATUSES
-            if issue.get("pull_request") is not None or issue["state"] != "open":
-                raise Fail("not an open issue")
-            if not labels & CLAIMED and labels != {"ready"}:
-                raise Fail(f"not ready: {', '.join(sorted(labels)) or 'no status label'}")
-            who, status, at, audit = latest_claim(
-                gh_items(endpoint + "/comments?per_page=100", "--hostname", "github.com")
-            )
-            shown_owner = who if who and not public else "an unknown owner"
-            if labels & CLAIMED:
-                if (who != holder and who not in prior) or labels != {status}:
-                    raise Fail(f"claim held by {shown_owner} ({status})")
-                if not current_claim(endpoint, status, audit):
-                    raise Fail("cannot verify the current claim against the issue timeline")
-                if (target == "queued" and status == "in-progress") or status == target:
-                    claim_visibility(repo, visibility)
-                    if public and who == holder:
-                        remember_public_session(st, prior, holder)
-                    st.data.setdefault("claims", {})[ident] = {
-                        "repo": repo,
-                        "number": number,
-                        "status": status,
-                        "at": at,
-                    }
-                    result.append({"issue": ident, "action": f"already {status}"})
-                    continue
-            elif status == target:
-                # If the comment write failed, setting this label would make the old audit look current.
-                raise Fail(
-                    f"prior {target} claim by {shown_owner} has no matching label; verify it before claiming"
-                )
-            destination = f"github.com/{repo}"
-            if public:
-                remember_public_session(st, prior, holder)
-            claim_visibility(repo, visibility)
-            run(
-                ["gh", "issue", "edit", str(number), "-R", destination, "--add-label", target]
-                + (["--remove-label", ",".join(sorted(labels))] if labels else [])
-            )
-            at = iso(now())
-            try:
-                claim_visibility(repo, visibility)
-                run(
-                    [
-                        "gh",
-                        "issue",
-                        "comment",
-                        str(number),
-                        "-R",
-                        destination,
-                        "--body",
-                        f"Claim: {target} by {holder} at {at}",
-                    ]
-                )
-            except (Fail, UnicodeError) as err:
-                st.data.get("claims", {}).pop(ident, None)
-                raise Fail(
-                    f"partial claim: label set to {target}, but the audit comment failed; "
-                    f"no ownership recorded, verify the issue before retrying ({err})"
-                ) from err
-            st.data.setdefault("claims", {})[ident] = {
-                "repo": repo,
-                "number": number,
-                "status": target,
-                "at": at,
-            }
-            st.save()
-            result.append({"issue": ident, "action": target})
+            with claim_operation(st, ident) as current:
+                action = apply_claim(a, current, repo, number, target, qualified, refill=refill)
+            if action is not None:
+                result.append({"issue": ident, "action": action})
         except Fail as err:
             needs.append({"lane": lane, "pr": 0, "what": f"{ident}: {err}"})
     return result, needs
+
+
+def apply_claim(a, st, repo, number, target, qualified, *, refill=False):
+    ident, endpoint = f"{repo}#{number}", f"repos/{repo}/issues/{number}"
+    visibility = claim_visibility(repo)
+    public = visibility == "public"
+    holder = public_session_uid() if public else qualified
+    prior = public_session_history(st.data) if public else []
+    issue = gh_one("api", endpoint, "--hostname", "github.com")
+    if refill and not refill_status(issue, a.label):
+        return None  # The issue changed between discovery and dispatch.
+    labels = {label["name"] for label in issue["labels"]} & ISSUE_STATUSES
+    if issue.get("pull_request") is not None or issue["state"] != "open":
+        raise Fail("not an open issue")
+    if not labels & CLAIMED and labels != {"ready"}:
+        raise Fail(f"not ready: {', '.join(sorted(labels)) or 'no status label'}")
+    who, status, at, audit = latest_claim(
+        gh_items(endpoint + "/comments?per_page=100", "--hostname", "github.com")
+    )
+    shown_owner = who if who and not public else "an unknown owner"
+    if labels & CLAIMED:
+        if (who != holder and who not in prior) or labels != {status}:
+            raise Fail(f"claim held by {shown_owner} ({status})")
+        if not current_claim(endpoint, status, audit):
+            raise Fail("cannot verify the current claim against the issue timeline")
+        if (target == "queued" and status == "in-progress") or status == target:
+            claim_visibility(repo, visibility)
+            if public and who == holder:
+                remember_public_session(st, prior, holder)
+            st.data.setdefault("claims", {})[ident] = {
+                "repo": repo,
+                "number": number,
+                "status": status,
+                "at": at,
+            }
+            return f"already {status}"
+    elif status == target:
+        # If the comment write failed, setting this label would make the old audit look current.
+        raise Fail(
+            f"prior {target} claim by {shown_owner} has no matching label; verify it before claiming"
+        )
+    destination = f"github.com/{repo}"
+    if public:
+        remember_public_session(st, prior, holder)
+    claim_visibility(repo, visibility)
+    run(
+        ["gh", "issue", "edit", str(number), "-R", destination, "--add-label", target]
+        + (["--remove-label", ",".join(sorted(labels))] if labels else [])
+    )
+    at = iso(now())
+    try:
+        claim_visibility(repo, visibility)
+        run(
+            [
+                "gh",
+                "issue",
+                "comment",
+                str(number),
+                "-R",
+                destination,
+                "--body",
+                f"Claim: {target} by {holder} at {at}",
+            ]
+        )
+    except (Fail, UnicodeError) as err:
+        st.data.get("claims", {}).pop(ident, None)
+        raise Fail(
+            f"partial claim: label set to {target}, but the audit comment failed; "
+            f"no ownership recorded, verify the issue before retrying ({err})"
+        ) from err
+    st.data.setdefault("claims", {})[ident] = {
+        "repo": repo,
+        "number": number,
+        "status": target,
+        "at": at,
+    }
+    return target
 
 
 def cmd_queue(a, st):
@@ -978,9 +1674,500 @@ def disable_auto(e, notes):
     notes.append("auto-merge disabled")
 
 
-def cmd_open(a, st):
+def ac_evidence_workflows(wt: str) -> tuple[bool, bool, bool, str | None]:
+    """(calls ac-evidence, enforces all PRs, accepts standalone Refs, oldest enforcing pin)."""
+    calls = enforce = False
+    oldest_ver: tuple[int, int, int] | None = None
+    folder = os.path.join(wt, ".github", "workflows")
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return False, False, True, None
+    for name in names:
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            st_info = os.stat(path)
+            if (
+                not stat.S_ISREG(st_info.st_mode)
+                or st_info.st_size > AC_EVIDENCE_MAX_WORKFLOW_BYTES
+            ):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        file_active = False
+        file_enforces = bool(AC_EVIDENCE_ENFORCE_ALL.search(text))
+        for match in AC_EVIDENCE_USES.finditer(text):
+            kind = match.group(1).lower()
+            if kind == "pr-metadata" and not AC_EVIDENCE_CHECK_ACCEPTANCE.search(text):
+                continue
+            file_active = True
+            if not file_enforces:
+                continue
+            ver: tuple[int, int, int] | None = None
+            if match.group(3) is not None:
+                ver = (int(match.group(3)), int(match.group(4)), int(match.group(5)))
+            elif match.group(2) is not None:
+                tag = AC_EVIDENCE_SEMVER_TAG.match(match.group(2))
+                if tag is not None:
+                    ver = (int(tag.group(1)), int(tag.group(2)), int(tag.group(3)))
+            if ver is not None:
+                oldest_ver = ver if oldest_ver is None else min(oldest_ver, ver)
+        if file_active:
+            calls = True
+            enforce = enforce or file_enforces
+    accepts_refs = oldest_ver is None or oldest_ver >= AC_EVIDENCE_REFS_MIN_VERSION
+    oldest_pin = f"{oldest_ver[0]}.{oldest_ver[1]}.{oldest_ver[2]}" if oldest_ver else None
+    return calls, enforce, accepts_refs, oldest_pin
+
+
+def branch_touches_workflows(wt: str, base: str) -> bool:
+    """True when the branch diff against base touches .github/workflows/ or .github/actions/."""
+    for cand in (f"origin/{base}", base):
+        ok = run(
+            ["git", "-C", wt, "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"], check=False
+        )
+        if ok.returncode == 0:
+            diff = run(
+                ["git", "-C", wt, "diff", "--name-only", "--no-renames", "-z", f"{cand}...HEAD"],
+                check=False,
+            )
+            if diff.returncode == 0 and diff.stdout:
+                return any(
+                    path.startswith(AC_EVIDENCE_WORKFLOW_DIRS)
+                    for path in diff.stdout.split("\0")
+                    if path
+                )
+            return False
+    return False
+
+
+def has_valid_review_line(clean_body: str) -> bool:
+    for match in AC_EVIDENCE_REVIEW_LINE.finditer(clean_body):
+        value = match.group(1)
+        if not value:
+            continue
+        none = re.match(r"^none\b(.*)$", value, re.IGNORECASE | re.ASCII)
+        if none:
+            reason = re.match(r"^(?:[ \t]*[,:\-][ \t]*|[ \t]*\([ \t]*)(.+)$", none.group(1))
+            if not reason:
+                continue
+            detail = reason.group(1).removesuffix(")").strip()
+            if not re.search(r"\w", detail) or re.fullmatch(r"<[^<>]+>", detail):
+                continue
+            return True
+        if re.match(r"^(?:tbd|todo|pending)\b", value, re.IGNORECASE | re.ASCII):
+            continue
+        if re.match(r"^@?[A-Za-z0-9]", value, re.ASCII):
+            return True
+    return False
+
+
+def validate_pr_body(body_text: str, wt: str, base: str) -> None:
+    """Refuse before push/open when the worktree's hosted ac-evidence check would fail body_text."""
+    calls, enforce_all, accepts_refs, oldest_pin = ac_evidence_workflows(wt)
+    if not calls:
+        return
+    clean = re.sub(r"<!--[\s\S]*?-->", "", body_text.replace("\r\n", "\n").replace("\r", "\n"))
+    closes = bool(AC_EVIDENCE_CLOSING.search(clean))
+    if not closes and not enforce_all:
+        return
+    if closes:
+        if branch_touches_workflows(wt, base):
+            guidance = (
+                'use "Refs #N" or "Task: none, <reason>"'
+                if accepts_refs
+                else 'use "Task: none, <reason>" (with "Refs #N")'
+            )
+            raise Fail(
+                "PR body uses a closing keyword (Closes/Fixes/Resolves) while touching "
+                f".github/workflows/ or .github/actions/; {guidance} and close the issue after merge",
+                "invalid-input",
+            )
+        if not (AC_EVIDENCE_LINE.search(clean) or AC_EVIDENCE_HEADING.search(clean)):
+            raise Fail(
+                'PR body closes an issue but has no "Evidence: <command and result>" line and no '
+                '"Acceptance evidence" heading',
+                "invalid-input",
+            )
+    else:
+        has_task_none = bool(AC_EVIDENCE_TASK_NONE.search(clean))
+        has_refs = bool(AC_EVIDENCE_REFS_LINE.search(clean))
+        if not has_task_none and not (accepts_refs and has_refs):
+            if has_refs and oldest_pin:
+                raise Fail(
+                    'PR body uses Refs #N without "Task: none, <reason>", and this repository pins '
+                    f'ac-evidence at v{oldest_pin} (before v1.49.0); add "Task: none, <reason>"',
+                    "invalid-input",
+                )
+            need = (
+                '"Refs #N" or "Task: none, <reason>"' if accepts_refs else '"Task: none, <reason>"'
+            )
+            raise Fail(
+                f"PR body closes no issue and this repository enforces all PRs; add {need}",
+                "invalid-input",
+            )
+    if not has_valid_review_line(clean):
+        raise Fail(
+            'PR body needs a valid "Review: <who>" or "Review: none, <why>" line on a line of its own',
+            "invalid-input",
+        )
+
+
+def opening_origins(wt, base, head, values):
+    """Only explicit lane commits can supplement the opening tip. Never guess from branch names."""
+    origins = {}
+    if len(values) > 32:
+        raise Fail("at most 32 --origin values per PR", "invalid-input")
+    for value in values:
+        if not re.fullmatch(r"[0-9a-f]{40}(?:=[0-9a-f]{64})?", value):
+            raise Fail("--origin needs a full commit SHA and optional =SHA256", "invalid-input")
+        sha, _, digest = value.partition("=")
+        if sha in origins:
+            raise Fail("duplicate --origin commit", "invalid-input")
+        if sha != head:
+            git = ["git", "-C", wt]
+            ancestor = [*git, "merge-base", "--is-ancestor", sha]
+            valid = not run([*ancestor, head], check=False).returncode
+            if not valid or run([*git, "cat-file", "-t", sha]).stdout.strip() != "commit":
+                raise Fail("--origin must name a commit on the opening branch", "invalid-input")
+            for ref in (f"refs/remotes/origin/{base}", f"refs/heads/{base}"):
+                included = run([*ancestor, ref], check=False)
+                if included.returncode in (0, 1):
+                    break
+            if included.returncode != 1:
+                raise Fail("--origin must be outside the local PR base", "invalid-input")
+        origins[sha] = digest or None
+    return origins
+
+
+def ledger(run_dir, name, **fields):
+    _append_jsonl_line(
+        os.path.join(run_dir, name + ".jsonl"),
+        (json.dumps({"at": iso(now()), **fields}) + "\n").encode(),
+    )
+
+
+def cmd_launch(a, st):
+    """Check the target branch and the actual tracker before assigning any issues."""
+    tracker = a.tracker_repo or a.repo
+    if not re.fullmatch(REPO, tracker):
+        raise Fail("expected a tracker OWNER/REPO", "invalid-input")
+    info = gh_one("repo", "view", a.repo, "--json", "defaultBranchRef")
+    branch = gh_one("api", f"repos/{a.repo}/branches/main")
+    if info["defaultBranchRef"]["name"] != "main" or branch["name"] != "main":
+        raise Fail("expected main as the default branch", "invalid-branch")
+    labels = {item["name"] for item in gh_items(f"repos/{tracker}/labels?per_page=100")}
+    missing = ISSUE_STATUSES - labels
+    if missing:
+        raise Fail(f"{tracker} is missing labels: {', '.join(sorted(missing))}", "not-ready")
+    return {
+        "repo": a.repo,
+        "head": branch["commit"]["sha"],
+        "action": f"main present, {tracker} labels ready",
+    }, []
+
+
+def privacy_sweep(wt, base, head, message):
+    """Use the vended scanner and policy from main, even when this PR changes them."""
+    git = ["git", "-C", wt]
+    names = run([*git, "ls-tree", "--name-only", f"{base}:.github/privacy"], check=False)
+    if names.returncode:
+        if run([*git, "ls-tree", base, ".github/privacy"]).stdout:
+            raise Fail("cannot read privacy policy on main")
+        return False
+    files = set(names.stdout.splitlines())
+    if "sweep" not in files:
+        return False
+    with tempfile.TemporaryDirectory() as folder:
+        scanner = [sys.executable, "-I", os.path.join(folder, "sweep"), "--no-repo-files"]
+        for name in ("sweep", "identifier-patterns.txt", "patterns.txt", "allow.txt", "exempt.txt"):
+            if name not in files:
+                continue
+            local = Path(folder) / name
+            local.write_text(run([*git, "show", f"{base}:.github/privacy/{name}"]).stdout)
+            if name in ("patterns.txt", "allow.txt", "exempt.txt"):
+                scanner.extend(["--" + local.stem, str(local)])
+        run([*scanner, "--base", base, "--head", head], cwd=wt)
+        text = Path(folder) / "description.md"
+        text.write_text(
+            message + "\n" + run([*git, "log", "--format=%B", f"{base}..{head}"]).stdout
+        )
+        run([*scanner, "--files", str(text)], cwd=wt)
+    return True
+
+
+def publication_body(a, wt, head):
+    if a.body:
+        if any((a.title, a.closes, a.refs, a.task, a.evidence)):
+            raise Fail("choose a body file or title and issue fields", "invalid-input")
+        lines = Path(a.body).read_text().splitlines()
+    else:
+        lines = [a.title or "", "", "## Issue"]
+        for keyword, issue in (("Closes", a.closes), ("Refs", a.refs)):
+            if issue:
+                if not ISSUE_REF.fullmatch(issue):
+                    raise Fail(f"{keyword} needs an issue reference such as #24", "invalid-input")
+                lines.append(f"{keyword} {issue}")
+        if a.task:
+            lines.append("Task: none, " + a.task)
+        if a.evidence:
+            lines.append("Evidence: " + a.evidence)
+    title = re.sub(r"^#+\s*", "", lines[0]).strip() if lines else ""
+    if (
+        not re.fullmatch(r"[a-z][a-z0-9-]*(?:\([^()\r\n]+\))?!?: \S.*", title)
+        or not title.isprintable()
+        or AC_EVIDENCE_CLOSING.search(title)
+    ):
+        raise Fail(
+            "use a Conventional Commit title without issue-closing keywords", "invalid-input"
+        )
+    if not re.fullmatch(
+        r"Review: (?:codex|none, \S.*)", a.review, re.IGNORECASE
+    ) or not has_valid_review_line(a.review):
+        raise Fail("expected Review: codex or Review: none, <reason>", "invalid-input")
+    if a.returned_at and normalize_ts(a.returned_at) is None:
+        raise Fail("expected an ISO timestamp for --returned-at", "invalid-input")
+    rc = run_check()
+    guards = rc.globs(rc.loop_keys(wt).get("guarded-paths"))
+    git = ["git", "-C", wt]
+    base = run([*git, "rev-parse", "refs/remotes/origin/main"]).stdout.strip()
+    paths = run(
+        [*git, "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}"]
+    ).stdout.split("\0")
+    if a.reviewer or any(rc.guarded(path, guards) for path in paths if path):
+        a.review = "Review: codex"
+    body = re.sub(r"<!--.*?(?:-->|\Z)", "", "\n".join(lines[1:]), flags=re.DOTALL)
+    if AC_EVIDENCE_CLOSING.search(body):
+        if not AC_EVIDENCE_LINE.search(body) and not AC_EVIDENCE_HEADING.search(body):
+            raise Fail("closing a task needs Evidence: command and result", "invalid-input")
+        if any(path.startswith(AC_EVIDENCE_WORKFLOW_DIRS) for path in paths):
+            raise Fail("workflow changes require Refs or Task: none", "invalid-input")
+    elif AC_EVIDENCE_REFS_LINE.search(body):
+        if not AC_EVIDENCE_TASK_NONE.search(body) and not ac_evidence_workflows(wt)[2]:
+            lines.append("Task: none, partial work on the referenced issue")
+    elif not AC_EVIDENCE_TASK_NONE.search(body):
+        raise Fail("missing Closes, Refs or Task: none, <reason>", "invalid-input")
+    return lines, base
+
+
+def cmd_compose(a, st):
+    wt = os.path.abspath(a.worktree)
+    git = ["git", "-C", wt]
+    branch = run([*git, "branch", "--show-current"]).stdout.strip()
+    if (
+        not branch
+        or branch == "main"
+        or run([*git, "status", "--porcelain"]).stdout
+        or a.lane in st.data["prs"]
+    ):
+        raise Fail("compose needs a clean, unused lane branch", "invalid-branch")
+    if st.data.get("owners", {}).get(a.lane, {}).get("owner") == "coordinator":
+        raise Fail("coordinator owns this lane", "not-owner")
+    if not 1 <= len(a.commit) <= 32 or not all(
+        re.fullmatch(r"[0-9a-f]{40}", sha) for sha in a.commit
+    ):
+        raise Fail("supply 1 to 32 full commit SHAs", "invalid-input")
+    mapping = []
+    for old in a.commit:
+        run([*git, "cherry-pick", old])
+        new = run([*git, "rev-parse", "HEAD"]).stdout.strip()
+        mapping.append({"old": old, "new": new})
+        ledger(a.run, "carry-log", lane=a.lane, action="compose", old=old, new=new)
+        a.origin.append(new)
+    result, needs = cmd_open(a, st)
+    result["commits"] = mapping
+    return result, needs
+
+
+def cmd_finish(a, st):
+    repo, number = issue_ref(a.issue, a.repo)
+    ident = f"{repo.casefold()}#{number}"
+    with claim_operation(st, ident) as current:
+        return finish_claim(a, current, repo, number, ident)
+
+
+def finish_claim(a, st, repo, number, ident):
+    """Prove the same live claim as queue and open before posting evidence."""
+    endpoint = f"repos/{repo}/issues/{number}"
+    if not a.evidence.strip():
+        raise Fail("provide evidence and any gaps", "invalid-input")
+    visibility = claim_visibility(repo)
+    holders = (
+        {public_session_uid(), *public_session_history(st.data)}
+        if visibility == "public"
+        else {claim_holder(a.run)}
+    )
+    current = gh_one("api", endpoint, "--hostname", "github.com")
+    labels = {item["name"] for item in current["labels"]} & ISSUE_STATUSES
+    closed = current["state"] == "closed" and a.verb == "done"
+    if "pull_request" in current or (not closed and current["state"] != "open"):
+        raise Fail("expected an issue with a current claim", "not-ready")
+    who, status, _, audit = latest_claim(
+        gh_items(endpoint + "/comments?per_page=100", "--hostname", "github.com")
+    )
+    if (
+        who not in holders
+        or status not in CLAIMED
+        or labels != {status}
+        or not current_claim(endpoint, status, audit, closed=closed)
+    ):
+        raise Fail("cannot verify this run owns the current claim", "not-owner")
+    destination = [str(number), "-R", f"github.com/{repo}"]
+    claim_visibility(repo, visibility)
+    if a.verb == "release":
+        run(["gh", "issue", "edit", *destination, "--remove-label", status, "--add-label", a.to])
+        st.data.get("claims", {}).pop(ident, None)
+        claim_visibility(repo, visibility)
+        body = f"Released: {a.to} by {who} at {iso(now())}: {a.evidence.strip()}"
+        action = a.to
+    else:
+        body = "Evidence: " + a.evidence.strip()
+        action = "closed"
+    run(["gh", "issue", "comment", *destination, "--body", body])
+    if a.verb == "done":
+        if not closed:
+            claim_visibility(repo, visibility)
+            run(["gh", "issue", "close", *destination])
+        st.data.get("claims", {}).pop(ident, None)
+    ledger(a.run, "closed", repo=repo, issue=number, action=action, reason=a.evidence)
+    return {"issue": ident, "action": action}, []
+
+
+def cmd_clean(a, st, *, automatic=False):
+    e = st.lane(a.lane)
+    v = view(e, with_body=automatic)
+    if automatic and (
+        not marked(v.get("body"), st.owner_id)
+        or not (v.get("title") or "").lower().startswith("[never merge]")
+        or v.get("url") != e["url"]
+    ):
+        raise Fail(f"kept #{e['pr']}: scratch title or owner changed", "not-owner")
+    if automatic and v["state"] == "CLOSED":
+        e.update(status="closed")
+        return {"lane": a.lane, "pr": e["pr"], "head": e["head"], "action": "closed"}, []
+    if not v.get("isDraft") or not (e.get("comparator") or e["branch"].endswith("-never-merge")):
+        raise Fail("only a marked comparator draft can be closed", "invalid-input")
+    if (
+        v["state"] != "OPEN"
+        or v["headRefOid"] != e["head"]
+        or v["headRefName"] != e["branch"]
+        or v.get("isCrossRepository")
+    ):
+        raise Fail("expected the recorded open comparator head", "head-mismatch")
+    if not a.evidence.strip():
+        raise Fail("give the job and observed failure", "invalid-input")
+    run(
+        ["gh", "pr", "close", str(e["pr"]), "-R", e["repo"], "--comment", "Evidence: " + a.evidence]
+    )
+    e.update(status="closed", close_reason=a.evidence)
+    ledger(a.run, "closed", repo=e["repo"], pr=e["pr"], lane=a.lane, reason=a.evidence)
+    return {"lane": a.lane, "pr": e["pr"], "head": e["head"], "action": "closed"}, []
+
+
+def tidy_landing(st, e, notes):
+    """The caller holds the landed lane lock. Take each comparator's lock before closing it."""
+    run_dir = os.path.dirname(st.path)
+    rc = run_check()
+    for name, other in st.data["prs"].items():
+        if (
+            other.get("status") != "open"
+            or not st.owns(other)
+            or other["repo"].casefold() != e["repo"].casefold()
+            or rc.scratch_parent(other["branch"]) != e["branch"]
+        ):
+            continue
+        with lane_operation(run_dir, name), State(run_dir, lock=False) as live:
+            if live.data["prs"].get(name) != st.before["prs"].get(name):
+                raise Fail(f"ledger changed for {name} during cleanup", "lane-conflict")
+            args = argparse.Namespace(
+                run=run_dir, lane=name, evidence=f"Change landed in {e['url']} at {e['head']}"
+            )
+            cmd_clean(args, st, automatic=True)
+            st.save()
+            notes.append(f"closed scratch pull request #{other['pr']}")
+    wt = os.path.realpath(e["worktree"]) if e.get("worktree") else ""
+    if not wt or not os.path.isdir(wt):
+        return
+    if wt not in rc.run_worktrees(None, [wt], Path(run_dir).name):
+        notes.append(f"kept {wt}: not a linked worktree of this run")
+        return
+    refs, trees, errors = rc.retained_evidence(run_dir)
+    if errors:
+        raise Fail("; ".join(errors), "retention-invalid")
+    if rc.reap_worktrees(
+        [wt],
+        refs,
+        trees,
+        lambda pr: pr.get("url") == e["url"],
+        notes,
+        True,
+        landed=e,
+    ):
+        rc.remove_drain_files(run_dir, e, notes)
+
+
+def cmd_compact(a, st):
+    rows = []
+    needs = []
+    for lane, e in sorted(st.data["prs"].items()):
+        if e.get("status") != "open" or not st.owns(e):
+            continue
+        try:
+            line = sweep_one(e, None, lambda _: None, mutate=False)
+            if line["state"] != "OPEN":
+                continue
+            rows.append(
+                {
+                    "lane": lane,
+                    "repo": e["repo"],
+                    "pr": e["pr"],
+                    "head": line["head"],
+                    "state": "DRAFT" if line.get("action") == "draft" else line["state"],
+                    "checks": e.get("delivery", {}).get("checks") or "unknown",
+                    "review": (line.get("reviews") or {}).get("codex")
+                    or ("pending" if e["reviewers"] else "none"),
+                    "armed": e.get("auto_merge_live", False),
+                }
+            )
+        except Fail as err:
+            needs.append({"lane": lane, "pr": e["pr"], "what": str(err)})
+    return rows, needs
+
+
+def refresh_main(wt):
+    # Pin one fetch for the merge tree and all scanner inputs, even during another lane's fetch.
+    git = ["git", "-C", wt]
+    run([*git, "fetch", "-q", "origin", "refs/heads/main:refs/remotes/origin/main"])
+    return run([*git, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]).stdout.strip()
+
+
+def sync_base(wt, old, base):
+    git = ["git", "-C", wt]
+    if run([*git, "status", "--porcelain"]).stdout:
+        raise Fail("sync-pr needs a clean worktree", "not-ready")
+    if run([*git, "merge-base", "--is-ancestor", base, old], check=False).returncode == 0:
+        return old
+    expected = run([*git, "merge-tree", "--write-tree", old, base]).stdout.strip()
+    run([*git, "merge", "--no-edit", "--no-ff", base])
+    head, tree, parents = run(
+        [*git, "show", "-s", "--format=%H%n%T%n%P", "HEAD"]
+    ).stdout.splitlines()
+    if tree != expected or parents != f"{old} {base}":
+        raise Fail(
+            "sync-pr differs from the exact merge tree or parents; not pushed", "head-mismatch"
+        )
+    return head
+
+
+def cmd_open(a, st, *, return_head=None):
     wt = os.path.abspath(a.worktree)
     head = run(["git", "-C", wt, "rev-parse", "HEAD"]).stdout.strip()
+    if return_head is not None and head != return_head:
+        raise Fail(f"lane returned {return_head}, checkout is at {head}", "head-mismatch")
     branch = run(["git", "-C", wt, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
     info = gh_one("repo", "view", "--json", "nameWithOwner,defaultBranchRef", cwd=wt)
     base = a.base or info["defaultBranchRef"]["name"]
@@ -995,11 +2182,16 @@ def cmd_open(a, st):
     owns_entry = e and st.owns(e)
     if owns_entry and e["head"] != head:
         raise Fail(
-            f"lane {a.lane} records head {e['head']}, the worktree is at {head}: use repair-start and repair-pushed",
+            f"lane {a.lane} records head {e['head']}, the worktree is at {head}: use repair (or repair-pushed)",
             "head-mismatch",
         )
-    with open(a.body) as f:
-        lines = f.read().splitlines()
+    publishing = a.verb in ("publish", "compose")
+    if publishing:
+        if base != "main" or info["defaultBranchRef"]["name"] != "main":
+            raise Fail("publish requires base main", "invalid-branch")
+        lines, main = publication_body(a, wt, head)
+    else:
+        lines = Path(a.body).read_text().splitlines()
     title = re.sub(r"^#+\s*", "", lines[0]).strip() if lines else ""
     if not title:
         raise Fail("the PR body file must start with a title", "invalid-input")
@@ -1065,20 +2257,45 @@ def cmd_open(a, st):
         for other, entry in st.data["prs"].items()
     ):
         raise Fail("this pull request is already recorded in another lane", "lane-conflict")
-    if not st.owner_id:
-        st.data["run_id"] = uuid.uuid4().hex
-        st.save()  # recover a created PR with its marker if interrupted before the PR number is recorded
-    run(["git", "-C", wt, "push", "-q", "-u", "origin", branch])
-    if owned:
-        num, url = owned[0]["number"], owned[0]["url"]
-    else:
+    rendered_body = None
+    if not owned:
         body = [
             l for l in lines[1:] if not l.strip().startswith(("Review:", "<!-- run-drive-owner:"))
         ]
         at = next((i for i, l in enumerate(body) if "Generated with" in l), len(body))
         body[at:at] = [a.review, ""] if at < len(body) else ["", a.review]
+        rendered_body = "\n".join(body).strip()
+        if not getattr(a, "draft", False):
+            validate_pr_body(rendered_body, wt, base)
+    origins = opening_origins(wt, base, head, a.origin)
+    prior = e.get("origins") if owns_entry and owned and e["pr"] == owned[0]["number"] else None
+    if prior and origins and prior != origins:
+        raise Fail("origin commits and patch digests are fixed at open", "invalid-input")
+    if not st.owner_id:
+        st.data["run_id"] = uuid.uuid4().hex
+        st.save()  # recover a created PR with its marker if interrupted before the PR number is recorded
+    if publishing:
+        swept = privacy_sweep(wt, main, head, title + "\n" + (rendered_body or owned[0]["body"]))
+        notes.append("privacy sweep passed" if swept else "no privacy sweep on main")
+    remote = run(["git", "-C", wt, "ls-remote", "origin", f"refs/heads/{branch}"]).stdout.split()
+    if remote[:1] != [head]:
+        if publishing and remote:
+            raise Fail(
+                "remote branch already exists at another head; use push-next", "head-mismatch"
+            )
+        run(
+            ["git", "-C", wt, "push", "-q", "origin", f"{head}:refs/heads/{branch}"]
+            if publishing
+            else ["git", "-C", wt, "push", "-q", "-u", "origin", branch]
+        )
+    else:
+        notes.append("unchanged head, push skipped")
+    if owned:
+        num, url = owned[0]["number"], owned[0]["url"]
+    else:
+        assert rendered_body is not None
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
-            f.write("\n".join(body).strip() + "\n\n" + OWNER_MARK.format(st.owner_id) + "\n")
+            f.write(rendered_body + "\n\n" + OWNER_MARK.format(st.owner_id) + "\n")
         try:
             url = (
                 run(
@@ -1131,7 +2348,18 @@ def cmd_open(a, st):
     if e["pr"] != num:  # a different pull request: earlier observations were on the old number
         notes.append(f"recorded #{e['pr']} replaced by #{num}")
         e.pop("wait_snapshot", None)
+        e.pop("delivery", None)
+        e.pop("origins", None)
         e.update(pr=num, url=url, asks=[], auto_merge=None)
+    if not owned:
+        e["origins"] = origins or {head: None}
+        e.pop("repair_history_incomplete", None)
+        e["repairs"] = 0
+    elif not prior:
+        # Taking over an existing PR cannot tell us how many repairs preceded adoption.
+        e["repair_history_incomplete"] = True
+        if origins:
+            e["origins"] = origins
     # Never fewer than asked; any reviewer recorded, including a legacy 'bugbot', now means Codex.
     if getattr(a, "no_auto", False):
         e["hold"] = {
@@ -1142,6 +2370,8 @@ def cmd_open(a, st):
     wants_codex = bool(a.reviewer or re.match(r"^Review:\s*codex\b", a.review, re.IGNORECASE))
     e["reviewers"] = ["codex"] if prior_reviewers or wants_codex else []
     e["worktree"] = wt
+    if return_head is not None:
+        e["drain_publishing"] = True
     st.data["prs"][a.lane] = e
     st.save()
     v = view(e, with_body=True)
@@ -1152,6 +2382,24 @@ def cmd_open(a, st):
         raise Fail(f"#{num} is {v['state']}; nobody asked", "not-ready")
     live_body = v.get("body") or ""
     is_draft = bool(getattr(a, "draft", False) or v.get("isDraft"))
+    if not owned:
+        e["opened_at"] = v.get("createdAt") or iso(now())
+        if is_draft and (
+            branch.endswith("-never-merge") or title.lower().startswith("[never merge]")
+        ):
+            e["comparator"] = True
+        if getattr(a, "returned_at", None):
+            e["returned_at"] = normalize_ts(a.returned_at)
+        ledger(
+            a.run,
+            "published",
+            lane=a.lane,
+            pr=num,
+            repo=repo,
+            head=head,
+            at=e["opened_at"],
+            returned_at=e.get("returned_at"),
+        )
     if re.search(r"^Review:\s*codex\b", live_body, re.IGNORECASE | re.MULTILINE):
         e["reviewers"] = ["codex"]
     if (e["reviewers"] and not prior_reviewers or is_draft or e.get("hold")) and v.get(
@@ -1178,13 +2426,18 @@ def cmd_open(a, st):
         notes.append("draft: auto-merge not armed")
     elif getattr(a, "no_auto", False):
         notes.append("held (--no-auto): arm with run-drive arm")
-    elif not e["reviewers"] and re.match(r"^Review:\s*none\b", a.review, re.IGNORECASE):
+    elif (
+        return_head is None
+        and not e["reviewers"]
+        and re.match(r"^Review:\s*none\b", a.review, re.IGNORECASE)
+    ):
         try:
             line = sweep_one(
                 e,
                 None,
                 lambda what: needs.append({"lane": a.lane, "pr": num, "what": what}),
                 run_dir=os.path.dirname(st.path),
+                st=st,
             )
             result["action"] = line.get("action")
             notes.extend(line["notes"])
@@ -1193,18 +2446,21 @@ def cmd_open(a, st):
     return result, needs
 
 
+def evaluate_review_carry(pr: PRRecord, head: str) -> ReviewCarry | None:
+    mark = pr.review_carry
+    if (
+        mark is not None
+        and mark.head == head == pr.head
+        and not pr.repair_pending
+        and not pr.asks_for("codex", head)
+    ):
+        return mark
+    return None
+
+
 def review_carry(e, head):
-    mark = e.get("review_carry")
-    return (
-        mark
-        if (
-            isinstance(mark, dict)
-            and mark.get("head") == head == e["head"]
-            and not e.get("repair_pending")
-            and not asks(e, "codex", head)
-        )
-        else None
-    )
+    mark = evaluate_review_carry(PRRecord.from_dict(e), head)
+    return e.get("review_carry") if mark is not None else None
 
 
 def prior_clear_codex(e, head, comments, reviews):
@@ -1236,7 +2492,7 @@ def prior_clear_codex(e, head, comments, reviews):
     return None
 
 
-def carry_eligible(e, old_sha, head, base_ref):
+def carry_eligible(e, old_sha, head, pr):
     """Check whether old_sha -> head on a non-guarded PR qualifies for carry-review (base or tests)."""
     if (
         not re.fullmatch(r"[0-9a-f]{40}", old_sha or "")
@@ -1262,6 +2518,7 @@ def carry_eligible(e, old_sha, head, base_ref):
     except Fail, SystemExit, OSError:
         return None
     guard_globs = rc.globs(keys.get("guarded-paths"))
+    base_ref = pr.get("baseRefName")
     base_refs = (
         [f"refs/remotes/origin/{base_ref}", f"refs/heads/{base_ref}"] if base_ref else []
     ) + ["refs/remotes/origin/main", "refs/heads/main"]
@@ -1287,13 +2544,23 @@ def carry_eligible(e, old_sha, head, base_ref):
         "--text",
         "--find-renames=50%",
     ]
-    pr_diff = git_out(*diff_flags, new_base, head, "--").stdout
+    if rc.large_diff(pr):
+        if base_commit != pr.get("baseRefOid"):
+            return None
+        try:
+            pr_diff = rc.oversized_diff(wt, e["pr"], pr, verify_rest=False)
+        except Fail:
+            return None
+    else:
+        pr_diff = git_out(*diff_flags, new_base, head, "--").stdout
+        gh_diff = run(
+            ["gh", "pr", "diff", str(e["pr"]), "-R", e["repo"], "--color", "never"],
+            cwd=wt,
+            check=False,
+        )
+        if gh_diff.returncode == 0 and gh_diff.stdout and rc.refusals(gh_diff.stdout, guard_globs):
+            return None
     if rc.refusals(pr_diff, guard_globs):
-        return None
-    gh_diff = run(
-        ["gh", "pr", "diff", str(e["pr"]), "-R", e["repo"], "--color", "never"], cwd=wt, check=False
-    )
-    if gh_diff.returncode == 0 and gh_diff.stdout and rc.refusals(gh_diff.stdout, guard_globs):
         return None
     old_tree = git_out("rev-parse", f"{old_sha}^{{tree}}").stdout.strip()
     head_tree = git_out("rev-parse", f"{head}^{{tree}}").stdout.strip()
@@ -1347,56 +2614,144 @@ def carry_command(run_dir, lane, old_sha, head, kind, reason):
     return shlex.join(parts)
 
 
-def apply_carry(e, old_sha, head, kind, reason):
+def transition_carry_review(
+    pr: PRRecord,
+    *,
+    old_sha: str,
+    head: str,
+    kind: CarryKind,
+    reason: str,
+    at: str,
+) -> tuple[PRRecord, ReviewCarry]:
     audit = (
-        f"review-carry repo={e['repo']} pr={e['pr']} old={old_sha} new={head} "
+        f"review-carry repo={pr.repo} pr={pr.pr} old={old_sha} new={head} "
         f"reason={json.dumps(reason)}"
     )
-    mark = {
-        "from": old_sha,
-        "head": head,
-        "kind": kind,
-        "reason": reason,
-        "at": iso(now()),
-        "audit": audit,
-    }
-    same = e.get("review_carry", {}).get("head") == head
-    if kind == "fix" and not same:
-        e["repairs"] = e.get("repairs", 0) + 1
+    mark = ReviewCarry(
+        from_sha=old_sha,
+        head=head,
+        kind=kind,
+        reason=reason,
+        at=at,
+        audit=audit,
+    )
+    same = pr.review_carry is not None and pr.review_carry.head == head
+    repairs = pr.repairs + 1 if (kind == CarryKind.FIX and not same) else pr.repairs
+    updated = dc_replace(
+        pr,
+        head=head,
+        repairs=repairs,
+        repair_pending=False,
+        review_carry=mark,
+        auto_merge=None,
+        auto_merge_live=False,
+    )
+    return updated, mark
+
+
+def apply_carry(e, old_sha, head, kind, reason):
+    pr = PRRecord.from_dict(e)
+    updated, mark = transition_carry_review(
+        pr,
+        old_sha=old_sha,
+        head=head,
+        kind=CarryKind(kind),
+        reason=reason,
+        at=iso(now()),
+    )
+    mark_dict = mark.to_dict()
+    if updated.repairs != pr.repairs:
+        e["repairs"] = updated.repairs
     e.pop("repair_pending", None)
-    e.update(head=head, review_carry=mark, auto_merge=None, auto_merge_live=False)
-    return mark
+    e.update(head=updated.head, review_carry=mark_dict, auto_merge=None, auto_merge_live=False)
+    return mark_dict
+
+
+def evaluate_verdict(
+    pr: PRRecord,
+    head: str,
+    codex_verdict: Verdict | None,
+    codex_refused: str | None,
+    *,
+    green_at: str | None,
+    now_at: dt.datetime,
+    carry_hint: str | None = None,
+) -> VerdictEvaluation:
+    """Pure Codex verdict + exact-head carry + 10-minute review-clock evaluation."""
+    got: dict[str, Verdict | None] = {}
+    required: list[str] = []
+    notes: list[str] = []
+    needs: list[str] = []
+    refused: str | None = None
+    if pr.reviewers:
+        required.append("codex")
+        got["codex"] = codex_verdict
+        refused = codex_refused
+        if got["codex"] != Verdict.FINDINGS and (mark := evaluate_review_carry(pr, head)):
+            if got["codex"] is None:
+                got["codex"] = Verdict.CLEAR
+                notes.append(f"carried Codex verdict from {mark.from_sha[:10]}: {mark.reason}")
+            return VerdictEvaluation(
+                got=got,
+                required=tuple(required),
+                refused=refused,
+                notes=tuple(notes),
+                needs=tuple(needs),
+            )
+        asked = pr.asks_for("codex", head)
+        last_ask = asked[-1] if asked else None
+        if last_ask is None:
+            msg = "codex not asked for this head (rerun open)"
+            if carry_hint:
+                msg = f"{msg}, or {carry_hint}"
+            needs.append(msg)
+        elif refused and not got["codex"]:
+            needs.append(f"codex request refused: {refused}")
+        elif not got["codex"] and green_at:
+            # Never earlier than the request: a verdict cannot arrive before it was asked for.
+            start = max(when(green_at), when(last_ask.comment_at or last_ask.at))
+            if (now_at - start).total_seconds() >= VERDICT_LIMIT_S:
+                needs.append(
+                    f"no codex verdict ten minutes after required checks went green at {green_at} "
+                    "(not asked again)"
+                )
+    return VerdictEvaluation(
+        got=got,
+        required=tuple(required),
+        refused=refused,
+        notes=tuple(notes),
+        needs=tuple(needs),
+    )
 
 
 def verdict_of(e, head, notes, need, *, comments=None, reviews=None, green_at=None):
     """Codex's verdict or exact-head carry, whether it is required, and any refusal.
 
     green_at is when the head's required checks all went green, or None: the review clock runs from there."""
-    got, required, refused = {}, [], None
-    if e["reviewers"]:
-        required.append("codex")
+    pr = PRRecord.from_dict(e)
+    raw_verdict: Verdict | None = None
+    refused: str | None = None
+    if pr.reviewers:
         if comments is None or reviews is None:
             comments, reviews = codex_history(e)
-        got["codex"], _, refused = codex_verdict_from(e, head, comments, reviews)
-        if got["codex"] != "findings" and (mark := review_carry(e, head)):
-            if got["codex"] is None:
-                got["codex"] = "clear"
-                notes.append(f"carried Codex verdict from {mark['from'][:10]}: {mark['reason']}")
-            return got, required, refused
-        a = (asks(e, "codex", head) or [None])[-1]
-        if not a:
-            need("codex not asked for this head (rerun open)")
-        elif refused and not got["codex"]:
-            need(f"codex request refused: {refused}")
-        elif not got["codex"] and green_at:
-            # Never earlier than the request: a verdict cannot arrive before it was asked for.
-            start = max(when(green_at), when(a.get("comment_at") or a["at"]))
-            if (now() - start).total_seconds() >= VERDICT_LIMIT_S:
-                need(
-                    f"no codex verdict ten minutes after required checks went green at {green_at} "
-                    "(not asked again)"
-                )
-    return got, required, refused
+        verdict_str, _, refused = codex_verdict_from(e, head, comments, reviews)
+        raw_verdict = Verdict(verdict_str) if verdict_str is not None else None
+    ev = evaluate_verdict(
+        pr,
+        head,
+        raw_verdict,
+        refused,
+        green_at=green_at,
+        now_at=now(),
+    )
+    notes.extend(ev.notes)
+    for what in ev.needs:
+        need(what)
+    return (
+        {k: (str(v) if v is not None else None) for k, v in ev.got.items()},
+        list(ev.required),
+        ev.refused,
+    )
 
 
 def main_health(repo):
@@ -1411,6 +2766,20 @@ def main_health(repo):
     return (rollup["state"] if rollup else None), branch.get("name")
 
 
+def recovery_matches_record(
+    pr: PRRecord, obs: SweepObservation, repair_main: tuple[str, int, str] | None
+) -> bool:
+    repo = pr.repo.casefold()
+    return (
+        repair_main == (repo, pr.pr, pr.head)
+        and bool(obs.default_branch)
+        and obs.base_ref == obs.default_branch
+        and obs.github_state == GitHubPRState.OPEN
+        and obs.head == pr.head
+        and (obs.url or "").casefold() == f"https://github.com/{repo}/pull/{pr.pr}"
+    )
+
+
 def recovery_matches(e, v, repair_main, default):
     repo, number = e["repo"].casefold(), e["pr"]
     return (
@@ -1423,7 +2792,282 @@ def recovery_matches(e, v, repair_main, default):
     )
 
 
-def can_arm_early(e, head, signed):
+def evaluate_sweep_preflight(pr: PRRecord, obs: SweepObservation) -> SweepPreflightResult:
+    """Phase 1 pure sweep state transition: PR state, draft, adoption, head match, repair, main health."""
+    if obs.github_state == GitHubPRState.MERGED:
+        return SweepPreflightResult(
+            terminal=SweepTransition(
+                action=SweepAction.MERGED,
+                action_text="merged",
+                next_status=PRStatus.MERGED,
+            )
+        )
+    if obs.github_state == GitHubPRState.CLOSED:
+        return SweepPreflightResult(
+            terminal=SweepTransition(
+                action=SweepAction.CLOSED,
+                action_text="",
+                next_status=PRStatus.CLOSED,
+                needs=("closed without merging",),
+            )
+        )
+    if obs.is_draft:
+        return SweepPreflightResult(
+            terminal=SweepTransition(
+                action=SweepAction.DRAFT,
+                action_text="draft",
+                next_status=PRStatus.OPEN,
+                should_disable_auto_merge=obs.mutate and obs.auto_merge_live,
+                needs=("pull request is a draft",),
+            )
+        )
+    held: list[str] = []
+    notes: list[str] = []
+    carry_hint: str | None = None
+    carry_payload: dict[str, str] | None = None
+    if pr.adopted:
+        held.append(
+            "open, opened without run-drive, so no reviewer or ask is recorded: run open to take it over"
+        )
+    if obs.carry_suggestion is not None:
+        old_sha, kind, reason, cmd = obs.carry_suggestion
+        carry_payload = {
+            "from": old_sha,
+            "head": obs.head,
+            "kind": str(kind),
+            "reason": reason,
+            "command": cmd,
+        }
+        action_hint = (
+            "verify no guarded categories (auth, permissions, secrets, privacy, migrations, deploy/release) "
+            "and no test weakening, then carry verdict"
+            if kind == CarryKind.TESTS
+            else "verify no guarded categories (auth, permissions, secrets, privacy, migrations, deploy/release), "
+            "then carry verdict"
+        )
+        notes.append(f"carry-review eligible ({kind}): {cmd}")
+        if obs.head != pr.head:
+            held.append(
+                f"head moved to {obs.head}, recorded {pr.head}: run repair-pushed, or {action_hint}: {cmd}"
+            )
+        else:
+            carry_hint = f"{action_hint}: {cmd}"
+    if obs.head != pr.head and carry_payload is None:
+        held.append(f"head moved to {obs.head}, recorded {pr.head}: run repair-pushed")
+    if pr.repair_pending:
+        held.append("repair started: push the new head and run repair-pushed")
+
+    recovery = False
+    if obs.mutate:
+        if obs.base_ref and obs.base_ref != "main":
+            held.append("landing requires base main")
+        if not held:
+            if obs.main_health_error is not None:
+                held.append(f"cannot verify default branch CI: {obs.main_health_error}")
+            else:
+                red = obs.main_health in (MainHealth.FAILURE, MainHealth.ERROR)
+                repo = pr.repo.casefold()
+                if obs.repair_main and obs.repair_main[0] == repo:
+                    if not recovery_matches_record(pr, obs, obs.repair_main):
+                        held.append(
+                            "default-branch recovery does not designate this exact pull request and head"
+                        )
+                    elif obs.recovery_checkout_ok:
+                        recovery = True
+                    else:
+                        held.append(
+                            "default-branch recovery refused: landing checkout does not match the repository"
+                        )
+                elif red:
+                    held.append("default branch is red: fix it before landing")
+        if held:
+            return SweepPreflightResult(
+                terminal=SweepTransition(
+                    action=SweepAction.HELD,
+                    action_text="held",
+                    next_status=PRStatus.OPEN,
+                    should_disable_auto_merge=obs.auto_merge_live,
+                    needs=tuple(held),
+                    notes=tuple(notes),
+                ),
+                held=tuple(held),
+                notes=tuple(notes),
+                carry_hint=carry_hint,
+                carry_eligible_payload=carry_payload,
+            )
+    return SweepPreflightResult(
+        terminal=None,
+        held=tuple(held),
+        notes=tuple(notes),
+        recovery=recovery,
+        carry_hint=carry_hint,
+        carry_eligible_payload=carry_payload,
+    )
+
+
+def evaluate_sweep_gate(
+    pr: PRRecord,
+    obs: SweepObservation,
+    preflight: SweepPreflightResult,
+) -> SweepTransition:
+    """Phase 2 pure sweep state transition: checks, verdict, threads, hold, and land-gate readiness."""
+    held: list[str] = list(preflight.held)
+    new_needs: list[str] = []
+    notes: list[str] = []
+
+    def add_need(what: str) -> None:
+        held.append(what)
+        new_needs.append(what)
+
+    for name in obs.checks_failing:
+        add_need(f"check failing: {name}")
+
+    ev = evaluate_verdict(
+        pr,
+        obs.head,
+        obs.codex_verdict,
+        obs.codex_refused,
+        green_at=obs.required_green_at,
+        now_at=obs.now_at,
+        carry_hint=preflight.carry_hint,
+    )
+    notes.extend(ev.notes)
+    for what in ev.needs:
+        add_need(what)
+
+    for text in obs.unresolved_threads:
+        add_need("unresolved thread: " + text)
+
+    blocked = [
+        f"{r} {ev.got.get(r) or 'no verdict'}"
+        for r in ev.required
+        if ev.got.get(r) != Verdict.CLEAR
+        and not (ev.got.get(r) == Verdict.FINDINGS and obs.signed_off)
+    ]
+    blocked += [
+        "findings from " + r
+        for r, g in ev.got.items()
+        if g == Verdict.FINDINGS and r not in ev.required and not obs.signed_off
+    ]
+    for r in ev.required:
+        if ev.got.get(r) == Verdict.FINDINGS and not obs.signed_off:
+            add_need(
+                f"{r} findings on {obs.head[:10]}: read and fix, or answer and resolve then sweep --signed-off"
+            )
+    blocked += [f"{len(obs.unresolved_threads)} unresolved thread(s)"] * bool(
+        obs.unresolved_threads
+    ) + ["failing checks"] * bool(obs.checks_failing)
+    blocked += [f"{len(held)} hold(s) under needs you"] * bool(held and not blocked)
+
+    if blocked:
+        return SweepTransition(
+            action=SweepAction.WAITING,
+            action_text="waiting: " + "; ".join(blocked),
+            next_status=PRStatus.OPEN,
+            should_disable_auto_merge=obs.mutate and obs.auto_merge_live,
+            needs=tuple(new_needs),
+            notes=tuple(notes),
+            verdict=ev,
+        )
+    if pr.hold is not None:
+        return SweepTransition(
+            action=SweepAction.HELD,
+            action_text=f"held ({pr.hold.reason}): run-drive arm --lane {pr.lane}",
+            next_status=PRStatus.OPEN,
+            should_disable_auto_merge=obs.mutate and obs.auto_merge_live,
+            needs=tuple(new_needs),
+            notes=tuple(notes),
+            verdict=ev,
+        )
+    if not obs.mutate:
+        return SweepTransition(
+            action=SweepAction.AUTO_MERGE_ON if obs.auto_merge_live else SweepAction.OBSERVED,
+            action_text="auto-merge on" if obs.auto_merge_live else "observed (no GitHub writes)",
+            next_status=PRStatus.OPEN,
+            needs=tuple(new_needs),
+            notes=tuple(notes),
+            verdict=ev,
+        )
+    kept = obs.auto_merge_live and pr.auto_merge is not None and pr.auto_merge.head == obs.head
+    disarm_out_of_band = obs.auto_merge_live and not kept
+    if not obs.worktree_available:
+        add_need("lane checkout unavailable: run open from an available checkout")
+        return SweepTransition(
+            action=SweepAction.HELD,
+            action_text="held",
+            next_status=PRStatus.OPEN,
+            should_disable_auto_merge=disarm_out_of_band or kept,
+            needs=tuple(new_needs),
+            notes=tuple(notes),
+            verdict=ev,
+        )
+    return SweepTransition(
+        action=SweepAction.ARM_AUTO_MERGE,
+        action_text="",
+        next_status=PRStatus.OPEN,
+        should_disable_auto_merge=disarm_out_of_band,
+        should_run_land_check=True,
+        keep_existing_auto_merge=kept,
+        recovery_designated=preflight.recovery,
+        needs=tuple(new_needs),
+        notes=tuple(notes),
+        verdict=ev,
+    )
+
+
+def evaluate_land_result(
+    obs: SweepObservation,
+    *,
+    kept: bool,
+    recovery: bool,
+) -> SweepTransition:
+    """Phase 3 pure sweep state transition after run-check land completes."""
+    landable = obs.run_check_code == 0 or (
+        not recovery and obs.run_check_code == 4 and bool(obs.checks_pending) and obs.can_arm_early
+    )
+    notes: list[str] = []
+    if recovery and landable:
+        if not obs.recovery_recheck_ok:
+            return SweepTransition(
+                action=SweepAction.HELD,
+                action_text="held",
+                next_status=PRStatus.OPEN,
+                should_disable_auto_merge=obs.auto_merge_live,
+                needs=("default-branch recovery no longer matches the live pull request",),
+            )
+        notes.append(f"designated default-branch recovery at {obs.head}")
+    if landable:
+        if kept:
+            return SweepTransition(
+                action=SweepAction.AUTO_MERGE_ON,
+                action_text="auto-merge on",
+                next_status=PRStatus.OPEN,
+                notes=tuple(notes),
+            )
+        return SweepTransition(
+            action=SweepAction.ARM_AUTO_MERGE,
+            action_text=f"auto-merge enabled at {obs.head}",
+            next_status=PRStatus.OPEN,
+            should_arm_auto_merge=True,
+            notes=tuple(notes),
+        )
+    if obs.run_check_code == 4:
+        return SweepTransition(
+            action=SweepAction.WAITING,
+            action_text="waiting: " + "; ".join(obs.run_check_lines),
+            next_status=PRStatus.OPEN,
+            should_disable_auto_merge=kept,
+        )
+    return SweepTransition(
+        action=SweepAction.REFUSED_BY_RUN_CHECK,
+        action_text="refused by run-check",
+        next_status=PRStatus.OPEN,
+        should_disable_auto_merge=kept,
+        needs=(f"run-check land exited {obs.run_check_code}: " + " | ".join(obs.run_check_lines),),
+    )
+
+
+def can_arm_early(e, head, signed, metadata):
     """Only GitHub-required pending checks may be deferred. A merely local requirement must already pass."""
     try:
         rc = run_check()
@@ -1450,23 +3094,31 @@ def can_arm_early(e, head, signed):
             bucket = matches[0]["bucket"]
             if bucket not in ("pass", "skipping") and not (bucket == "pending" and name in pending):
                 return False
-    diff = run(["gh", "pr", "diff", str(pr), "--color", "never"], cwd=wt).stdout
+    local = rc.large_diff(metadata)
+    if local:
+        diff = rc.oversized_diff(wt, pr, metadata, verify_rest=False)
+    else:
+        diff = run(["gh", "pr", "diff", str(pr), "--color", "never"], cwd=wt).stdout
     if rc.refusals(diff, rc.globs(keys.get("guarded-paths"))) and not signed:
         return False
     v = view(e)
-    return v["state"] == "OPEN" and v["headRefOid"] == head
+    if local and v.get("baseRefOid") != metadata["baseRefOid"]:
+        return False
+    return v["state"] == "OPEN" and v["headRefOid"] == head and v.get("baseRefName") == "main"
 
 
-def sweep_one(e, signed, report, mutate=True, repair_main=None, *, run_dir=None):
-    held = []
-
-    def need(what):  # anything reported for this pull request also holds its merge
-        held.append(what)
+def sweep_one(
+    e, signed, report, mutate=True, repair_main=None, *, run_dir=None, draining=False, st=None
+):
+    def need(what):
         report(what)
 
     e.pop("wait_snapshot", None)  # A held or failed sweep may not have read the checks and review.
+    previous = e.get("delivery", {})
+    e["delivery"] = {"review_head": previous.get("review_head")}
     notes, v = [], view(e)
     head, auto = v["headRefOid"], v.get("autoMergeRequest") is not None
+    now_at = now()
     line = {
         "lane": e["lane"],
         "pr": e["pr"],
@@ -1475,183 +3127,228 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None, *, run_dir=None)
         "head": head,
         "notes": notes,
     }
-    e.update(observed_head=head, observed_at=iso(now()), auto_merge_live=auto)
-    if not auto and v["state"] == "OPEN":
+    e.update(observed_head=head, observed_at=iso(now_at), auto_merge_live=auto)
+    if not auto and v["state"] == GitHubPRState.OPEN:
         e["auto_merge"] = None
-    if v["state"] == "MERGED":
-        e.setdefault("merged_seen", iso(now()))
-        e.update(status="merged", merge_commit=(v.get("mergeCommit") or {}).get("oid"))
-        line["action"] = "merged"
-        return line
-    if v["state"] == "CLOSED":
-        e["status"] = "closed"
-        need("closed without merging")
-        return line
-    e["status"] = "open"
-    if v.get("isDraft"):
-        if mutate and auto:
-            disable_auto(e, notes)
-        need("pull request is a draft")
-        line["action"] = "draft"
-        return line
-    if e.get("adopted"):
-        need(
-            "open, opened without run-drive, so no reviewer or ask is recorded: run open to take it over"
+    pr = PRRecord.from_dict(e)
+    gh_state = GitHubPRState(v["state"])
+    if gh_state != GitHubPRState.OPEN or v.get("isDraft"):
+        pre = evaluate_sweep_preflight(
+            pr,
+            SweepObservation(
+                github_state=gh_state,
+                head=head,
+                is_draft=bool(v.get("isDraft")),
+                auto_merge_live=auto,
+                merge_commit=(v.get("mergeCommit") or {}).get("oid"),
+                merged_at=normalize_ts(v.get("mergedAt")),
+                now_at=now_at,
+                mutate=mutate,
+            ),
         )
+        assert pre.terminal is not None
+        e["status"] = str(pre.terminal.next_status)
+        if pre.terminal.action == SweepAction.MERGED:
+            if previous.get("head") == head:
+                e["delivery"] = previous
+            seen = e.setdefault("merged_seen", iso(now_at))
+            e["merge_commit"] = (v.get("mergeCommit") or {}).get("oid")
+            merged_at = normalize_ts(v.get("mergedAt"))
+            if merged_at is not None:
+                e["mergedAt"] = merged_at
+            else:
+                e.setdefault("mergedAt", seen)
+            if (
+                run_dir
+                and re.fullmatch(r"run-\d{8}-\d+", Path(run_dir).name)
+                and on_run(e["branch"], Path(run_dir).name)
+                and not e["branch"].endswith("-never-merge")
+                and v.get("headRefName") == e["branch"]
+                and e["head"] == head
+                and v.get("url") == e["url"]
+                and not v.get("isCrossRepository")
+            ):
+                e["cleanup_pending"] = True
+                if mutate and st and st.owns(e):
+                    try:
+                        tidy_landing(st, e, notes)
+                    except (Fail, OSError) as err:
+                        need(f"cleanup: {err}")
+                    else:
+                        e.pop("cleanup_pending")
+        if pre.terminal.should_disable_auto_merge:
+            disable_auto(e, notes)
+        for what in pre.terminal.needs:
+            need(what)
+        if pre.terminal.action_text:
+            line["action"] = pre.terminal.action_text
+        return line
+
+    e["status"] = str(PRStatus.OPEN)
     comments = reviews = None
-    carry_hint = None
+    carry_suggestion: tuple[str, CarryKind, str, str] | None = None
+    wt_available = os.path.isdir(e.get("worktree") or "")
     if (
         mutate
-        and e["reviewers"]
-        and not e.get("adopted")
-        and not e.get("repair_pending")
-        and not review_carry(e, head)
-        and not asks(e, "codex", head)
-        and os.path.isdir(e.get("worktree") or "")
+        and pr.reviewers
+        and not pr.adopted
+        and not pr.repair_pending
+        and evaluate_review_carry(pr, head) is None
+        and not pr.asks_for("codex", head)
+        and wt_available
     ):
         comments, reviews = codex_history(e)
         if codex_verdict_from(e, head, comments, reviews)[0] is None:
             old_sha = prior_clear_codex(e, head, comments, reviews)
-            if old_sha and (found := carry_eligible(e, old_sha, head, v.get("baseRefName"))):
-                kind, reason = found
-                cmd = carry_command(run_dir, e["lane"], old_sha, head, kind, reason)
-                line["carry_eligible"] = {
-                    "from": old_sha,
-                    "head": head,
-                    "kind": kind,
-                    "reason": reason,
-                    "command": cmd,
-                }
-                action_hint = (
-                    "verify no guarded categories (auth, permissions, secrets, privacy, migrations, deploy/release) "
-                    "and no test weakening, then carry verdict"
-                    if kind == "tests"
-                    else "verify no guarded categories (auth, permissions, secrets, privacy, migrations, deploy/release), "
-                    "then carry verdict"
+            if old_sha and (found := carry_eligible(e, old_sha, head, v)):
+                kind_str, reason = found
+                cmd = carry_command(run_dir, pr.lane, old_sha, head, kind_str, reason)
+                carry_suggestion = (old_sha, CarryKind(kind_str), reason, cmd)
+
+    # Probe main health only when mutating and no pre-main-health hold applies.
+    prelim_held = bool(pr.adopted or pr.repair_pending or head != pr.head)
+    health_val: MainHealth | None = None
+    default_branch: str | None = None
+    health_error: str | None = None
+    recovery_checkout_ok = False
+    if mutate and not prelim_held:
+        try:
+            health_str, default_branch = main_health(pr.repo)
+            health_val = MainHealth(health_str) if health_str is not None else None
+            repo_lower = pr.repo.casefold()
+            if (
+                repair_main
+                and repair_main[0] == repo_lower
+                and recovery_matches(e, v, repair_main, default_branch)
+            ):
+                wt = pr.worktree
+                recovery_checkout_ok = (
+                    claim_origin(wt) == repo_lower
+                    and gh_one("repo", "view", "--json", "nameWithOwner", cwd=wt)[
+                        "nameWithOwner"
+                    ].casefold()
+                    == repo_lower
                 )
-                notes.append(f"carry-review eligible ({kind}): {cmd}")
-                if head != e["head"]:
-                    need(
-                        f"head moved to {head}, recorded {e['head']}: run repair-pushed, or {action_hint}: {cmd}"
-                    )
-                else:
-                    carry_hint = f"{action_hint}: {cmd}"
-    if head != e["head"] and "carry_eligible" not in line:
-        need(f"head moved to {head}, recorded {e['head']}: run repair-pushed")
-    if e.get("repair_pending"):
-        need("repair started: push the new head and run repair-pushed")
-    recovery = False
-    if mutate:
-        if not held:
-            try:
-                health, default = main_health(e["repo"])
-                red = health in ("FAILURE", "ERROR")
-                repo = e["repo"].casefold()
-                if repair_main and repair_main[0] == repo:
-                    # Keep other work held even if the recovery merges and the default rollup changes mid-sweep.
-                    wt = e["worktree"]
-                    if not recovery_matches(e, v, repair_main, default):
-                        need(
-                            "default-branch recovery does not designate this exact pull request and head"
-                        )
-                    elif (
-                        claim_origin(wt) == repo
-                        and gh_one("repo", "view", "--json", "nameWithOwner", cwd=wt)[
-                            "nameWithOwner"
-                        ].casefold()
-                        == repo
-                    ):
-                        recovery = True
-                    else:
-                        need(
-                            "default-branch recovery refused: landing checkout does not match the repository"
-                        )
-                elif red:
-                    need("default branch is red: fix it before landing")
-            except (Fail, KeyError, TypeError) as err:
-                need(f"cannot verify default branch CI: {err}")
-        if held:
-            if auto:
-                disable_auto(e, notes)
-            line["action"] = "held"
-            return line
+        except (Fail, KeyError, TypeError) as err:
+            health_error = str(err)
+
+    obs = SweepObservation(
+        github_state=gh_state,
+        head=head,
+        is_draft=False,
+        base_ref=v.get("baseRefName"),
+        auto_merge_live=auto,
+        url=v.get("url"),
+        now_at=now_at,
+        mutate=mutate,
+        signed_off=signed,
+        repair_main=repair_main,
+        main_health=health_val,
+        default_branch=default_branch,
+        main_health_error=health_error,
+        recovery_checkout_ok=recovery_checkout_ok,
+        worktree_available=wt_available,
+        carry_suggestion=carry_suggestion,
+    )
+    preflight = evaluate_sweep_preflight(pr, obs)
+    if preflight.carry_eligible_payload is not None:
+        line["carry_eligible"] = preflight.carry_eligible_payload
+    notes.extend(preflight.notes)
+    if preflight.terminal is not None:
+        for what in preflight.terminal.needs:
+            need(what)
+        if preflight.terminal.should_disable_auto_merge:
+            disable_auto(e, notes)
+        line["action"] = preflight.terminal.action_text
+        return line
+    for what in preflight.held:
+        need(what)
+
     rows = read_checks(e)
     failing, pending = check_buckets(rows)
     line.update(failing=failing, pending=pending)
-    for name in failing:
-        need(f"check failing: {name}")
-    observed = check_snapshot(e, rows)
-    got, required, refused = verdict_of(
-        e,
-        head,
-        notes,
-        lambda what: need(
-            f"{what}, or {carry_hint}"
-            if carry_hint and what.startswith("codex not asked for this head")
-            else what
-        ),
-        comments=comments,
-        reviews=reviews,
-        green_at=observed["required_green_at"],
+    gate_rows = gate_rows_of(e)
+    observed = check_snapshot(rows, gate_rows)
+    raw_verdict: Verdict | None = None
+    refused: str | None = None
+    if pr.reviewers:
+        if comments is None or reviews is None:
+            comments, reviews = codex_history(e)
+        verdict_str, _, refused = codex_verdict_from(e, head, comments, reviews)
+        raw_verdict = Verdict(verdict_str) if verdict_str is not None else None
+    review_threads, latest, stable = thread_observation(e)
+    unresolved = [t for t in review_threads if not t.get("isResolved")]
+    if draining:
+        line["jobs"] = [row for row in rows if row.get("bucket") in ("cancel", "fail")]
+        line["cancelled_required"] = [
+            row["name"] for row in gate_rows or [] if row.get("bucket") == "cancel"
+        ]
+        line["findings"] = [c["body"] for t in unresolved for c in t["comments"]["nodes"]]
+        if raw_verdict == Verdict.FINDINGS:
+            line["findings"].extend(
+                r["body"] for r in reviews or [] if r.get("commit_id") == head and r.get("body")
+            )
+    # A carried verdict permits landing under the existing rules. It is not another review.
+    evidence = e["delivery"]
+    if raw_verdict is not None:
+        evidence["review_head"] = head
+    elif mark := evaluate_review_carry(pr, head):
+        evidence["review_head"] = mark.from_sha
+    if stable and latest == head:
+        evidence.update(head=head, verdict=raw_verdict, checks=delivery_checks(rows, gate_rows))
+    elif latest:
+        evidence["head"] = latest
+    gate_now = now()
+    gate_obs = dc_replace(
+        obs,
+        now_at=gate_now,
+        checks_failing=tuple(failing),
+        checks_pending=tuple(pending),
+        required_green_at=observed["required_green_at"],
+        codex_verdict=raw_verdict,
+        codex_refused=refused,
+        unresolved_threads=tuple(thread_text(t) for t in unresolved),
+        worktree_available=os.path.isdir(pr.worktree),
     )
-    unresolved = [t for t in threads(e) if not t.get("isResolved")]
-    line.update(reviews=got, required=required, unresolved=len(unresolved))
+    gate = evaluate_sweep_gate(pr, gate_obs, preflight)
+    assert gate.verdict is not None
+    got_dict = {k: (str(val) if val is not None else None) for k, val in gate.verdict.got.items()}
+    required_list = list(gate.verdict.required)
+    line.update(reviews=got_dict, required=required_list, unresolved=len(unresolved))
     e.update(
+        observed_at=iso(gate_now),
         checks={"failing": failing, "pending": pending, "rows": rows},
-        reviews=got,
+        reviews=got_dict,
         unresolved=len(unresolved),
         wait_snapshot=dict(
             observed,
-            state="OPEN",
+            state=str(GitHubPRState.OPEN),
             head=head,
-            verdict=got.get("codex"),
-            refused=refused,
+            verdict=got_dict.get("codex"),
+            refused=gate.verdict.refused,
             threads=sorted(t["id"] for t in unresolved),
         ),
     )
-    for t in unresolved:
-        need("unresolved thread: " + thread_text(t))
-    blocked = [
-        f"{r} {got.get(r) or 'no verdict'}"
-        for r in required
-        if got.get(r) != "clear" and not (got.get(r) == "findings" and signed)
-    ]
-    blocked += [
-        "findings from " + r
-        for r, g in got.items()
-        if g == "findings" and r not in required and not signed
-    ]
-    for r in required:
-        if got.get(r) == "findings" and not signed:
-            need(
-                f"{r} findings on {head[:10]}: read and fix, or answer and resolve then sweep --signed-off"
-            )
-    blocked += [f"{len(unresolved)} unresolved thread(s)"] * bool(unresolved) + [
-        "failing checks"
-    ] * bool(failing)
-    blocked += [f"{len(held)} hold(s) under needs you"] * bool(held and not blocked)
-    if blocked:
-        if mutate and auto:
+    notes.extend(gate.notes)
+    for what in gate.needs:
+        need(what)
+    if gate.should_disable_auto_merge:
+        disable_auto(e, notes)
+    if not gate.should_run_land_check:
+        line["action"] = gate.action_text
+        return line
+
+    if draining and v.get("mergeStateStatus") == "DIRTY":
+        if auto:
             disable_auto(e, notes)
-        line["action"] = "waiting: " + "; ".join(blocked)
+        need("merge conflict on main, resume the lane")
+        line["action"] = "conflict"
         return line
-    if e.get("hold"):
-        if mutate and auto:
-            disable_auto(e, notes)
-        line["action"] = f"held ({e['hold'].get('reason')}): run-drive arm --lane {e['lane']}"
+    if draining and v.get("mergeStateStatus") == "BEHIND":
+        line["sync"] = True
         return line
-    if not mutate:
-        line["action"] = "auto-merge on" if auto else "observed (no GitHub writes)"
-        return line
-    kept = auto and (e.get("auto_merge") or {}).get("head") == head
-    if auto and not kept:
-        disable_auto(e, notes)  # an out-of-band arm needs a fresh landing decision
-    if not os.path.isdir(e["worktree"]):
-        if kept:
-            disable_auto(e, notes)
-        need("lane checkout unavailable: run open from an available checkout")
-        line["action"] = "held"
-        return line
+    kept = gate.keep_existing_auto_merge
+    recovery = gate.recovery_designated
     flags = ["--signed-off", signed] if signed else []
     local = e.get("local_gate_checked", "")
     if isinstance(local, str) and local.startswith(f"{head}:"):
@@ -1662,53 +3359,156 @@ def sweep_one(e, signed, report, mutate=True, repair_main=None, *, run_dir=None)
             + flags,
             check=False,
         )
-        landable = rc.returncode == 0 or (
-            not recovery and rc.returncode == 4 and pending and can_arm_early(e, head, signed)
+        early = (
+            not recovery
+            and rc.returncode == 4
+            and bool(pending)
+            and can_arm_early(e, head, signed, v)
         )
+        landable = rc.returncode == 0 or early
+        recovery_recheck_ok = True
+        recheck_auto = auto
         if recovery and landable:
             latest = view(e)
-            if not recovery_matches(e, latest, repair_main, default):
-                if latest["state"] == "OPEN" and latest.get("autoMergeRequest") is not None:
-                    disable_auto(e, notes)
-                need("default-branch recovery no longer matches the live pull request")
-                line["action"] = "held"
-                return line
-            notes.append(f"designated default-branch recovery at {head}")
+            if latest.get("headRefOid") != evidence.get("head"):
+                evidence.update(head=latest.get("headRefOid"), checks=None, verdict=None)
+            recovery_recheck_ok = recovery_matches(e, latest, repair_main, default_branch)
+            recheck_auto = (
+                latest["state"] == GitHubPRState.OPEN and latest.get("autoMergeRequest") is not None
+            )
     except Fail, OSError, ValueError:
         if kept:
             disable_auto(e, notes)
         raise
-    said = (rc.stdout + rc.stderr).strip().splitlines()
-    if landable:
-        if kept:
-            line["action"] = "auto-merge on"
-            return line
-        run(
-            [
-                "gh",
-                "pr",
-                "merge",
-                str(e["pr"]),
-                "-R",
-                e["repo"],
-                "--auto",
-                "--squash",
-                "--match-head-commit",
-                head,
-            ]
-        )
-        e["auto_merge"] = {"head": head, "at": iso(now())}
-        e["auto_merge_live"] = True
-        line["action"] = f"auto-merge enabled at {head}"
-    else:
+    said = tuple((rc.stdout + rc.stderr).strip().splitlines())
+    # run-check reports guarded paths even when the root signed off. A carried
+    # review or a sign-off cannot substitute for a verdict on these exact bytes.
+    if raw_verdict is None and any(part.startswith("guarded-path:") for part in said):
         if kept:
             disable_auto(e, notes)
-        if rc.returncode == 4:
-            line["action"] = "waiting: " + "; ".join(said)
-        else:
-            need(f"run-check land exited {rc.returncode}: " + " | ".join(said))
-            line["action"] = "refused by run-check"
+        need(f"guarded path requires an exact-head review verdict on {head}")
+        line["action"] = "held for guarded-path review"
+        return line
+    land = evaluate_land_result(
+        dc_replace(
+            gate_obs,
+            auto_merge_live=recheck_auto if recovery and not recovery_recheck_ok else auto,
+            run_check_code=rc.returncode,
+            run_check_lines=said,
+            can_arm_early=early,
+            recovery_recheck_ok=recovery_recheck_ok,
+        ),
+        kept=kept,
+        recovery=recovery,
+    )
+    notes.extend(land.notes)
+    for what in land.needs:
+        need(what)
+    if land.should_disable_auto_merge:
+        disable_auto(e, notes)
+    if land.should_arm_auto_merge:
+        command = ["gh", "pr", "merge", str(e["pr"]), "-R", e["repo"]]
+        pinned = ["--squash", "--match-head-commit", head]
+        result = run([*command, "--auto", *pinned], check=False)
+        if result.returncode:
+            # Do not retry an ambiguous network failure as a direct merge.
+            message = (result.stderr or result.stdout).strip()
+            if (
+                not re.search(r"auto.?merge|enablePullRequestAutoMerge", message, re.IGNORECASE)
+                or early
+            ):
+                raise Fail(f"cannot enable auto-merge: {message[:300]}")
+            current = view(e)
+            if (
+                current.get("state") != "OPEN"
+                or current.get("isDraft")
+                or current.get("mergeStateStatus") != "CLEAN"
+                or current.get("baseRefName") != "main"
+                or current.get("headRefOid") != head
+            ):
+                raise Fail("direct merge requires the same clean main-bound head", "not-ready")
+            run([*command, *pinned])
+            if run_dir:
+                ledger(
+                    run_dir,
+                    "armed",
+                    repo=e["repo"],
+                    pr=e["pr"],
+                    lane=e["lane"],
+                    head=head,
+                    action="direct",
+                )
+            notes.append(f"merged directly at {head}")
+            line["action"] = "direct merge requested"
+            return line
+        e["auto_merge"] = AutoMergeRecord(head=head, at=iso(now())).to_dict()
+        e["auto_merge_live"] = True
+        if run_dir:
+            ledger(run_dir, "armed", repo=e["repo"], pr=e["pr"], lane=e["lane"], head=head)
+    line["action"] = land.action_text
     return line
+
+
+def delivery_checks(rows, gate):
+    """A green observation needs a readable required set, also seen in the full check list."""
+    if not gate:
+        return None
+    names = {c.get("name") for c in gate}
+    selected = [c for c in rows if c.get("name") in names]
+    checked = [*gate, *selected]
+    buckets = {c.get("bucket") for c in checked}
+    for bucket in ("fail", "cancel", "pending", "skipping"):
+        if bucket in buckets:
+            return "skip" if bucket == "skipping" else bucket
+    states = {c.get("state") for c in checked}
+    if "SKIPPED" in states:
+        return "skip"
+    if (
+        all(names)
+        and names == {c.get("name") for c in selected}
+        and buckets == {"pass"}
+        and states == {"SUCCESS"}
+    ):
+        return "pass"
+    return None
+
+
+def delivery_outcomes(st, lines):
+    """Only the PRs observed on this pass. Never infer a repair count or reconstruct old origins."""
+    outcomes = []
+    for line in lines:
+        entry = st.data["prs"][line["lane"]]
+        evidence = entry["delivery"]
+        head = evidence.get("head") or line["head"]
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            continue
+        repairs = entry.get("repairs")
+        if (
+            type(repairs) is not int
+            or repairs < 0
+            or entry.get("adopted")
+            or entry.get("repair_history_incomplete")
+        ):
+            repairs = None
+        origins = entry.get("origins") or {None: None}
+        for sha, digest in origins.items():
+            outcomes.append(
+                {
+                    "repo": entry["repo"],
+                    "pr": entry["pr"],
+                    "sha": sha,
+                    "patch_sha256": digest,
+                    "head": head,
+                    "review_head": evidence.get("review_head"),
+                    "verdict": evidence.get("verdict")
+                    if evidence.get("review_head") == head
+                    else None,
+                    "checks": evidence.get("checks"),
+                    "merged": line["state"] == GitHubPRState.MERGED,
+                    "repairs": repairs,
+                }
+            )
+    return outcomes
 
 
 def refresh(a, st, mutate):
@@ -1717,31 +3517,38 @@ def refresh(a, st, mutate):
     lines, needs = [], []
     adopt(a, st, needs)
     for lane, e in sorted(st.data["prs"].items()):
-        if not st.owns(e) or e["status"] == "merged":
+        if not st.owns(e) or (
+            e["status"] == "merged" and not (mutate and e.get("cleanup_pending"))
+        ):
             continue
         need = lambda what, lane=lane, e=e: needs.append(
             {"lane": lane, "pr": e["pr"], "what": what}
         )
-        if mutate and lane in local:
-            if local[lane].partition(":")[0] != e["head"]:
-                need("local-gate attestation does not match the recorded head")
-            else:
-                e["local_gate_checked"] = local[lane]
+        if mutate and lane in local and local[lane].partition(":")[0] != e["head"]:
+            need("local-gate attestation does not match the recorded head")
         try:
-            lines.append(
-                sweep_one(
-                    e,
-                    signed.get(lane),
-                    need,
-                    mutate,
-                    getattr(a, "repair_main", None),
-                    run_dir=os.path.dirname(st.path),
+            with lane_operation(a.run, lane):
+                # A concurrent repair may have finished while another PR was being checked.
+                with State(a.run, lock=False) as live:
+                    if live.data["prs"].get(lane) != st.before["prs"].get(lane):
+                        need("ledger changed during refresh; read again")
+                        continue
+                if mutate and lane in local and local[lane].partition(":")[0] == e["head"]:
+                    e["local_gate_checked"] = local[lane]
+                lines.append(
+                    sweep_one(
+                        e,
+                        signed.get(lane),
+                        need,
+                        mutate,
+                        getattr(a, "repair_main", None),
+                        run_dir=os.path.dirname(st.path),
+                        st=st,
+                    )
                 )
-            )
+                st.save()
         except Fail as err:
             need(f"error: {err}")
-        if mutate:
-            st.save()
     return lines, needs
 
 
@@ -1753,14 +3560,54 @@ def cmd_sweep(a, st):
     return refresh(a, st, mutate=True)
 
 
-def cmd_answer(a, st):
-    e, out = st.lane(a.lane), []
-    pat = re.compile(a.match)
+def read_answers(path: str) -> list[tuple[re.Pattern[str], str]]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError) as err:
+        raise Fail(f"cannot read --answers file {path}: {err}", "invalid-input") from err
+    if isinstance(raw, dict) and isinstance(raw.get("answers"), list):
+        raw = raw["answers"]
+    if not isinstance(raw, list):
+        raise Fail("--answers must be a JSON list of {match, reply} objects", "invalid-input")
+    out: list[tuple[re.Pattern[str], str]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise Fail(
+                f"--answers[{idx}] must have non-empty string match and reply",
+                "invalid-input",
+            )
+        match_raw = item.get("match")
+        reply_raw = item.get("reply")
+        if (
+            not isinstance(match_raw, str)
+            or not match_raw
+            or not isinstance(reply_raw, str)
+            or not reply_raw.strip()
+        ):
+            raise Fail(
+                f"--answers[{idx}] must have non-empty string match and reply",
+                "invalid-input",
+            )
+        try:
+            pat: re.Pattern[str] = re.compile(str(match_raw))
+        except re.PatternError as err:
+            raise Fail(f"--answers[{idx}] invalid match regex: {err}", "invalid-input") from err
+        out.append((pat, str(reply_raw)))
+    return out
+
+
+def answer_threads(e, pairs: list[tuple[re.Pattern[str], str]]) -> list[str]:
+    if not pairs:
+        return []
+    out: list[str] = []
     for t in threads(e):
+        if t.get("isResolved"):
+            continue
         c = (t["comments"]["nodes"] or [{}])[0]
-        if t.get("isResolved") or not (
-            pat.search(thread_body(t)) or pat.search(thread_text(t))
-        ):  # what sweep shows
+        body, text = thread_body(t), thread_text(t)
+        reply = next((r for pat, r in pairs if pat.search(body) or pat.search(text)), None)
+        if reply is None:
             continue
         run(
             [
@@ -1768,11 +3615,17 @@ def cmd_answer(a, st):
                 "api",
                 f"repos/{e['repo']}/pulls/{e['pr']}/comments/{c['databaseId']}/replies",
                 "-f",
-                f"body={a.reply}",
+                f"body={reply}",
             ]
         )
         run(["gh", "api", "graphql", "-f", f"id={t['id']}", "-f", f"query={RESOLVE_Q}"])
-        out.append("answered and resolved: " + thread_text(t))
+        out.append("answered and resolved: " + text)
+    return out
+
+
+def cmd_answer(a, st):
+    e = st.lane(a.lane)
+    out = answer_threads(e, [(re.compile(a.match), a.reply)])
     return {"lane": a.lane, "pr": e["pr"], "answered": out}, []
 
 
@@ -1785,20 +3638,36 @@ def cmd_arm(a, st):
     needs = []
     line = sweep_one(
         e,
-        None,
+        a.signed_off,
         lambda what: needs.append({"lane": a.lane, "pr": e["pr"], "what": what}),
         run_dir=os.path.dirname(st.path),
+        st=st,
     )
     line["notes"].insert(0, "hold cleared" if held else "no hold was recorded")
     return line, needs
 
 
+def transition_repair_start(
+    pr: PRRecord,
+    *,
+    github_state: GitHubPRState,
+    auto_merge_live: bool,
+) -> tuple[PRRecord, bool]:
+    if github_state != GitHubPRState.OPEN:
+        raise Fail(f"#{pr.pr} is {github_state}, not open", "not-ready")
+    updated = dc_replace(pr, auto_merge=None, auto_merge_live=False, repair_pending=True)
+    return updated, auto_merge_live
+
+
 def cmd_repair_start(a, st):
     e, notes = st.lane(a.lane), []
     v = view(e)
-    if v["state"] != "OPEN":
-        raise Fail(f"#{e['pr']} is {v['state']}, not open", "not-ready")
-    if v.get("autoMergeRequest") is not None:
+    _, should_disarm = transition_repair_start(
+        PRRecord.from_dict(e),
+        github_state=GitHubPRState(v["state"]),
+        auto_merge_live=v.get("autoMergeRequest") is not None,
+    )
+    if should_disarm:
         disable_auto(e, notes)
     e.update(auto_merge=None, auto_merge_live=False, repair_pending=True)
     return {
@@ -1810,31 +3679,292 @@ def cmd_repair_start(a, st):
     }, []
 
 
+def transition_repair_pushed(
+    pr: PRRecord,
+    *,
+    github_state: GitHubPRState,
+    live_head: str,
+    auto_merge_live: bool,
+) -> tuple[PRRecord, bool, bool, tuple[str, ...]]:
+    # The same head is accepted once, to retry a Codex request that failed after the repair was recorded:
+    # the round is already counted and the head has no Codex request.
+    retry = live_head == pr.head and pr.repairs > 0 and not pr.asks_for("codex", pr.head)
+    if github_state != GitHubPRState.OPEN or (live_head == pr.head and not retry):
+        raise Fail(
+            f"#{pr.pr} is {github_state} at the recorded head {pr.head}: push the repair first",
+            "not-ready",
+        )
+    notes: list[str] = []
+    if retry:
+        notes.append(
+            f"repair round {pr.repairs} already counted: retrying the codex request for {pr.head[:10]}"
+        )
+        updated = dc_replace(pr, repair_pending=False, reviewers=("codex",))
+    else:
+        repairs = pr.repairs + 1
+        if repairs > 2:
+            notes.append(f"repair round {repairs}: the review rule caps a pull request at two")
+        updated = dc_replace(
+            pr,
+            head=live_head,
+            repairs=repairs,
+            repair_pending=False,
+            reviewers=("codex",),
+        )
+    return updated, auto_merge_live, retry, tuple(notes)
+
+
+def transition_repair(
+    pr: PRRecord,
+    *,
+    github_state: GitHubPRState,
+    target_head: str,
+    auto_merge_live: bool,
+) -> tuple[PRRecord, bool, bool, bool, tuple[str, ...]]:
+    """Pure transition for single-step idempotent `run-drive repair`.
+
+    Returns (updated_pr, should_disarm, head_changed, should_ask_codex, notes).
+    """
+    if github_state != GitHubPRState.OPEN:
+        raise Fail(f"#{pr.pr} is {github_state}, not open", "not-ready")
+    needs_review = bool(pr.reviewers)
+    notes: list[str] = []
+    if target_head == pr.head:
+        if pr.repairs == 0:
+            raise Fail(
+                f"#{pr.pr} is still at the recorded head {pr.head}: commit or push the repair first",
+                "not-ready",
+            )
+        already_asked = bool(pr.asks_for("codex", pr.head))
+        should_ask = needs_review and not already_asked
+        if should_ask:
+            notes.append(
+                f"repair round {pr.repairs} already counted: retrying the codex request for {pr.head[:10]}"
+            )
+        elif needs_review:
+            notes.append(
+                f"repair round {pr.repairs} already recorded and codex already asked for {pr.head[:10]}"
+            )
+        else:
+            notes.append(f"repair round {pr.repairs} already recorded for {pr.head[:10]}")
+        armed_for_head = pr.auto_merge is not None and pr.auto_merge.head == pr.head
+        should_disarm = auto_merge_live and (should_ask or not armed_for_head)
+        updated = dc_replace(
+            pr,
+            repair_pending=False,
+            auto_merge=None if should_disarm else pr.auto_merge,
+            auto_merge_live=False if should_disarm else auto_merge_live,
+        )
+        return updated, should_disarm, False, should_ask, tuple(notes)
+    repairs = pr.repairs + 1
+    if repairs > 2:
+        notes.append(f"repair round {repairs}: the review rule caps a pull request at two")
+    if not needs_review:
+        notes.append("review not required: codex not asked")
+    updated = dc_replace(
+        pr,
+        head=target_head,
+        repairs=repairs,
+        repair_pending=False,
+        auto_merge=None,
+        auto_merge_live=False,
+    )
+    should_ask = needs_review and not bool(pr.asks_for("codex", target_head))
+    return updated, auto_merge_live, True, should_ask, tuple(notes)
+
+
+def cmd_repair_single(a, st):
+    """Single-step idempotent repair: disarm, push (unless --no-push), answer, record, ask Codex once."""
+    e, notes = st.lane(a.lane), []
+    answers = read_answers(a.answers) if a.answers else []
+    wt = ""
+    local_head: str | None = None
+    if not a.no_push:
+        wt = os.path.abspath(a.worktree) if a.worktree else (e.get("worktree") or "")
+        if not wt or not os.path.isdir(wt):
+            raise Fail(
+                f"lane checkout unavailable for {a.lane}: pass --worktree <path> or --no-push",
+                "invalid-input",
+            )
+        local_head = run(["git", "-C", wt, "rev-parse", "HEAD"]).stdout.strip()
+        local_branch = run(["git", "-C", wt, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+        if local_branch != e["branch"]:
+            raise Fail(
+                f"{wt} is on {local_branch}, expected lane branch {e['branch']}",
+                "invalid-branch",
+            )
+        if st.data.get("owners", {}).get(a.lane, {}).get("owner") == "coordinator":
+            at = run(
+                ["git", "-C", wt, "ls-remote", "origin", f"refs/heads/{e['branch']}"]
+            ).stdout.split()
+            if at[:1] != [local_head]:
+                raise Fail(
+                    f"lane {a.lane} is owned by the coordinator, which has not pushed {local_head}: hand it back first",
+                    "not-owner",
+                )
+    elif a.worktree:
+        wt = os.path.abspath(a.worktree)
+
+    v = view(e)
+    gh_state = GitHubPRState(v["state"])
+    live_head = v["headRefOid"]
+    auto_live = v.get("autoMergeRequest") is not None
+    needs_push = bool(not a.no_push and local_head is not None and local_head != live_head)
+    target_head = local_head if (not a.no_push and local_head is not None) else live_head
+
+    strict = a.verb in ("push-next", "sync-pr")
+    if strict:
+        if (
+            gh_state != GitHubPRState.OPEN
+            or v.get("baseRefName") != "main"
+            or live_head != e["head"]
+            or v.get("headRefName") != e["branch"]
+            or v.get("isCrossRepository")
+            or (a.head and a.head != live_head)
+        ):
+            raise Fail("expected recorded head of the open main-bound PR", "head-mismatch")
+        if (
+            gh_one("repo", "view", "--json", "nameWithOwner", cwd=wt)["nameWithOwner"].casefold()
+            != e["repo"].casefold()
+        ):
+            raise Fail("lane checkout belongs to another repository", "not-owner")
+        if (
+            e["branch"] == "main"
+            or st.data.get("owners", {}).get(a.lane, {}).get("owner") == "coordinator"
+        ):
+            raise Fail("not a root-owned lane branch", "not-owner")
+        main = refresh_main(wt)
+        if a.verb == "sync-pr":
+            if local_head != live_head:
+                raise Fail("local and live heads differ", "head-mismatch")
+            local_head = target_head = sync_base(wt, live_head, main)
+            needs_push = target_head != live_head
+        if not needs_push:
+            # A previous push may have succeeded before its review comment failed.
+            # A base-only sync has no counted repair, so use the saved request SHA.
+            if e.get("pending_review") == live_head and not review_carry(e, live_head):
+                current = view(e)
+                if (
+                    current["state"] != "OPEN"
+                    or current.get("isDraft")
+                    or current.get("baseRefName") != "main"
+                    or current["headRefOid"] != live_head
+                ):
+                    raise Fail("review retry needs the same ready head", "head-mismatch")
+                if current.get("autoMergeRequest") is not None:
+                    disable_auto(e, notes)
+                ask(e, "codex", live_head, notes)
+                st.save()
+            return {
+                "lane": a.lane,
+                "pr": e["pr"],
+                "head": live_head,
+                "pushed": False,
+                "action": "unchanged",
+                "notes": notes,
+            }, []
+        if run(
+            ["git", "-C", wt, "merge-base", "--is-ancestor", live_head, target_head], check=False
+        ).returncode:
+            raise Fail("new head must descend from the recorded head", "head-mismatch")
+        privacy_sweep(wt, main, target_head, "")
+    updated, should_disarm, head_changed, should_ask, transition_notes = transition_repair(
+        PRRecord.from_dict(e),
+        github_state=gh_state,
+        target_head=target_head,
+        auto_merge_live=auto_live,
+    )
+    if should_disarm or (needs_push and auto_live):
+        disable_auto(e, notes)
+        st.save()
+
+    pushed = False
+    if needs_push:
+        assert local_head is not None
+        if strict:
+            remote = run(
+                ["git", "-C", wt, "ls-remote", "origin", f"refs/heads/{e['branch']}"]
+            ).stdout.split()
+            current = view(e)
+            if (
+                remote[:1] != [live_head]
+                or current["headRefOid"] != live_head
+                or current.get("autoMergeRequest") is not None
+                or current["state"] != "OPEN"
+                or current.get("baseRefName") != "main"
+            ):
+                raise Fail("remote head or merge state moved before push", "head-mismatch")
+        run(["git", "-C", wt, "push", "-q", "origin", f"{local_head}:refs/heads/{e['branch']}"])
+        pushed = True
+        notes.append(f"pushed {local_head[:10]} to {e['branch']}")
+        v = view(e)
+        if v["state"] != "OPEN":
+            raise Fail(f"#{e['pr']} is {v['state']}, not open", "not-ready")
+        if v["headRefOid"] != local_head:
+            raise Fail(
+                f"#{e['pr']} head is {v['headRefOid']}, not the pushed {local_head}; nobody asked",
+                "head-mismatch",
+            )
+        if v.get("autoMergeRequest") is not None:
+            disable_auto(e, notes)
+
+    e.pop("repair_pending", None)
+    if wt and os.path.isdir(wt):
+        e["worktree"] = wt
+    if head_changed:
+        if strict:
+            if should_ask:
+                e["pending_review"] = updated.head
+            ledger(
+                a.run,
+                "carry-log",
+                repo=e["repo"],
+                lane=a.lane,
+                pr=e["pr"],
+                action=a.verb,
+                old=e["head"],
+                new=updated.head,
+            )
+        e.update(
+            head=updated.head,
+            repairs=e["repairs"] if a.verb == "sync-pr" else updated.repairs,
+            auto_merge=None,
+            auto_merge_live=False,
+        )
+    notes.extend(transition_notes)
+    st.save()
+
+    answered = answer_threads(e, answers)
+    if should_ask:
+        ask(e, "codex", e["head"], notes)
+        st.save()
+    return {
+        "lane": a.lane,
+        "pr": e["pr"],
+        "head": e["head"],
+        "repairs": e["repairs"],
+        "pushed": pushed,
+        "answered": answered,
+        "notes": notes,
+    }, []
+
+
 def cmd_repair(a, st):
     e, notes = st.lane(a.lane), []
     v = view(e)
-    # The same head is accepted once, to retry a Codex request that failed after the repair was recorded:
-    # the round is already counted and the head has no Codex request.
-    retry = (
-        v["headRefOid"] == e["head"] and e.get("repairs", 0) > 0 and not asks(e, "codex", e["head"])
+    updated, should_disarm, retry, transition_notes = transition_repair_pushed(
+        PRRecord.from_dict(e),
+        github_state=GitHubPRState(v["state"]),
+        live_head=v["headRefOid"],
+        auto_merge_live=v.get("autoMergeRequest") is not None,
     )
-    if v["state"] != "OPEN" or (v["headRefOid"] == e["head"] and not retry):
-        raise Fail(
-            f"#{e['pr']} is {v['state']} at the recorded head {e['head']}: push the repair first",
-            "not-ready",
-        )
-    if v.get("autoMergeRequest") is not None:
+    if should_disarm:
         disable_auto(e, notes)
     e.pop("repair_pending", None)
-    e["reviewers"] = ["codex"]
-    if retry:
-        notes.append(
-            f"repair round {e['repairs']} already counted: retrying the codex request for {e['head'][:10]}"
-        )
-    else:
-        e.update(head=v["headRefOid"], repairs=e.get("repairs", 0) + 1)
-        if e["repairs"] > 2:
-            notes.append(f"repair round {e['repairs']}: the review rule caps a pull request at two")
+    e["reviewers"] = list(updated.reviewers)
+    if not retry:
+        e.update(head=updated.head, repairs=updated.repairs)
+    notes.extend(transition_notes)
     st.save()
     ask(e, "codex", e["head"], notes)
     return {"lane": a.lane, "pr": e["pr"], "head": e["head"], "notes": notes}, []
@@ -1863,6 +3993,17 @@ def cmd_carry_review(a, st):
         raise Fail("no earlier clear Codex verdict on the named commit", "not-ready")
     check_head()
     mark = apply_carry(e, a.reviewed, a.head, a.kind, a.reason)
+    ledger(
+        a.run,
+        "carry-log",
+        repo=e["repo"],
+        pr=e["pr"],
+        lane=a.lane,
+        action="carry-review",
+        old=a.reviewed,
+        new=a.head,
+        reason=a.reason,
+    )
     return {
         "lane": a.lane,
         "pr": e["pr"],
@@ -1980,9 +4121,8 @@ def required_green_at(rows, names):
     return max(stamps, key=when) if stamps else None
 
 
-def check_snapshot(e, rows):
+def check_snapshot(rows, gate):
     failing, pending = map(sorted, check_buckets(rows))
-    gate = gate_rows_of(e)
     gated = sorted(c["name"] for c in gate if c.get("bucket") == "pending") if gate else None
     names = {c["name"] for c in gate} if gate else None
     # Completion times distinguish a rerun from an unchanged result.
@@ -2001,8 +4141,10 @@ def snapshot(e):
     v = view(e)
     snap = {"state": v["state"], "head": v["headRefOid"]}
     if v["state"] != "OPEN":
+        if v["state"] == GitHubPRState.MERGED:
+            snap["merged_at"] = normalize_ts(v.get("mergedAt"))
         return snap
-    snap.update(check_snapshot(e, read_checks(e)))
+    snap.update(check_snapshot(read_checks(e), gate_rows_of(e)))
     if e["reviewers"]:
         verdict, _, refused = codex_read(e, v["headRefOid"])
         snap.update(
@@ -2022,103 +4164,772 @@ def reruns(old, new):
     ]
 
 
-def changes(old, new):
-    """The ledger changes between two snapshots of one pull request: checks done, verdict, merge, finding."""
-    out = []
-    if old["state"] != new["state"]:
+def diff_wait_snapshots(old: WaitSnapshot, new: WaitSnapshot) -> tuple[str, ...]:
+    """Pure wake diff between two typed snapshots of one pull request."""
+    out: list[str] = []
+    if old.state != new.state:
         out.append(
-            {"MERGED": "merged", "CLOSED": "closed without merging"}.get(
-                new["state"], f"state {new['state']}"
-            )
+            {
+                GitHubPRState.MERGED: "merged",
+                GitHubPRState.CLOSED: "closed without merging",
+            }.get(new.state, f"state {new.state}")
         )
-    if old["head"] != new["head"]:
-        out.append(f"head moved to {new['head'][:10]}")
-    if new["state"] != "OPEN" or old["state"] != "OPEN" or old["head"] != new["head"]:
-        return out
-    if old["gate_pending"] and not new["gate_pending"]:
+    if old.head != new.head:
+        out.append(f"head moved to {new.head[:10]}")
+    if new.state != GitHubPRState.OPEN or old.state != GitHubPRState.OPEN or old.head != new.head:
+        return tuple(out)
+    if old.gate_pending and not new.gate_pending:
         out.append(
             "checks finished"
-            + (f", failing: {', '.join(new['failing'])}" if new["failing"] else ", none failing")
+            + (f", failing: {', '.join(new.failing)}" if new.failing else ", none failing")
         )
-    elif not (old["gate_pending"] or new["gate_pending"]) and (rerun := reruns(old, new)):
-        out += rerun
-    elif set(new["failing"]) - set(old["failing"]):
-        out.append("check failing: " + ", ".join(sorted(set(new["failing"]) - set(old["failing"]))))
-    if old.get("verdict") != new.get("verdict"):
-        out.append(f"codex verdict {new.get('verdict') or 'withdrawn'}")
-    if new.get("refused") and old.get("refused") != new.get("refused"):
-        out.append(f"codex request refused: {new['refused']}")
-    fresh = set(new["threads"]) - set(old["threads"])
+    elif not (old.gate_pending or new.gate_pending):
+        rerun_notes = [
+            f"check {n} rerun: {o[0]} -> {c[0]}"
+            for n, c in sorted(new.runs.items())
+            if (o := old.runs.get(n)) and o[0] != "pending" and c[0] != "pending" and o != c
+        ]
+        if rerun_notes:
+            out.extend(rerun_notes)
+        elif set(new.failing) - set(old.failing):
+            out.append("check failing: " + ", ".join(sorted(set(new.failing) - set(old.failing))))
+    elif set(new.failing) - set(old.failing):
+        out.append("check failing: " + ", ".join(sorted(set(new.failing) - set(old.failing))))
+    if old.verdict != new.verdict:
+        out.append(f"codex verdict {new.verdict or 'withdrawn'}")
+    if new.refused and old.refused != new.refused:
+        out.append(f"codex request refused: {new.refused}")
+    fresh = set(new.threads) - set(old.threads)
     if fresh:
         out.append(f"{len(fresh)} new unresolved thread(s)")
-    return out
+    return tuple(out)
+
+
+def changes(old, new):
+    """The ledger changes between two snapshots of one pull request: checks done, verdict, merge, finding."""
+    return list(diff_wait_snapshots(WaitSnapshot.from_dict(old), WaitSnapshot.from_dict(new)))
+
+
+def verdict_timeout_at(pr: PRRecord, snap: WaitSnapshot) -> dt.datetime | None:
+    """When an open PR's 10-minute post-green Codex verdict clock expires, or None if not ticking."""
+    if (
+        snap.state != GitHubPRState.OPEN
+        or snap.head != pr.head
+        or not pr.reviewers
+        or snap.verdict is not None
+        or snap.refused is not None
+        or not snap.required_green_at
+        or evaluate_review_carry(pr, snap.head) is not None
+    ):
+        return None
+    asked = pr.asks_for("codex", snap.head)
+    if not asked:
+        return None
+    last_ask = asked[-1]
+    start = max(when(snap.required_green_at), when(last_ask.comment_at or last_ask.at))
+    return start + dt.timedelta(seconds=VERDICT_LIMIT_S)
+
+
+def verdict_due_since_sweep(pr: PRRecord, snap: WaitSnapshot) -> dt.datetime | None:
+    """The PR's post-green Codex verdict deadline if it had not already expired at the last sweep."""
+    due = verdict_timeout_at(pr, snap)
+    if due is None:
+        return None
+    if (
+        pr.wait_snapshot is not None
+        and pr.observed_at
+        and pr.wait_snapshot.head == pr.head
+        and verdict_timeout_at(pr, pr.wait_snapshot) == due
+        and when(pr.observed_at) >= due
+    ):
+        return None
+    return due
+
+
+def step_wait_poll(
+    state: WaitPollState,
+    lanes: dict[str, PRRecord],
+    observations: dict[str, WaitSnapshot | None],
+    *,
+    now_mono: float,
+    deadline: float,
+    interval: float,
+    timeout: int,
+    now_at: dt.datetime | None = None,
+    stall_at: dt.datetime | None = None,
+    stall_what: str | None = None,
+) -> WaitPollTransition:
+    """Pure one-tick transition of the wait polling state machine."""
+    next_baselines = dict(state.baselines)
+    found: list[dict[str, Any]] = []
+    failed = 0
+    for lane, pr in lanes.items():
+        cur = observations.get(lane)
+        if cur is None:
+            failed += 1
+            continue
+        old = next_baselines.get(lane)
+        if old is None:
+            if pr.wait_snapshot is not None and pr.wait_snapshot.head == pr.head:
+                old = pr.wait_snapshot
+            else:
+                # No comparable sweep observation: still notice a merge, close or moved head on the first read.
+                old = dc_replace(cur, state=str(GitHubPRState.OPEN), head=pr.head)
+        next_baselines[lane] = cur
+        for what in diff_wait_snapshots(old, cur):
+            found.append({"lane": lane, "pr": pr.pr, "what": what})
+        if (
+            now_at is not None
+            and (due := verdict_due_since_sweep(pr, cur)) is not None
+            and now_at >= due
+        ):
+            found.append(
+                {
+                    "lane": lane,
+                    "pr": pr.pr,
+                    "what": (
+                        f"no codex verdict ten minutes after required checks went green "
+                        f"at {cur.required_green_at} (not asked again)"
+                    ),
+                }
+            )
+    errors = state.consecutive_errors + 1 if failed == len(lanes) else 0
+    next_state = WaitPollState(baselines=next_baselines, consecutive_errors=errors)
+    if errors >= 3:
+        return WaitPollTransition(
+            outcome=WaitOutcome.ERROR_LIMIT,
+            next_state=next_state,
+            note="gh failed for every open pull request three reads running",
+        )
+    if (
+        now_at is not None
+        and stall_at is not None
+        and now_at >= stall_at
+        and failed < len(lanes)
+        and not any(c["what"] == "merged" for c in found)
+    ):
+        found.append(
+            {
+                "lane": "-",
+                "pr": 0,
+                "what": stall_what
+                or f"run stalled: limit {fmt_dur(STALL_LIMIT_S)} reached without a merge",
+            }
+        )
+    if found:
+        return WaitPollTransition(
+            outcome=WaitOutcome.CHANGED,
+            next_state=next_state,
+            changes=tuple(found),
+        )
+    left = deadline - now_mono
+    if left <= 0:
+        return WaitPollTransition(
+            outcome=WaitOutcome.DEADLINE,
+            next_state=next_state,
+            note=f"deadline: no change in {timeout}s",
+        )
+    sleep_s = min(interval, left)
+    if now_at is not None:
+        for lane, pr in lanes.items():
+            snap = next_baselines.get(lane)
+            if snap is not None and (due := verdict_due_since_sweep(pr, snap)) is not None:
+                until_due = (due - now_at).total_seconds()
+                if until_due > 0:
+                    sleep_s = min(sleep_s, until_due)
+        if stall_at is not None:
+            until_stall = (stall_at - now_at).total_seconds()
+            if until_stall > 0:
+                sleep_s = min(sleep_s, until_stall)
+    return WaitPollTransition(
+        outcome=WaitOutcome.POLL,
+        next_state=next_state,
+        sleep_seconds=sleep_s,
+    )
+
+
+def wait_wall_now(start_wall: dt.datetime, start_mono: float) -> dt.datetime:
+    elapsed = max(0.0, monotonic() - start_mono)
+    projected = start_wall + dt.timedelta(seconds=elapsed)
+    current = now()
+    return max(current, projected)
+
+
+def _bound_text(value: str, cap: int) -> str:
+    text = re.sub(r"\s+", " ", value).strip()
+    if len(text) <= cap:
+        return text
+    return text[: cap - 3] + "..."
+
+
+def _detect_friction_harness(run_dir: str) -> str:
+    path = os.path.join(run_dir, "AUTHORITY.md")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if m := AUTHORITY_ROOT_LINE.match(line):
+                    val = _bound_text(m.group(1), FRICTION_LANE_CAP)
+                    if val:
+                        return val
+    except OSError, UnicodeError:
+        pass
+    return "unknown"
+
+
+def _detect_friction_repo(run_dir: str) -> str:
+    origin = claim_origin(run_dir)
+    if origin:
+        return origin
+    top = run(["git", "-C", run_dir, "rev-parse", "--show-toplevel"], check=False)
+    if top.returncode == 0 and top.stdout.strip():
+        name = os.path.basename(top.stdout.strip())
+        if name:
+            return name
+    path = os.path.join(run_dir, "AUTHORITY.md")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            first = fh.readline()
+            if m := AUTHORITY_HEADER_LINE.match(first):
+                return _bound_text(m.group(1), FRICTION_LANE_CAP)
+    except OSError, UnicodeError:
+        pass
+    parent = os.path.dirname(os.path.abspath(run_dir))
+    if os.path.basename(parent) == "codex":
+        parent = os.path.dirname(parent)
+    return os.path.basename(parent) or "unknown"
+
+
+def _append_jsonl_line(path: str, line: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    locked = False
+    try:
+        lock_until = monotonic() + FRICTION_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                left = lock_until - monotonic()
+                if left <= 0:
+                    raise Fail(f"timed out acquiring append lock on {path}", "lock-held")
+                pause(min(left, FRICTION_LOCK_POLL_S))
+        view_bytes = memoryview(line)
+        written = 0
+        while written < len(view_bytes):
+            n = os.write(fd, view_bytes[written:])
+            if n <= 0:
+                raise OSError(f"short write to {path}")
+            written += n
+    finally:
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _encode_friction_line(entry: dict[str, Any]) -> bytes:
+    return (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _fit_friction_field(
+    entry: dict[str, Any], key: str, cap: int, *, allow_none: bool = False
+) -> bytes:
+    """Trim a string field in place by code points until the serialized UTF-8 line fits cap."""
+    line = _encode_friction_line(entry)
+    if len(line) <= cap:
+        return line
+    val = entry.get(key)
+    if not isinstance(val, str) or not val:
+        return line
+    lo, hi = 0, len(val) - 1
+    best_val: str | None = None
+    best_line: bytes | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if mid == 0:
+            candidate: str | None = None if allow_none else val[:1]
+        else:
+            prefix = val[:mid].rstrip()
+            candidate = (prefix + "...") if prefix else (None if allow_none else val[:1])
+        entry[key] = candidate
+        cand_line = _encode_friction_line(entry)
+        if len(cand_line) <= cap:
+            best_val = candidate
+            best_line = cand_line
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_line is not None:
+        entry[key] = best_val
+        return best_line
+    entry[key] = None if allow_none else val[:1]
+    return _encode_friction_line(entry)
+
+
+def _serialize_friction_entry(entry: dict[str, Any], cap: int = FRICTION_LINE_CAP) -> bytes:
+    """Serialize one friction entry strictly within cap UTF-8 bytes (including trailing newline)."""
+    line = _encode_friction_line(entry)
+    if len(line) <= cap:
+        return line
+    line = _fit_friction_field(entry, "evidence", cap, allow_none=True)
+    if len(line) <= cap:
+        return line
+    line = _fit_friction_field(entry, "summary", cap, allow_none=False)
+    if len(line) <= cap:
+        return line
+    raise Fail(
+        f"serialized friction entry exceeds {cap} bytes even after trimming",
+        "invalid-input",
+    )
+
+
+def cmd_friction(a) -> dict[str, Any]:
+    """Append one opt-in friction entry without acquiring state.json.lock."""
+    run_dir = os.path.abspath(a.run)
+    if not os.path.isdir(run_dir):
+        raise Fail(f"no such run folder: {run_dir}", "missing-run")
+    summary = _bound_text(a.summary, FRICTION_SUMMARY_CAP)
+    if not summary:
+        raise Fail("--summary must be non-empty", "usage")
+    lane = _bound_text(a.lane, FRICTION_LANE_CAP) if a.lane else ""
+    evidence = _bound_text(a.evidence, FRICTION_EVIDENCE_CAP) if a.evidence else ""
+    entry: dict[str, Any] = {
+        "ts": iso(now()),
+        "run": os.path.basename(run_dir),
+        "harness": _detect_friction_harness(run_dir),
+        "repo": _detect_friction_repo(run_dir),
+        "lane": lane or None,
+        "kind": a.kind,
+        "summary": summary,
+        "evidence": evidence or None,
+    }
+    line = _serialize_friction_entry(entry)
+    local_path = os.path.join(run_dir, "FRICTION.jsonl")
+    _append_jsonl_line(local_path, line)
+
+    mirror_env = os.environ.get(FRICTION_MIRROR_ENV)
+    if mirror_env is None:
+        mirror_path: str | None = os.path.expanduser(FRICTION_MIRROR_DEFAULT)
+    elif mirror_env.strip():
+        mirror_path = os.path.expanduser(mirror_env.strip())
+    else:
+        mirror_path = None
+
+    mirrored = False
+    warnings: list[str] = []
+    if mirror_path is not None:
+        if os.path.abspath(mirror_path) == os.path.abspath(local_path):
+            mirrored = True
+        else:
+            try:
+                _append_jsonl_line(mirror_path, line)
+                mirrored = True
+            except (OSError, Fail) as err:
+                warnings.append(f"mirror write failed ({mirror_path}): {err}")
+    return {
+        "path": local_path,
+        "mirror": mirror_path,
+        "mirrored": mirrored,
+        "entry": entry,
+        "warnings": warnings,
+    }
+
+
+def drain_publish(run_dir, st, folder):
+    """The root sets the checkout and review policy. A lane supplies only its return."""
+    plan = json.loads((folder / "publish.json").read_text())
+    wt = plan["worktree"]
+    if not os.path.isabs(wt) or set(plan) - {"worktree", "review"}:
+        raise Fail(
+            "expected an absolute worktree and optional review in publish.json", "invalid-input"
+        )
+    path = folder / "return.json"
+    if not path.exists():
+        return None
+    text = path.read_text()
+    rec, errors = run_check().validate_lane_return(text)
+    if errors or rec is None:
+        raise Fail(", ".join(errors), "invalid-input")
+    lane = folder.name
+    commits = set(re.findall(r"^Commit: ([0-9a-f]{40})$", text, re.MULTILINE))
+    if rec.get("sha"):
+        commits.add(rec["sha"])
+    if (
+        rec.get("lane") != lane
+        or rec.get("worktree") != wt
+        or rec.get("status") not in ("candidate", "complete")
+        or len(commits) != 1
+        or rec.get("exit") not in (None, 0)
+        or (
+            rec.get("status") == "complete"
+            and (not rec.get("check", "").strip() or rec.get("exit") != 0)
+        )
+        or rec.get("questions")
+    ):
+        raise Fail(
+            f"need a candidate or checked complete return with one commit from {lane} at {wt}: {rec.get('status')} {rec.get('questions', [])}",
+            "invalid-input",
+        )
+    returned = iso(dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC))
+    args = cli().parse_args(
+        [
+            "publish",
+            "--run",
+            run_dir,
+            "--lane",
+            lane,
+            "--worktree",
+            wt,
+            "--body",
+            str(folder / "PR.md"),
+            "--returned-at",
+            returned,
+            "--review",
+            plan.get("review", "Review: codex"),
+        ]
+    )
+    inputs = {
+        name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+        for name in run_check().DRAIN_FILES
+    }
+    _, needs = cmd_open(args, st, return_head=commits.pop())
+    if not needs:
+        st.lane(lane)["drain_inputs"] = inputs
+        st.lane(lane).pop("drain_publishing", None)
+        st.save()
+    return [need["what"] for need in needs]
+
+
+def drain_cancelled(st, e, row):
+    """Retry only the first cancellation of this required Actions run on this PR head."""
+    repo = e["repo"]
+    match = re.fullmatch(
+        rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)(?:/jobs?/\d+)?",
+        row.get("link") or "",
+        re.IGNORECASE,
+    )
+    if not match:
+        return False
+    rid = match[1]
+    info = gh_one("run", "view", rid, "-R", repo, "--json", "headSha,status,conclusion,attempt")
+    if info["headSha"] != e["head"]:
+        return False
+    if info["status"] != "completed":
+        return True
+    if info["conclusion"] != "cancelled" or info["attempt"] != 1:
+        return False
+    reruns = e.setdefault("drain_reruns", {})
+    if rid in reruns:
+        # The first attempt can still be visible briefly after GitHub accepted the rerun.
+        return (now() - when(reruns[rid])).total_seconds() < 120
+    reruns[rid] = iso(now())
+    st.save()  # A lost response or a restart must never spend a second rerun.
+    run(["gh", "run", "rerun", rid, "-R", repo])
+    return True
+
+
+def drain_lane(run_dir, st, folder, lane):
+    """One mechanical pass under the lane lock. Leave holds and repairs to the root."""
+    e = st.data["prs"].get(lane)
+    if st.data.get("owners", {}).get(lane, {}).get("owner") == "coordinator":
+        return None
+    if e and (
+        (e["status"] != "open" and not e.get("cleanup_pending"))
+        or not st.owns(e)
+        or any(e.get(k) for k in ("hold", "repair_pending", "adopted", "comparator"))
+    ):
+        return None
+    if not e or e.get("drain_publishing"):
+        needs = drain_publish(run_dir, st, folder)
+        if needs is None:
+            return {"lane": lane, "action": "awaiting return"}
+        e = st.lane(lane)
+        if needs:
+            return {"lane": lane, "pr": e["pr"], "head": e["head"], "needs": needs}
+    needs = []
+    line = sweep_one(e, None, needs.append, run_dir=run_dir, draining=True, st=st)
+    st.save()
+    if needs and needs[0].startswith("cannot verify default branch CI:"):
+        raise Fail(needs[0])
+    if line.pop("sync", False):
+        args = cli().parse_args(["sync-pr", "--run", run_dir, "--lane", lane, "--head", e["head"]])
+        result, issues = cmd_repair_single(args, st)
+        st.save()
+        line.update(head=result["head"], action="sync-pr")
+        needs.extend(i["what"] for i in issues)
+    required = line.pop("cancelled_required", [])
+    if required and needs and all(n.startswith("check failing: ") for n in needs):
+        failures = line["jobs"]
+        if all(
+            row.get("bucket") == "cancel" and row["name"] in required for row in failures
+        ) and all(drain_cancelled(st, e, row) for row in failures):
+            needs.clear()
+            line["action"] = "waiting for rerun"
+    if needs:
+        line["needs"] = needs
+    return line
+
+
+def drain_inbox(a, folder):
+    if not a.orca_run and not a.terminal:
+        return []
+    cli_path = os.environ.get("ORCA_CLI_COMMAND") or (
+        "orca-ide" if sys.platform.startswith("linux") else "orca"
+    )
+    mailbox = ["--run", a.orca_run] if a.orca_run else ["--terminal", a.terminal]
+    data = json.loads(run([cli_path, "orchestration", "check", *mailbox, "--json"]).stdout)
+    messages = data["result"]["messages"]
+    wake = []
+    for msg in messages:
+        if msg["type"] in ("question", "hold") or re.match(
+            r"^\s*\[?hold\b", msg.get("subject") or "", re.IGNORECASE
+        ):
+            wake.append(msg)
+        else:
+            ledger(folder, "info", message=msg)
+    return wake
+
+
+def drain_loop(a, folder, interval, deadline):
+    global read_deadline
+    failures = 0
+    merged = []
+    while monotonic() < deadline:
+        lane = None
+        try:
+            read_deadline = min(deadline, monotonic() + 120)
+            if mail := drain_inbox(a, folder):
+                return {"wake": "mail", "messages": mail, "merged": merged}, 0
+            st = State(a.run, lock=False)
+            clock = build_clock(st)
+            if clock["stalled"]:
+                return {
+                    "wake": "failure",
+                    "merged": merged,
+                    "needs": [stall_notice(clock)],
+                    "clock": clock,
+                }, 0
+            # A sync or repair since the last pass may have changed the named checks.
+            _named.clear()
+            # Process new returns before revisiting open PRs. Completed manifests are inert.
+            prs = st.data["prs"]
+            queued = {p.parent.name for p in folder.glob("*/publish.json")} - prs.keys()
+            watching = [
+                k for k, e in prs.items() if e["status"] == "open" or e.get("cleanup_pending")
+            ]
+            waiting = False
+            for lane in sorted(queued) + sorted(watching):
+                read_deadline = min(deadline, monotonic() + 120)
+                with lane_operation(a.run, lane), DriveState(a.run) as st:
+                    line = drain_lane(a.run, st, folder / lane, lane)
+                if line is None:
+                    continue
+                if line.get("needs"):
+                    return {
+                        "wake": "review"
+                        if line.get("findings")
+                        or (line.get("reviews") or {}).get("codex") == "findings"
+                        else "failure",
+                        "merged": merged,
+                        **line,
+                    }, 0
+                if line.get("state") == "MERGED":
+                    merged.append(line)
+                else:
+                    waiting = True
+            if not waiting:
+                return {"wake": "empty", "merged": merged}, 0
+            failures = 0
+            delay = min(interval, clock["stall_remaining_s"])
+        except Exception as err:  # noqa: BLE001
+            failures += 1
+            issue = str(err) or type(err).__name__
+            ledger(folder, "errors", lane=lane, error=issue, attempt=failures)
+            if failures >= 4 or (
+                isinstance(err, Fail)
+                and err.code not in ("tool-error", "lock-held", "lane-conflict")
+            ):
+                e = State(a.run, lock=False).data["prs"].get(lane, {}) if lane else {}
+                return {
+                    "wake": "failure",
+                    "merged": merged,
+                    "lane": lane,
+                    "head": e.get("head"),
+                    "pr": e.get("pr"),
+                    "needs": [issue],
+                }, 0
+            delay = min(60, 2**failures)
+        finally:
+            read_deadline = None
+        pause(min(delay, max(0, deadline - monotonic())))
+    return {"wake": "deadline", "merged": merged}, WAIT_TIMED_OUT
+
+
+def cmd_drain(a):
+    timeout, interval = duration(a.timeout), duration(a.interval)
+    if not interval or not timeout:
+        raise Fail("drain needs positive durations", "usage")
+    if not os.path.isdir(a.run):
+        raise Fail(f"no such run folder: {a.run}", "missing-run")
+    folder = Path(a.run) / "scratch" / "drain"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "drain.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as err:
+            raise Fail("another drain is running for this run", "lock-held") from err
+        return drain_loop(a, folder, interval, monotonic() + timeout)
 
 
 def cmd_wait(a):
     """Hold no lock and write nothing: sweep and the ledger stay free while the root waits."""
     _named.clear()
     st = State(a.run, lock=False)
+    start_mono = monotonic()
+    start_wall = now()
     lanes = {
         k: e for k, e in sorted(st.data["prs"].items()) if st.owns(e) and e["status"] == "open"
     }
     if not lanes:
-        return {
-            "changed": False,
-            "changes": [],
-            "note": "no open pull request in the ledger: nothing to wait for",
-        }, 0
+        clock = build_clock(st, now_at=start_wall, waited_s=0)
+        return (
+            {
+                "changed": False,
+                "changes": [],
+                "note": "no open pull request in the ledger: nothing to wait for",
+            },
+            0,
+            clock,
+        )
     timeout, interval = wait_timeout(a, lanes.values()), duration(a.interval)
     deadline = monotonic() + timeout  # the one deadline; no other clock ends the wait
+    stall_at = stall_deadline_at(st, start_wall)
     global read_deadline
     read_deadline = deadline  # and it bounds every gh read too
     try:
-        return wait_loop(lanes, timeout, interval, deadline)
+        result, code = wait_loop(
+            lanes,
+            timeout,
+            interval,
+            deadline,
+            st=st,
+            start_wall=start_wall,
+            start_mono=start_mono,
+            stall_at=stall_at,
+        )
     except Deadline:
-        return {
-            "changed": False,
-            "changes": [],
-            "note": f"deadline: no change in {timeout}s",
-        }, WAIT_TIMED_OUT
-    finally:
-        read_deadline = None
-
-
-def wait_loop(lanes, timeout, interval, deadline):
-    base, errors = {}, 0
-    while True:
-        found, failed = [], 0
-        for lane, e in lanes.items():
-            try:
-                cur = snapshot(e)
-            except Fail:
-                failed += 1
-                continue
-            old = base.get(lane)
-            if old is None:
-                old = e.get("wait_snapshot") or {}
-                if old.get("head") != e["head"]:
-                    # No comparable sweep observation: still notice a merge, close or moved head on the first read.
-                    old = dict(cur, state="OPEN", head=e["head"])
-            base[lane] = cur
-            found += [{"lane": lane, "pr": e["pr"], "what": w} for w in changes(old, cur)]
-        errors = errors + 1 if failed == len(lanes) else 0
-        if errors >= 3:
-            raise Fail("gh failed for every open pull request three reads running")
-        if found:
-            return {"changed": True, "changes": found}, 0
-        left = deadline - monotonic()
-        if left <= 0:
-            return {
+        result, code = (
+            {
                 "changed": False,
                 "changes": [],
                 "note": f"deadline: no change in {timeout}s",
+            },
+            WAIT_TIMED_OUT,
+        )
+    finally:
+        read_deadline = None
+    end_wall = wait_wall_now(start_wall, start_mono)
+    waited_s = max(0, int(monotonic() - start_mono))
+    clock = build_clock(st, now_at=end_wall, waited_s=waited_s)
+    return result, code, clock
+
+
+def wait_loop(
+    lanes,
+    timeout,
+    interval,
+    deadline,
+    *,
+    st=None,
+    start_wall=None,
+    start_mono=None,
+    stall_at=None,
+):
+    records = {lane: PRRecord.from_dict(e) for lane, e in lanes.items()}
+    poll_state = WaitPollState()
+    base_mono = monotonic() if start_mono is None else start_mono
+    base_wall = now() if start_wall is None else start_wall
+    while True:
+        observations: dict[str, WaitSnapshot | None] = {}
+        for lane, e in lanes.items():
+            try:
+                observations[lane] = WaitSnapshot.from_dict(snapshot(e))
+            except Fail:
+                observations[lane] = None
+        cur_mono = monotonic()
+        cur_wall = wait_wall_now(base_wall, base_mono)
+        stall_msg = (
+            stall_notice(build_clock(st, now_at=cur_wall))
+            if st is not None and stall_at is not None and cur_wall >= stall_at
+            else None
+        )
+        step = step_wait_poll(
+            poll_state,
+            records,
+            observations,
+            now_mono=cur_mono,
+            deadline=deadline,
+            interval=interval,
+            timeout=timeout,
+            now_at=cur_wall,
+            stall_at=stall_at,
+            stall_what=stall_msg,
+        )
+        poll_state = step.next_state
+        if step.outcome == WaitOutcome.ERROR_LIMIT:
+            raise Fail(step.note or "gh failed for every open pull request three reads running")
+        if step.outcome == WaitOutcome.CHANGED:
+            if st is not None:
+                # Reflect newly observed merges in the in-memory ledger for the returned clock; never write state.json.
+                seen_iso = iso(cur_wall)
+                for lane, obs in observations.items():
+                    if obs is not None and obs.state == GitHubPRState.MERGED:
+                        entry = st.data["prs"].get(lane)
+                        if entry is not None:
+                            entry["status"] = str(PRStatus.MERGED)
+                            entry.setdefault("merged_seen", seen_iso)
+                            entry["mergedAt"] = obs.merged_at or entry["merged_seen"]
+            return {"changed": True, "changes": list(step.changes)}, 0
+        if step.outcome == WaitOutcome.DEADLINE:
+            return {
+                "changed": False,
+                "changes": [],
+                "note": step.note or f"deadline: no change in {timeout}s",
             }, WAIT_TIMED_OUT
-        pause(min(interval, left))
+        assert step.sleep_seconds is not None
+        pause(step.sleep_seconds)
 
 
-def show(verb, result, needs, as_json):
+def show(verb, result, needs, as_json, *, clock=None, outcomes=None):
     if as_json:
-        print(json.dumps({"verb": verb, "result": result, "needs_you": needs}, indent=1))
+        payload: dict[str, Any] = {"verb": verb, "result": result, "needs_you": needs}
+        if outcomes is not None:
+            payload["outcomes"] = outcomes
+        if clock is not None:
+            payload["clock"] = clock
+        print(json.dumps(payload, indent=None if verb == "drain" else 1))
+        return
+    if verb == "next":
+        if result["closeout"]:
+            return
+        print(f"free slots: {result['free']}")
+        for row in result["candidates"]:
+            print(f"{row['issue']} {row['status']} {row['title']}")
+        for issue in result["dispatch"]:
+            print(f"dispatch {issue}")
+        for need in needs:
+            print(need["what"], file=sys.stderr)
+        return
+    if verb == "compact":
+        for row in result:
+            print(
+                f"{row['repo']}#{row['pr']} {row['state']} {row['head'][:10]} checks={row['checks']} review={row['review']} armed={row['armed']}"
+            )
+        for need in needs:
+            print(f"{need['lane']} #{need['pr']}: {need['what']}", file=sys.stderr)
         return
     for r in result if isinstance(result, list) else [result]:
         if "issue" in r:
@@ -2138,6 +4949,8 @@ def show(verb, result, needs, as_json):
     print("needs you:" + ("" if needs else " nothing"))
     for n in needs:
         print(f"  {n['lane']} #{n['pr']}: {n['what']}")
+    if clock is not None:
+        print(format_clock_line(clock))
 
 
 class Parser(argparse.ArgumentParser):
@@ -2165,13 +4978,20 @@ def cli():
     o = verb(
         "open",
         "push, claim linked issues, open and settle review",
-        '--lane L1 --worktree ../lane --body ../lane/PR.md --review "Review: none"',
+        '--lane L1 --worktree ../lane --body ../lane/PR.md --review "Review: none, docs only"',
         "Push/open or take over a PR. Claim its Closes/Refs issues. Arm a safe Review: none PR now; use sweep for review verdicts. "
         "Open every PR you mean to land ready; --no-auto holds one (ordering, pending red proof, open stacked base). "
         "A draft is only for a scratch or red-proof PR that never merges.",
     )
     o.add_argument("--lane", required=True)
     o.add_argument("--worktree", required=True)
+    o.add_argument(
+        "--origin",
+        action="append",
+        default=[],
+        metavar="COMMIT[=PATCH_SHA256]",
+        help="full local origin commit and optional patch digest, repeat for a composed PR (up to 32)",
+    )
     o.add_argument("--body", required=True, help="PR.md: the title on line one, then the body")
     o.add_argument("--review", required=True, help='the "Review: ..." line for the body')
     o.add_argument("--reviewer", action="append", choices=["codex"])
@@ -2189,6 +5009,73 @@ def cli():
         action="store_true",
         help="hold the ready pull request: record a hold so sweep never arms it until run-drive arm",
     )
+    for name, summary in (
+        ("publish", "check body, title and privacy, push changed head, open and request review"),
+        ("compose", "cherry-pick lane commits, log original and new SHAs, publish one PR"),
+    ):
+        pub = verb(
+            name,
+            summary,
+            "--lane L1 --worktree ../lane --body PR.md"
+            + (" --commit SHA" if name == "compose" else ""),
+        )
+        pub.add_argument("--lane", required=True)
+        pub.add_argument("--worktree", required=True)
+        pub.add_argument(
+            "--body", help="first line is the Conventional Commit title, rest is PR body"
+        )
+        pub.add_argument("--title", help="build the PR body from issue fields instead of --body")
+        issue = pub.add_mutually_exclusive_group()
+        issue.add_argument("--closes", metavar="REF")
+        issue.add_argument("--refs", metavar="REF")
+        issue.add_argument("--task", metavar="REASON", help="why Task: none applies")
+        pub.add_argument("--evidence", metavar="RESULT")
+        pub.add_argument("--returned-at", help="ISO time the lane returned")
+        pub.add_argument(
+            "--review",
+            default="Review: codex",
+            help="Review: codex (default) or Review: none, <reason>",
+        )
+        pub.add_argument("--no-auto", action="store_true", help="hold for an explicit arm")
+        pub.set_defaults(base="main", pr=None, reviewer=None, draft=False, origin=[])
+        if name == "compose":
+            pub.add_argument(
+                "--commit", action="append", required=True, help="full SHA, repeat in order"
+            )
+    launch = verb("launch", "check main branch and tracker status labels", "--repo owner/repo")
+    launch.add_argument("--repo", required=True)
+    launch.add_argument("--tracker-repo", help="separate issue tracker OWNER/REPO")
+    verb("compact", "one live line per open PR with head, state, checks, review and auto-merge", "")
+    for name, summary in (
+        ("done", "close our claimed issue with evidence"),
+        ("release", "return our claim to the queue or record a blocker"),
+    ):
+        end = verb(name, summary, '--repo owner/repo --issue 24 --evidence "job 123 passed"')
+        end.add_argument("--repo", required=True)
+        end.add_argument("--issue", required=True)
+        end.add_argument("--evidence", required=True, help="proof and any unmet criteria")
+        if name == "release":
+            end.add_argument("--to", choices=sorted(ISSUE_STATUSES - CLAIMED), default="ready")
+    clean = verb(
+        "clean",
+        "close a recorded comparator draft with job evidence",
+        '--lane L1-red --evidence "job 123 failed as expected"',
+    )
+    clean.add_argument("--lane", required=True)
+    clean.add_argument("--evidence", required=True)
+    for name, summary in (
+        ("push-next", "verify old head and ancestry, disarm then push a repair"),
+        ("sync-pr", "merge current main only when tree and parents match git merge-tree"),
+    ):
+        changed = verb(
+            name, summary, "--lane L1" + (" --head OLD_SHA" if name == "push-next" else "")
+        )
+        changed.add_argument("--lane", required=True)
+        changed.add_argument(
+            "--head", required=name == "push-next", help="expected previous full SHA"
+        )
+        changed.add_argument("--worktree")
+        changed.set_defaults(answers=None, no_push=False)
     for name, summary, detail in (
         (
             "status",
@@ -2231,6 +5118,32 @@ def cli():
                 metavar="LANE=HEAD:GATE",
                 help="attest the exact local-gate command and the full commit SHA that passed it",
             )
+    n = verb(
+        "next",
+        "find live refill candidates or recheck one at dispatch",
+        "--repo owner/repo --ceiling 5 --building 11 --live 12",
+        "List ready and in-progress issues without a live lane. Pass the current ceiling and "
+        "builders each time. With --dispatch recheck and claim one issue. Spawn only if listed "
+        "in dispatch. No work after CLOSEOUT.md or at capacity.",
+    )
+    n.add_argument("--repo", required=True, metavar="OWNER/REPO", help="issue tracker")
+    n.add_argument("--ceiling", type=int, required=True)
+    n.add_argument(
+        "--building",
+        action="append",
+        default=[],
+        metavar="ISSUE",
+        help="one per builder, use - without an issue",
+    )
+    n.add_argument(
+        "--live",
+        action="append",
+        default=[],
+        metavar="ISSUE",
+        help="other live issues to exclude without consuming a slot",
+    )
+    n.add_argument("--label", help="require this additional tracker label")
+    n.add_argument("--dispatch", metavar="ISSUE", help="recheck and claim a selected candidate")
     q = verb(
         "queue",
         "claim admitted issues as queued",
@@ -2269,19 +5182,45 @@ def cli():
     w.add_argument("--lane", required=True)
     w.add_argument("--match", required=True)
     w.add_argument("--reply", required=True)
+    rp = verb(
+        "repair",
+        "disarm, push a repair commit, optionally answer threads and ask Codex once (idempotent)",
+        "--lane L1 --worktree ../lane",
+        "Single-step idempotent repair: disarms auto-merge if live, pushes the lane branch from --worktree "
+        "(unless --no-push), records the new head and repair round, optionally replies to and resolves threads "
+        "matching --answers, and asks Codex once when review is required.",
+    )
+    rp.add_argument("--lane", required=True)
+    rp.add_argument(
+        "--worktree", help="lane worktree path (default: recorded worktree in state.json)"
+    )
+    rp.add_argument(
+        "--answers",
+        metavar="FILE",
+        help="JSON file of [{match, reply}, ...] thread answers to post and resolve",
+    )
+    rp.add_argument(
+        "--no-push",
+        action="store_true",
+        help="skip git push and reconcile the already-pushed live PR head on GitHub",
+    )
     for name, help_text in (
         ("repair-start", "disarm and hold a PR before pushing a repair"),
         ("repair-pushed", "record a pushed repair and ask Codex once"),
     ):
         verb(name, help_text, "--lane L1").add_argument("--lane", required=True)
-    verb(
+    arm = verb(
         "arm",
         "clear a --no-auto hold and arm the lane's pull request if its head is clear",
         "--lane L1",
         "Clear the lane's hold, then arm with gh pr merge --auto --squash --match-head-commit <head> if the exact "
         "head is clear (review, required checks may still be pending, no findings, run-check land). "
         "If it is not clear the hold is still cleared and a later sweep arms it when it is.",
-    ).add_argument("--lane", required=True)
+    )
+    arm.add_argument("--lane", required=True)
+    arm.add_argument(
+        "--signed-off", metavar="WHY", help="root sign-off, still needs a guarded head verdict"
+    )
     c = verb(
         "carry-review",
         "attest an earlier clear Codex verdict for one exact new head",
@@ -2299,11 +5238,25 @@ def cli():
         required=True,
         help="public-safe reason this change is eligible for carry; no private details",
     )
+    drain = verb(
+        "drain",
+        "publish lane returns and land owned PRs in one background task",
+        "--timeout 4h",
+        "Queue scratch/drain/<lane>/publish.json with absolute worktree and optional review, "
+        "and PR.md with title and body. Have the lane write its v3 return.json atomically. "
+        "Drain watches these and open root PRs. It emits one JSON wake and exits on failure, "
+        "review findings, a hold or question, empty queue, or deadline (124).",
+    )
+    drain.add_argument("--timeout", default="4h", help="whole task deadline (default 4h)")
+    drain.add_argument("--interval", default="30s", help="between passes (default 30s)")
+    inbox = drain.add_mutually_exclusive_group()
+    inbox.add_argument("--orca-run", help="consume this root's Orca Run inbox")
+    inbox.add_argument("--terminal", help="consume this root's Orca terminal inbox")
     x = verb(
         "wait",
         "wait for the first ledger change (no writes)",
         "--timeout 20m",
-        "Wait without holding a lock or writing. A merge, moved head, check change, verdict or new thread wakes it. "
+        "Wait without holding a lock or writing. A merge, moved head, check change, verdict, review timeout, stall limit or new thread wakes it. "
         "Meant to run as one harness-tracked background command per run, never in the foreground: its exit wakes you. "
         "Exit 124 is the deadline: read state once, then wait again only if something is still pending.",
     )
@@ -2312,6 +5265,17 @@ def cli():
         help="the deadline, e.g. 20m (default: the longest ci-budget in LOOP.md plus 5m); capped at 60m either way",
     )
     x.add_argument("--interval", default=f"{WAIT_INTERVAL_S}s", help="between reads (default 120s)")
+    fr = verb(
+        "friction",
+        "append one opt-in friction entry without acquiring state.json.lock",
+        '--kind hook --summary "hook timed out" --lane L1',
+        "Append one bounded JSONL entry to <run>/FRICTION.jsonl and mirror to ~/.local/state/agents/friction.jsonl "
+        "(override via RUN_DRIVE_FRICTION_MIRROR). Never acquires state.json.lock.",
+    )
+    fr.add_argument("--kind", required=True, choices=list(FRICTION_KINDS))
+    fr.add_argument("--summary", required=True, help="concise summary of the friction (bounded)")
+    fr.add_argument("--lane", help="optional lane name")
+    fr.add_argument("--evidence", help="optional command or error excerpt (bounded)")
     return p
 
 
@@ -2344,6 +5308,8 @@ def main(argv=None):
             for lane, _, attestation in (x.partition("=") for x in a.local_checked or [])
         ):
             raise Fail("--local-checked takes LANE=HEAD:GATE", "usage")
+        if a.verb == "arm" and a.signed_off is not None and not a.signed_off.strip():
+            raise Fail("--signed-off needs a reason", "usage")
         if a.verb == "carry-review":
             if a.reviewed == a.head or not all(
                 re.fullmatch(r"[0-9a-f]{40}", h) for h in (a.reviewed, a.head)
@@ -2352,40 +5318,85 @@ def main(argv=None):
             if not a.reason.strip() or not a.reason.isprintable() or len(a.reason) > 500:
                 raise Fail("--reason must be concise, printable and non-empty", "usage")
             a.reason = a.reason.strip()
-        if a.verb in ("followups", "queue") and not re.fullmatch(REPO, a.repo):
+        if a.verb in (
+            "followups",
+            "queue",
+            "launch",
+            "done",
+            "release",
+            "next",
+        ) and not re.fullmatch(REPO, a.repo):
             raise Fail("--repo takes OWNER/REPO", "usage")
         if a.verb == "answer":
             try:
                 re.compile(a.match)
             except re.PatternError as err:
                 raise Fail(f"invalid --match: {err}", "usage") from err
-        if a.verb == "wait":
-            result, code = cmd_wait(a)
+        if a.verb == "friction":
+            result = cmd_friction(a)
             if a.json:
                 show(a.verb, result, [], True)
+            else:
+                print(f"recorded friction ({result['entry']['kind']}) -> {result['path']}")
+                for warning in result["warnings"]:
+                    print(f"warning: {warning}", file=sys.stderr)
+            return 0
+        if a.verb == "drain":
+            result, code = cmd_drain(a)
+            needs = [
+                {"lane": result.get("lane"), "pr": result.get("pr"), "what": n}
+                for n in result.get("needs", [])
+            ]
+            show(a.verb, result, needs, True)
+            return code
+        if a.verb == "wait":
+            result, code, clock = cmd_wait(a)
+            if a.json:
+                show(a.verb, result, [], True, clock=clock)
             else:
                 print("changed" if result["changed"] else result["note"])
                 for c in result["changes"]:
                     print(f"  {c['lane']} #{c['pr']}: {c['what']}")
+                print(format_clock_line(clock))
             return code
-        with State(a.run, lock_wait=LOCK_WAIT_S) as st:
+        clock = outcomes = None
+        with lane_operation(a.run, getattr(a, "lane", None)), DriveState(a.run) as st:
             fn = {
                 "open": cmd_open,
+                "publish": cmd_open,
+                "compose": cmd_compose,
+                "launch": cmd_launch,
+                "clean": cmd_clean,
+                "done": cmd_finish,
+                "release": cmd_finish,
+                "compact": cmd_compact,
+                "push-next": cmd_repair_single,
+                "sync-pr": cmd_repair_single,
                 "status": cmd_status,
                 "sweep": cmd_sweep,
                 "answer": cmd_answer,
                 "arm": cmd_arm,
+                "repair": cmd_repair_single,
                 "repair-start": cmd_repair_start,
                 "repair-pushed": cmd_repair,
                 "carry-review": cmd_carry_review,
+                "next": cmd_next,
                 "queue": cmd_queue,
                 "followups": cmd_followups,
             }[a.verb]
             result, needs = fn(a, st)
-            if a.verb != "followups":
+            if a.verb in ("open", "publish", "compose", "status", "sweep"):
+                clock = build_clock(st)
+                if a.verb in ("status", "sweep") and clock["stalled"]:
+                    needs.append({"lane": "-", "pr": 0, "what": stall_notice(clock)})
+            if a.verb in ("status", "sweep"):
+                outcomes = delivery_outcomes(st, result)
+            if a.verb not in ("followups", "compact", "launch", "next") or (
+                a.verb == "next" and result["dispatch"]
+            ):
                 st.save()
             if a.verb == "sweep":
-                st.save_sweep(result, needs)
+                st.save_sweep(result, needs, clock=clock, outcomes=outcomes)
     except (Fail, OSError, ValueError, KeyError, TypeError, IndexError) as err:
         code = err.code if isinstance(err, Fail) else "tool-error"
         message = " ".join(str(err).splitlines()) or type(err).__name__
@@ -2408,7 +5419,7 @@ def main(argv=None):
         print(result["carry"]["audit"], file=sys.stderr if a.json else sys.stdout)
         if not a.json:
             return 0
-    show(a.verb, result, needs, a.json)
+    show(a.verb, result, needs, a.json, clock=clock, outcomes=outcomes)
     return 0
 
 

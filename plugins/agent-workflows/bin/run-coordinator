@@ -67,6 +67,9 @@ import re
 import sys
 import tempfile
 import time
+from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
+from enum import StrEnum
 from typing import Any
 
 
@@ -92,37 +95,602 @@ TTL, TTL_MAX_S = "60m", 2 * 3600
 QUOTE_MIN = 12  # a shorter quotation ("the", "yes") would be found in any file and limit nothing
 
 
-REFUSAL_CODES = {
-    "closed": "the run is closed",
-    "stopped": "the coordinator is stopped",
-    "lease-held": "another session holds the lease",
-    "no-lease": "no fresh lease",
-    "not-attached": "no coordinator record yet",
-    "same-run": "the two sides must use distinct Orca Runs",
-    "no-peer": "the sender or its peer has no recorded Run",
-    "not-peer": "the address is not the recorded peer",
-    "not-owner": "only the lane owner can hand it over",
-    "decision-missing": "the decision does not occur exactly once",
-    "decision-replaced": "a newer decision replaces it",
-    "decision-limit": "no valid Limit quote",
-    "lock-held": "another call holds a run lock",
-    "no-runnable": "no runnable tasks to dispatch",
-    "at-ceiling": "live lanes are at or above the ceiling",
+class RefusalCode(StrEnum):
+    CLOSED = "closed"
+    STOPPED = "stopped"
+    LEASE_HELD = "lease-held"
+    NO_LEASE = "no-lease"
+    NOT_ATTACHED = "not-attached"
+    SAME_RUN = "same-run"
+    NO_PEER = "no-peer"
+    NOT_PEER = "not-peer"
+    NOT_OWNER = "not-owner"
+    DECISION_MISSING = "decision-missing"
+    DECISION_REPLACED = "decision-replaced"
+    DECISION_LIMIT = "decision-limit"
+    LOCK_HELD = "lock-held"
+    NO_RUNNABLE = "no-runnable"
+    AT_CEILING = "at-ceiling"
+
+
+class LeaseState(StrEnum):
+    FREE = "free"
+    HELD_BY_SELF = "held-by-self"
+    HELD_BY_OTHER = "held-by-other"
+    EXPIRED = "expired"
+
+
+class Side(StrEnum):
+    ROOT = "root"
+    COORDINATOR = "coordinator"
+
+
+REFUSAL_CODES: dict[RefusalCode, str] = {
+    RefusalCode.CLOSED: "the run is closed",
+    RefusalCode.STOPPED: "the coordinator is stopped",
+    RefusalCode.LEASE_HELD: "another session holds the lease",
+    RefusalCode.NO_LEASE: "no fresh lease",
+    RefusalCode.NOT_ATTACHED: "no coordinator record yet",
+    RefusalCode.SAME_RUN: "the two sides must use distinct Orca Runs",
+    RefusalCode.NO_PEER: "the sender or its peer has no recorded Run",
+    RefusalCode.NOT_PEER: "the address is not the recorded peer",
+    RefusalCode.NOT_OWNER: "only the lane owner can hand it over",
+    RefusalCode.DECISION_MISSING: "the decision does not occur exactly once",
+    RefusalCode.DECISION_REPLACED: "a newer decision replaces it",
+    RefusalCode.DECISION_LIMIT: "no valid Limit quote",
+    RefusalCode.LOCK_HELD: "another call holds a run lock",
+    RefusalCode.NO_RUNNABLE: "no runnable tasks to dispatch",
+    RefusalCode.AT_CEILING: "live lanes are at or above the ceiling",
 }
 
 
 class Refused(Exception):
     """The run or the other side says no: exit 1."""
 
-    def __init__(self, code, text):
-        self.code = code
+    def __init__(self, code: RefusalCode | str, text: str):
+        self.code = str(code)
         super().__init__(text)
+
+
+@dataclass(frozen=True)
+class Lease:
+    holder: str
+    at: str
+    until: str
+
+    @classmethod
+    def from_dict(cls, raw: Any, source: str) -> Lease | None:
+        if raw is None:
+            return None
+        try:
+            if not isinstance(raw, dict):
+                raise TypeError("lease must be an object")
+            holder = raw["holder"]
+            until = raw["until"]
+            at = raw.get("at", "")
+            # Validate timestamp grammar and timezone awareness eagerly so corrupt leases fail consistently.
+            parsed_until = rd.when(until)
+            if parsed_until.tzinfo is None:
+                raise ValueError("lease timestamp must include a timezone offset")
+            if not holder:
+                return None
+            if not isinstance(holder, str) or not isinstance(at, str) or not isinstance(until, str):
+                raise TypeError("lease fields must be strings")
+            return cls(holder=holder, at=at, until=until)
+        except (KeyError, TypeError, ValueError, AttributeError) as err:
+            raise Fail(f"{source} has an unreadable lease") from err
+
+    def is_fresh(self, now_at: dt.datetime) -> bool:
+        return rd.when(self.until) > now_at
+
+    def to_dict(self) -> dict[str, str]:
+        return {"holder": self.holder, "at": self.at, "until": self.until}
+
+
+@dataclass(frozen=True)
+class CoordinatorState:
+    version: int = 1
+    attached: str | None = None
+    orca_run: str | None = None
+    root_run: str | None = None
+    automation: str | None = None
+    lease: Lease | None = None
+    has_lease_key: bool = False
+    seen: str | None = None
+    sessions: tuple[str, ...] | None = None
+    pi_run_dir: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    _KNOWN_KEYS = frozenset(
+        {
+            "version",
+            "attached",
+            "orca_run",
+            "root_run",
+            "automation",
+            "lease",
+            "seen",
+            "sessions",
+            "pi_run_dir",
+        }
+    )
+
+    @classmethod
+    def from_dict(
+        cls, raw: dict[str, Any], source: str, *, parse_lease: bool = True
+    ) -> CoordinatorState:
+        lease = Lease.from_dict(raw.get("lease"), source) if parse_lease else None
+        sessions_raw = raw.get("sessions")
+        sessions = tuple(sessions_raw) if isinstance(sessions_raw, list) else None
+        extra = {k: v for k, v in raw.items() if k not in cls._KNOWN_KEYS}
+        return cls(
+            version=int(raw.get("version", 1)),
+            attached=raw.get("attached"),
+            orca_run=raw.get("orca_run"),
+            root_run=raw.get("root_run"),
+            automation=raw.get("automation"),
+            lease=lease,
+            has_lease_key="lease" in raw,
+            seen=raw.get("seen"),
+            sessions=sessions,
+            pi_run_dir=raw.get("pi_run_dir"),
+            extra=extra,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = dict(self.extra)
+        out["version"] = self.version
+        if self.attached is not None:
+            out["attached"] = self.attached
+        if self.orca_run is not None:
+            out["orca_run"] = self.orca_run
+        out["root_run"] = self.root_run
+        out["automation"] = self.automation
+        if self.has_lease_key or self.lease is not None:
+            out["lease"] = self.lease.to_dict() if self.lease is not None else None
+        if self.seen is not None:
+            out["seen"] = self.seen
+        if self.sessions is not None:
+            out["sessions"] = list(self.sessions)
+        if self.pi_run_dir is not None:
+            out["pi_run_dir"] = self.pi_run_dir
+        return out
+
+
+@dataclass(frozen=True)
+class LeaseGateResult:
+    state: LeaseState
+    fresh_lease: Lease | None
+
+
+@dataclass(frozen=True)
+class LaneOwner:
+    owner: Side
+    by: Side
+    at: str
+    why: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"owner": str(self.owner), "by": str(self.by), "at": self.at, "why": self.why}
+
+
+@dataclass(frozen=True)
+class HandoverTransition:
+    lane: str
+    owner: Side
+    changed: bool
+    record: LaneOwner | None = None
+
+
+@dataclass(frozen=True)
+class LaneTarget:
+    max_lanes: int
+
+    def to_dict(self) -> dict[str, int]:
+        # The pi ledger requires both keys. No coordinator can set a floor.
+        return {"min": 0, "max": self.max_lanes}
+
+
+@dataclass(frozen=True)
+class LaneControl:
+    target: LaneTarget | None = None
+    kick: int = 0
+    updated_at: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None, control_path: str) -> LaneControl:
+        if raw is None:
+            return cls()
+        limit = 2**53 - 1
+        target_raw = raw.get("target")
+        target: LaneTarget | None = None
+        if target_raw is not None:
+            if (
+                not isinstance(target_raw, dict)
+                or not is_count(target_raw.get("min"))
+                or not is_count(target_raw.get("max"))
+            ):
+                raise Fail(f"{control_path} target has the wrong shape")
+            target = LaneTarget(max_lanes=target_raw["max"])
+        kick = raw.get("kick", 0)
+        if type(kick) is not int or not 0 <= kick <= limit:
+            raise Fail(f"{control_path} has an unreadable kick")
+        updated_at = raw.get("updated_at")
+        return cls(target=target, kick=kick, updated_at=updated_at)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"target": self.target.to_dict() if self.target is not None else None}
+        if self.kick:
+            out["kick"] = self.kick
+        if self.updated_at is not None:
+            out["updated_at"] = self.updated_at
+        return out
+
+
+@dataclass(frozen=True)
+class LanesTransition:
+    control: LaneControl
+    ceiling_changed: bool
+    new_ceiling: int | None
+
+
+def evaluate_lease_gate(
+    lease: Lease | None,
+    holder: str | None,
+    *,
+    now_at: dt.datetime,
+    closed: str | None,
+    stopped: bool,
+    stop_path: str,
+) -> LeaseGateResult:
+    """Pure lease gate: refuse closed/stopped/other-holder, else classify lease state."""
+    if closed:
+        raise Refused(RefusalCode.CLOSED, closed)
+    if stopped:
+        raise Refused(RefusalCode.STOPPED, f"{stop_path} exists (run-coordinator resume clears it)")
+    if lease is None:
+        return LeaseGateResult(state=LeaseState.FREE, fresh_lease=None)
+    if not lease.is_fresh(now_at):
+        return LeaseGateResult(state=LeaseState.EXPIRED, fresh_lease=None)
+    if lease.holder != holder:
+        raise lease_held(lease.to_dict())
+    return LeaseGateResult(state=LeaseState.HELD_BY_SELF, fresh_lease=lease)
+
+
+def require_my_lease(
+    lease: Lease | None,
+    holder: str,
+    *,
+    now_at: dt.datetime,
+    closed: str | None,
+    stopped: bool,
+    stop_path: str,
+) -> Lease:
+    gate = evaluate_lease_gate(
+        lease, holder, now_at=now_at, closed=closed, stopped=stopped, stop_path=stop_path
+    )
+    if gate.fresh_lease is None:
+        raise Refused(
+            RefusalCode.NO_LEASE, "no fresh lease; reclaim and read what changed, or stop"
+        )
+    return gate.fresh_lease
+
+
+def _with_lease(
+    state: CoordinatorState, *, holder: str, ttl_seconds: int, now_at: dt.datetime
+) -> CoordinatorState:
+    if not 60 <= ttl_seconds <= TTL_MAX_S:
+        raise Fail("--ttl must be between 1m and 2h")
+    new_lease = Lease(
+        holder=holder,
+        at=iso(now_at),
+        until=iso(now_at + dt.timedelta(seconds=ttl_seconds)),
+    )
+    return dc_replace(state, lease=new_lease, has_lease_key=True, seen=iso(now_at))
+
+
+def transition_attach(
+    current: CoordinatorState | None,
+    *,
+    holder: str,
+    ttl_seconds: int,
+    now_at: dt.datetime,
+    orca_run: str | None = None,
+    automation: str | None = None,
+    session: str | None = None,
+    closed: str | None = None,
+    stopped: bool = False,
+    stop_path: str = "",
+) -> CoordinatorState:
+    evaluate_lease_gate(
+        current.lease if current is not None else None,
+        holder,
+        now_at=now_at,
+        closed=closed,
+        stopped=stopped,
+        stop_path=stop_path,
+    )
+    state = current or CoordinatorState(version=1, attached=iso(now_at))
+    next_orca_run = orca_run or state.orca_run
+    if not next_orca_run:
+        raise Fail("no Orca Run recorded: make one and pass --orca-run")
+    if next_orca_run == state.root_run:
+        raise Refused(
+            RefusalCode.SAME_RUN,
+            f"{next_orca_run} is the root's Run: the coordinator needs its own",
+        )
+    next_automation = automation if automation else state.automation
+    next_sessions = state.sessions
+    if session:
+        existing = state.sessions or ()
+        if session not in existing:
+            next_sessions = (*existing, session)
+    updated = dc_replace(
+        state,
+        orca_run=next_orca_run,
+        automation=next_automation,
+        sessions=next_sessions,
+    )
+    return _with_lease(updated, holder=holder, ttl_seconds=ttl_seconds, now_at=now_at)
+
+
+def transition_reclaim(
+    current: CoordinatorState | None,
+    *,
+    holder: str,
+    ttl_seconds: int,
+    now_at: dt.datetime,
+    session: str | None = None,
+    closed: str | None = None,
+    stopped: bool = False,
+    stop_path: str = "",
+) -> tuple[CoordinatorState, Lease | None]:
+    evaluate_lease_gate(
+        current.lease if current is not None else None,
+        holder,
+        now_at=now_at,
+        closed=closed,
+        stopped=stopped,
+        stop_path=stop_path,
+    )
+    if current is None:
+        raise Refused(
+            RefusalCode.NOT_ATTACHED,
+            "no coordinator is attached to this run; use attach first",
+        )
+    previous = current.lease
+    updated = transition_attach(
+        current,
+        holder=holder,
+        ttl_seconds=ttl_seconds,
+        now_at=now_at,
+        session=session,
+        closed=closed,
+        stopped=stopped,
+        stop_path=stop_path,
+    )
+    return updated, previous
+
+
+def transition_renew(
+    current: CoordinatorState | None,
+    *,
+    holder: str,
+    ttl_seconds: int,
+    now_at: dt.datetime,
+    closed: str | None = None,
+    stopped: bool = False,
+    stop_path: str = "",
+) -> CoordinatorState:
+    require_my_lease(
+        current.lease if current is not None else None,
+        holder,
+        now_at=now_at,
+        closed=closed,
+        stopped=stopped,
+        stop_path=stop_path,
+    )
+    assert current is not None
+    return _with_lease(current, holder=holder, ttl_seconds=ttl_seconds, now_at=now_at)
+
+
+def transition_release(
+    current: CoordinatorState | None,
+    *,
+    holder: str,
+    now_at: dt.datetime,
+) -> tuple[CoordinatorState | None, bool]:
+    fresh = (
+        current.lease
+        if current is not None and current.lease is not None and current.lease.is_fresh(now_at)
+        else None
+    )
+    if fresh is not None and fresh.holder != holder:
+        raise lease_held(fresh.to_dict())
+    if fresh is None or current is None:
+        return current, False
+    return dc_replace(current, lease=None, has_lease_key=True, seen=iso(now_at)), True
+
+
+def transition_precheck(
+    current: CoordinatorState | None,
+    *,
+    holder: str | None,
+    now_at: dt.datetime,
+    closed: str | None = None,
+    stopped: bool = False,
+    stop_path: str = "",
+) -> LeaseGateResult:
+    if current is None:
+        raise Refused(
+            RefusalCode.NOT_ATTACHED, "no fresh lease; no coordinator is attached to this run"
+        )
+    return evaluate_lease_gate(
+        current.lease,
+        holder,
+        now_at=now_at,
+        closed=closed,
+        stopped=stopped,
+        stop_path=stop_path,
+    )
+
+
+def transition_join(
+    current: CoordinatorState | None,
+    *,
+    orca_run: str,
+    pi_run_dir: str | None = None,
+) -> CoordinatorState:
+    if current is None:
+        raise Refused(RefusalCode.NOT_ATTACHED, "no coordinator is attached to this run")
+    if orca_run == current.orca_run:
+        raise Refused(
+            RefusalCode.SAME_RUN,
+            f"{orca_run} is the coordinator's Run: the root needs its own",
+        )
+    return dc_replace(
+        current,
+        root_run=orca_run,
+        pi_run_dir=pi_run_dir if pi_run_dir is not None else current.pi_run_dir,
+    )
+
+
+def transition_handover(
+    current: CoordinatorState | None,
+    *,
+    lane: str,
+    current_owner: Side,
+    actor: Side,
+    target: Side,
+    holder: str | None,
+    why: str | None,
+    now_at: dt.datetime,
+    closed: str | None,
+    stopped: bool,
+    stop_path: str,
+) -> HandoverTransition:
+    if current is None:
+        raise Refused(RefusalCode.NOT_ATTACHED, "no coordinator is attached to this run")
+    if actor == Side.COORDINATOR:
+        assert holder is not None
+        require_my_lease(
+            current.lease,
+            holder,
+            now_at=now_at,
+            closed=closed,
+            stopped=stopped,
+            stop_path=stop_path,
+        )
+    if current_owner == target:
+        return HandoverTransition(lane=lane, owner=current_owner, changed=False)
+    fresh_lease = (
+        current.lease if current.lease is not None and current.lease.is_fresh(now_at) else None
+    )
+    if current_owner != actor and not (actor == Side.ROOT and stopped and fresh_lease is None):
+        raise Refused(
+            RefusalCode.NOT_OWNER,
+            f"{lane} is owned by the {current_owner}, which alone can hand it over"
+            + (
+                "; the root can take it back once the coordinator is stopped and its lease has ended"
+                if actor == Side.ROOT
+                else ""
+            ),
+        )
+    if target == Side.COORDINATOR:
+        if stopped:
+            raise Refused(RefusalCode.STOPPED, "the coordinator is stopped")
+        if closed:
+            raise Refused(RefusalCode.CLOSED, closed)
+    record = LaneOwner(owner=target, by=actor, at=iso(now_at), why=why)
+    return HandoverTransition(lane=lane, owner=target, changed=True, record=record)
+
+
+def transition_lanes_control(
+    control: LaneControl,
+    *,
+    target_arg: str | None,
+    nudge: bool,
+    runnable: int | None,
+    current_ceiling: int | None,
+    live: int,
+    now_at: dt.datetime,
+    control_path: str,
+) -> LanesTransition:
+    limit = 2**53 - 1  # maximum safe integer in the pi reader
+    target = control.target
+    ceiling_changed = False
+    new_ceiling: int | None = None
+    if target_arg == "off":
+        target = None
+        ceiling_changed = True
+        new_ceiling = None
+    elif target_arg is not None:
+        if not re.fullmatch(r"[0-9]{1,16}", target_arg) or int(target_arg) > limit:
+            raise Fail(f"--target must be a lane ceiling from 0 to {limit}, or off")
+        target = LaneTarget(max_lanes=int(target_arg))
+        ceiling_changed = True
+        new_ceiling = target.max_lanes
+    kick = control.kick
+    if nudge:
+        if runnable == 0:
+            raise Refused(RefusalCode.NO_RUNNABLE, "runnable is 0; no runnable tasks to dispatch")
+        ceiling = new_ceiling if ceiling_changed else current_ceiling
+        if ceiling is not None and live >= ceiling:
+            raise Refused(
+                RefusalCode.AT_CEILING,
+                f"live ({live}) is already at or above ceiling ({ceiling})",
+            )
+        kick = max(kick + 1, int(now_at.timestamp() * 1000))
+        if kick > limit:
+            raise Fail(f"{control_path} has exhausted its kick counter")
+    updated_at = iso(now_at) if ceiling_changed else control.updated_at
+    return LanesTransition(
+        control=LaneControl(target=target, kick=kick, updated_at=updated_at),
+        ceiling_changed=ceiling_changed,
+        new_ceiling=new_ceiling,
+    )
+
+
+def resolve_mail_target(
+    current: CoordinatorState | None,
+    *,
+    sender: Side,
+    proposed_to: str | None,
+    source: str,
+) -> str:
+    if current is None:
+        raise Refused(RefusalCode.NOT_ATTACHED, "no coordinator is attached to this run")
+    runs: dict[Side, str | None] = {Side.COORDINATOR: current.orca_run, Side.ROOT: current.root_run}
+    for side, run_id in runs.items():
+        if run_id is not None and (not isinstance(run_id, str) or not ORCA_RUN.fullmatch(run_id)):
+            raise Fail(f"{source} has an unreadable {side} Run id")
+    if runs[Side.COORDINATOR] and runs[Side.COORDINATOR] == runs[Side.ROOT]:
+        raise Refused(
+            RefusalCode.SAME_RUN,
+            "the coordinator and root have the same recorded Run; attach or join a distinct Run",
+        )
+    sender_run = runs[sender]
+    peer_run = runs[Side.ROOT if sender == Side.COORDINATOR else Side.COORDINATOR]
+    if sender_run and proposed_to == f"run:{sender_run}":
+        raise Refused(
+            RefusalCode.SAME_RUN,
+            f"{proposed_to} is the sender's own Run; send only to the peer",
+        )
+    if not sender_run or not peer_run:
+        raise Refused(
+            RefusalCode.NO_PEER,
+            "attach and join must record both Runs before either side can send Run mail",
+        )
+    to = f"run:{peer_run}"
+    if proposed_to is not None and proposed_to != to:
+        raise Refused(RefusalCode.NOT_PEER, f"{proposed_to} is not the recorded peer; use {to}")
+    return to
 
 
 class Record:
     """<run>/coordinator.json, held under its own lock for one call and replaced atomically.
 
-    Its lock is not state.json's: a sweep holds that one for as long as GitHub takes."""
+    Acquire this before state.json when changing an owner, so the state lock stays short."""
 
     def __init__(self, run_dir, lock=True):
         self.run = run_dir
@@ -152,29 +720,45 @@ class Record:
     def stopped(self):
         return os.path.exists(self.stop)
 
+    def state(self, *, parse_lease: bool = True) -> CoordinatorState | None:
+        if self.data is None:
+            return None
+        return CoordinatorState.from_dict(self.data, self.path, parse_lease=parse_lease)
+
+    def apply_state(self, state: CoordinatorState) -> None:
+        self.data = state.to_dict()
+        self.save()
+
     def lease(self):
         """The lease when it is fresh, else None."""
-        lease = (self.data or {}).get("lease")
-        try:
-            return lease if lease and lease["holder"] and rd.when(lease["until"]) > now() else None
-        except KeyError, TypeError, ValueError, AttributeError:
-            raise Fail(f"{self.path} has an unreadable lease")
+        raw = (self.data or {}).get("lease")
+        parsed = Lease.from_dict(raw, self.path)
+        return parsed.to_dict() if parsed is not None and parsed.is_fresh(now()) else None
 
     def gate(self, holder):
         """Refuse a closed or stopped run or another holder; return the fresh lease if there is one."""
-        if closed := run_closed(self.run):
-            raise Refused("closed", closed)
-        if self.stopped():
-            raise Refused("stopped", f"{self.stop} exists (run-coordinator resume clears it)")
-        lease = self.lease()
-        if lease and lease["holder"] != holder:
-            raise lease_held(lease)
-        return lease
+        raw = (self.data or {}).get("lease")
+        result = evaluate_lease_gate(
+            Lease.from_dict(raw, self.path),
+            holder,
+            now_at=now(),
+            closed=run_closed(self.run),
+            stopped=self.stopped(),
+            stop_path=self.stop,
+        )
+        return result.fresh_lease.to_dict() if result.fresh_lease is not None else None
 
     def mine(self, holder):
         """Refuse unless holder has the fresh lease and nothing stopped it."""
-        if not self.gate(holder):
-            raise Refused("no-lease", "no fresh lease; reclaim and read what changed, or stop")
+        raw = (self.data or {}).get("lease")
+        require_my_lease(
+            Lease.from_dict(raw, self.path),
+            holder,
+            now_at=now(),
+            closed=run_closed(self.run),
+            stopped=self.stopped(),
+            stop_path=self.stop,
+        )
 
 
 def lease_held(lease):
@@ -245,20 +829,6 @@ def holder_of(a):
     return holder
 
 
-def take(rec, a, holder):
-    ttl = rd.duration(a.ttl)
-    if not 60 <= ttl <= TTL_MAX_S:
-        raise Fail("--ttl must be between 1m and 2h")
-    t = now()
-    rec.data["lease"] = {
-        "holder": holder,
-        "at": iso(t),
-        "until": iso(t + dt.timedelta(seconds=ttl)),
-    }
-    rec.data["seen"] = iso(t)
-    rec.save()
-
-
 def picture(rec):
     """The whole record, with the lane owners: what a session needs on every wake."""
     return {
@@ -268,77 +838,84 @@ def picture(rec):
     }
 
 
-def attach(rec, a, holder, *, orca_run=None, automation=None):
-    data: dict[str, Any] = rec.data or {
-        "version": 1,
-        "attached": iso(now()),
-        "root_run": None,
-        "automation": None,
-    }
-    if orca_run:
-        data["orca_run"] = orca_run
-    if not data.get("orca_run"):
-        raise Fail("no Orca Run recorded: make one and pass --orca-run")
-    if data["orca_run"] == data.get("root_run"):
-        raise Refused(
-            "same-run", f"{data['orca_run']} is the root's Run: the coordinator needs its own"
-        )
-    if automation:
-        data["automation"] = automation
-    session = (
+def current_session() -> str | None:
+    return (
         None
         if os.environ.get("AGENT_HARNESS") == "opencode"
         else os.environ.get("CLAUDE_CODE_SESSION_ID")
     )
-    if session and session not in data.setdefault("sessions", []):
-        data["sessions"].append(
-            session
-        )  # the plugin's unattended gate leaves these Claude sessions alone
-    rec.data = data
-    take(rec, a, holder)
-    return picture(rec)
 
 
 def cmd_attach(a):
     holder, rec = holder_of(a), Record(a.run)
-    rec.gate(holder)
-    return attach(rec, a, holder, orca_run=a.orca_run, automation=a.automation)
+    next_state = transition_attach(
+        rec.state(),
+        holder=holder,
+        ttl_seconds=rd.duration(a.ttl),
+        now_at=now(),
+        orca_run=a.orca_run,
+        automation=a.automation,
+        session=current_session(),
+        closed=run_closed(rec.run),
+        stopped=rec.stopped(),
+        stop_path=rec.stop,
+    )
+    rec.apply_state(next_state)
+    return picture(rec)
 
 
 def cmd_reclaim(a):
     holder, rec = holder_of(a), Record(a.run)
-    rec.gate(holder)
-    if not rec.data:
-        raise Refused("not-attached", "no coordinator is attached to this run; use attach first")
-    previous = rec.data.get("lease")
-    return {"previous_lease": previous, **attach(rec, a, holder)}
+    next_state, previous = transition_reclaim(
+        rec.state(),
+        holder=holder,
+        ttl_seconds=rd.duration(a.ttl),
+        now_at=now(),
+        session=current_session(),
+        closed=run_closed(rec.run),
+        stopped=rec.stopped(),
+        stop_path=rec.stop,
+    )
+    rec.apply_state(next_state)
+    return {"previous_lease": previous.to_dict() if previous is not None else None, **picture(rec)}
 
 
 def cmd_renew(a):
     holder, rec = holder_of(a), Record(a.run)
-    rec.mine(holder)
-    take(rec, a, holder)
+    next_state = transition_renew(
+        rec.state(),
+        holder=holder,
+        ttl_seconds=rd.duration(a.ttl),
+        now_at=now(),
+        closed=run_closed(rec.run),
+        stopped=rec.stopped(),
+        stop_path=rec.stop,
+    )
+    rec.apply_state(next_state)
     return picture(rec)
 
 
 def cmd_release(a):
     holder, rec = holder_of(a), Record(a.run)
-    lease = rec.lease()
-    if lease and lease["holder"] != holder:
-        raise lease_held(lease)
-    if lease:
-        rec.data.update(lease=None, seen=iso(now()))
-        rec.save()
-    return {"released": bool(lease)}
+    next_state, released = transition_release(rec.state(), holder=holder, now_at=now())
+    if released and next_state is not None:
+        rec.apply_state(next_state)
+    return {"released": released}
 
 
 def cmd_precheck(a):
     rec = Record(a.run, lock=False)  # writes nothing, the lock file included
-    if not rec.data:
-        raise Refused("not-attached", "no fresh lease; no coordinator is attached to this run")
-    lease = rec.gate(a.holder)
+    gate = transition_precheck(
+        rec.state(),
+        holder=a.holder,
+        now_at=now(),
+        closed=run_closed(rec.run),
+        stopped=rec.stopped(),
+        stop_path=rec.stop,
+    )
+    assert rec.data is not None
     return {
-        **lease_notice(lease),
+        **lease_notice(gate.fresh_lease.to_dict() if gate.fresh_lease is not None else None),
         "wake": True,
         "orca_run": rec.data.get("orca_run"),
         "seen": rec.data.get("seen"),
@@ -347,15 +924,18 @@ def cmd_precheck(a):
 
 def cmd_join(a):
     rec = Record(a.run)
-    if not rec.data:
-        raise Refused("not-attached", "no coordinator is attached to this run")
-    if a.orca_run == rec.data.get("orca_run"):
-        raise Refused("same-run", f"{a.orca_run} is the coordinator's Run: the root needs its own")
+    pi_run_dir: str | None = None
     if a.pi_run_dir is not None:
         if not os.path.isabs(a.pi_run_dir) or not os.path.isdir(a.pi_run_dir):
             raise Fail("--pi-run-dir must be the root launcher’s existing absolute run directory")
-        rec.data["pi_run_dir"] = os.path.realpath(a.pi_run_dir)
-    rec.data["root_run"] = a.orca_run
+        pi_run_dir = os.path.realpath(a.pi_run_dir)
+    next_state = transition_join(
+        rec.state(parse_lease=False), orca_run=a.orca_run, pi_run_dir=pi_run_dir
+    )
+    assert rec.data is not None
+    rec.data["root_run"] = next_state.root_run
+    if next_state.pi_run_dir is not None:
+        rec.data["pi_run_dir"] = next_state.pi_run_dir
     rec.save()
     return picture(rec)
 
@@ -431,85 +1011,60 @@ def cmd_lanes(a):
         rec.mine(holder_of(a))
     directory = lane_dir(rec)
     control_path = os.path.join(directory, "lane-control.json")
-    control = load(control_path) or {"target": None}
+    control = LaneControl.from_dict(load(control_path), control_path)
     ledger = load(os.path.join(directory, "lanes.json"))
     if write:
-        limit = 2**53 - 1  # maximum safe integer in the pi reader
-        target = control.get("target")
-        ceiling_changed = False
-        new_ceiling = None
-        if a.target == "off":
-            target = None
-            ceiling_changed = True
-            new_ceiling = None
-        elif a.target is not None:
-            match = re.fullmatch(r"([0-9]{1,16})-([0-9]{1,16})", a.target)
-            if not match or not 0 <= int(match[1]) <= int(match[2]) <= limit:
-                raise Fail("--target must be MIN-MAX, with 0 <= MIN <= MAX, or off")
-            target = {"min": int(match[1]), "max": int(match[2])}
-            ceiling_changed = True
-            new_ceiling = target["max"]
-        kick = control.get("kick", 0)
-        if type(kick) is not int or not 0 <= kick <= limit:
-            raise Fail(f"{control_path} has an unreadable kick")
-        if a.nudge:
-            runnable = read_status_runnable(a.run)
-            if runnable == 0:
-                raise Refused("no-runnable", "runnable is 0; no runnable tasks to dispatch")
-            ceiling = new_ceiling if ceiling_changed else read_ceiling(a.run, directory)
-            live = live_count(a.run, directory)
-            if ceiling is not None and live >= ceiling:
-                raise Refused(
-                    "at-ceiling",
-                    f"live ({live}) is already at or above ceiling ({ceiling})",
-                )
-            kick = max(kick + 1, int(now().timestamp() * 1000))
-            if kick > limit:
-                raise Fail(f"{control_path} has exhausted its kick counter")
+        runnable = read_status_runnable(a.run) if a.nudge else None
+        current_ceiling = read_ceiling(a.run, directory) if a.nudge and a.target is None else None
+        live = live_count(a.run, directory) if a.nudge else 0
+        transition = transition_lanes_control(
+            control,
+            target_arg=a.target,
+            nudge=a.nudge,
+            runnable=runnable,
+            current_ceiling=current_ceiling,
+            live=live,
+            now_at=now(),
+            control_path=control_path,
+        )
         status_path = os.path.join(a.run, "status.json")
         existing_status: dict[str, Any] | None = (
-            (load(status_path) or {"version": 1}) if ceiling_changed else None
+            (load(status_path) or {"version": 1}) if transition.ceiling_changed else None
         )
-        updated_at = iso(now()) if ceiling_changed else control.get("updated_at")
-        control = {"target": target, **({"kick": kick} if kick else {})}
-        if updated_at is not None:
-            control["updated_at"] = updated_at
-        replace(control_path, control)
+        control = transition.control
+        replace(control_path, control.to_dict())
         if existing_status is not None:
-            existing_status["ceiling"] = new_ceiling
+            # A control write is not a fresh observation. The next status samples this target.
+            existing_status.pop("capacity", None)
+            existing_status["ceiling"] = transition.new_ceiling
             replace(status_path, existing_status)
-    return {"ledger": ledger, "control": control}
+    return {"ledger": ledger, "control": control.to_dict()}
 
 
 def mail_runs(run_dir):
     rec = Record(run_dir, lock=False)
     if not rec.data:
-        raise Refused("not-attached", "no coordinator is attached to this run")
+        raise Refused(RefusalCode.NOT_ATTACHED, "no coordinator is attached to this run")
     runs = {"coordinator": rec.data.get("orca_run"), "root": rec.data.get("root_run")}
     for side, run in runs.items():
         if run is not None and (not isinstance(run, str) or not ORCA_RUN.fullmatch(run)):
             raise Fail(f"{rec.path} has an unreadable {side} Run id")
     if runs["coordinator"] and runs["coordinator"] == runs["root"]:
         raise Refused(
-            "same-run",
+            RefusalCode.SAME_RUN,
             "the coordinator and root have the same recorded Run; attach or join a distinct Run",
         )
     return runs
 
 
 def cmd_mail_to(a):
-    runs = mail_runs(a.run)
-    sender = runs[a.sender]
-    peer = runs["root" if a.sender == "coordinator" else "coordinator"]
-    if sender and a.to == f"run:{sender}":
-        raise Refused("same-run", f"{a.to} is the sender's own Run; send only to the peer")
-    if not sender or not peer:
-        raise Refused(
-            "no-peer", "attach and join must record both Runs before either side can send Run mail"
-        )
-    to = f"run:{peer}"
-    if a.to is not None and a.to != to:
-        raise Refused("not-peer", f"{a.to} is not the recorded peer; use {to}")
+    rec = Record(a.run, lock=False)
+    to = resolve_mail_target(
+        rec.state(parse_lease=False),
+        sender=Side(a.sender),
+        proposed_to=a.to,
+        source=rec.path,
+    )
     return {"to": to}
 
 
@@ -531,7 +1086,9 @@ def cmd_wake_runs(a):
                 hashes[name] = hashlib.file_digest(f, "sha256").hexdigest()
         except FileNotFoundError:
             pass
-    return {"runs": [run for run in runs.values() if run], "hashes": hashes}
+    # The root's drain owns its inbox, including while the coordinator is awake.
+    coordinator = runs["coordinator"]
+    return {"runs": [coordinator] if coordinator else [], "hashes": hashes}
 
 
 def cmd_stop(a):
@@ -550,41 +1107,45 @@ def cmd_resume(a):
 
 
 def cmd_handover(a):
-    # Take run-drive's own lock: no sweep reads or replaces state.json during the change.
+    # Keep the same owner for the whole lane operation, including its push and review request.
     try:
-        st = rd.State(a.run)
+        with rd.lane_operation(a.run, a.lane):
+            rec = Record(a.run)
+            with rd.State(a.run) as st:
+                return handover_lane(a, rec, st)
     except Fail as e:
-        if str(e).startswith("another run-drive call holds "):
-            raise Refused("lock-held", str(e)) from e
+        if e.code in ("lock-held", "lane-conflict"):
+            raise Refused(RefusalCode.LOCK_HELD, str(e)) from e
         raise
-    rec = Record(a.run)
-    if not rec.data:
-        raise Refused("not-attached", "no coordinator is attached to this run")
-    actor = "root" if a.holder == "root" else "coordinator"
-    if actor == "coordinator":
-        rec.mine(holder_of(a))
+
+
+def handover_lane(a, rec, st):
+    actor = Side.ROOT if a.holder == "root" else Side.COORDINATOR
+    target = Side(a.to)
+    holder = holder_of(a) if actor == Side.COORDINATOR else None
     owners = st.data.setdefault("owners", {})
-    owner = owners.get(a.lane, {}).get("owner", "root")
-    if owner == a.to:
-        return {"lane": a.lane, "owner": owner, "changed": False}
-    if owner != actor and not (actor == "root" and rec.stopped() and not rec.lease()):
-        raise Refused(
-            "not-owner",
-            f"{a.lane} is owned by the {owner}, which alone can hand it over"
-            + (
-                "; the root can take it back once the coordinator is stopped and its lease has ended"
-                if actor == "root"
-                else ""
-            ),
-        )
-    if a.to == "coordinator":
-        if rec.stopped():
-            raise Refused("stopped", "the coordinator is stopped")
-        if closed := run_closed(a.run):
-            raise Refused("closed", closed)
-    owners[a.lane] = {"owner": a.to, "by": actor, "at": iso(now()), "why": a.why}
-    st.save()
-    return {"lane": a.lane, "owner": a.to, "changed": True}
+    current_owner = Side(owners.get(a.lane, {}).get("owner", Side.ROOT))
+    needs_closed_check = actor == Side.COORDINATOR or (
+        target == Side.COORDINATOR and current_owner != target
+    )
+    closed = run_closed(a.run) if (rec.data and needs_closed_check) else None
+    result = transition_handover(
+        rec.state(),
+        lane=a.lane,
+        current_owner=current_owner,
+        actor=actor,
+        target=target,
+        holder=holder,
+        why=a.why,
+        now_at=now(),
+        closed=closed,
+        stopped=rec.stopped(),
+        stop_path=rec.stop,
+    )
+    if result.changed and result.record is not None:
+        owners[a.lane] = result.record.to_dict()
+        st.save()
+    return {"lane": result.lane, "owner": str(result.owner), "changed": result.changed}
 
 
 def split_decisions(text):
@@ -718,6 +1279,12 @@ def cmd_status(a):
     optional = {
         "runnable": lambda v: v is None or is_count(v),
         "held_tasks": lambda v: v is None or is_count(v),
+        "launch_ceiling": lambda v: v is None or is_count(v),
+        "hold_reasons": lambda v: (
+            isinstance(v, list)
+            and len(v) <= 32
+            and all(said(reason) and len(reason) <= 160 for reason in v)
+        ),
         "live": lambda v: isinstance(v, list) and all(map(said, v)),
     }
     legacy = {
@@ -731,7 +1298,7 @@ def cmd_status(a):
     }
     accepted = required | optional | legacy
     if not isinstance(data, dict) or not required.keys() <= data.keys() <= accepted.keys():
-        raise Fail("status needs questions and stage (optional: runnable, held_tasks, live)")
+        raise Fail(f"status needs questions and stage (optional: {', '.join(optional)})")
     for key, value in data.items():
         if not accepted[key](value):
             raise Fail(f"status {key} has the wrong shape")
@@ -743,13 +1310,24 @@ def cmd_status(a):
     directory = lane_dir(rec)
     derived_live = live_lanes(directory)
     live = derived_live if derived_live is not None else sorted(set(data.get("live", [])))
+    ceiling = read_ceiling(a.run, directory)
+    launch = data.get("launch_ceiling")
+    source = "coordinator" if ceiling is not None else "launch" if launch is not None else None
     snapshot = {
         "version": 1,
         "at": iso(now()),
         **{key: data[key] for key in required},
         "runnable": data.get("runnable"),
         "held_tasks": data.get("held_tasks"),
-        "ceiling": read_ceiling(a.run, directory),
+        "ceiling": ceiling,
+        "capacity": {
+            "effective_ceiling": ceiling if ceiling is not None else launch,
+            "ceiling_source": source,
+            "live": len(live) if derived_live is not None or "live" in data else None,
+            "runnable": data.get("runnable"),
+            "held_tasks": data.get("held_tasks"),
+            "hold_reasons": list(dict.fromkeys(data.get("hold_reasons", []))),
+        },
         "live": live,
         "held": held_lanes(a.run),
     }
@@ -812,16 +1390,16 @@ def main(argv=None):
             ),
         ),
         "wake-runs": (
-            "list Run IDs to check on an alarm",
+            "show the coordinator's Run and file hashes on an alarm",
             (
-                "Read-only. On each alarm, call orca orchestration check --run once per returned runs entry. "
-                "Until join, only the coordinator Run is present. Compare SHA-256 hashes before rereading files."
+                "Read-only. Check only the coordinator's Run. Leave root mail to run-drive drain. "
+                "Compare SHA-256 hashes before rereading files."
             ),
         ),
         "lanes": (
             "read the pi ledger or change its refill control",
             (
-                "Read-only without flags. The lease holder can set a target (writing ceiling to status.json), "
+                "Read-only without flags. The lease holder can set a lane ceiling in status.json, "
                 "clear it, or nudge the idle root (refused when runnable is 0 or live >= ceiling). "
                 "Returns the current ledger and the control; the next pi observation updates the ledger."
             ),
@@ -850,7 +1428,10 @@ def main(argv=None):
             "publish a derived snapshot and the root's questions, stage and task counts",
             (
                 'Input is {"questions": [text], "stage": text or null, "runnable": int or null, '
-                '"held_tasks": int or null, "live": [text]} (runnable, held_tasks and live optional). '
+                '"held_tasks": int or null, "live": [text], "launch_ceiling": int or null, '
+                '"hold_reasons": [text]}. Only questions and stage are required. '
+                "For refill observations, include the original launch ceiling and up to 32 short "
+                "hold reasons (160 characters each). They never set a control target. "
                 "Live lanes come from lanes.json when present, else caller-supplied live; legacy held "
                 "input is ignored (derived from sweep.json joined to state.json); ceiling is preserved "
                 "from coordinator lanes --target. "
@@ -862,7 +1443,7 @@ def main(argv=None):
         "attach": "--orca-run run_example",
         "join": "--orca-run run_other",
         "mail-to": "--from root",
-        "lanes": "--target 3-7 --nudge",
+        "lanes": "--target 7 --nudge",
         "handover": "--lane L1 --to coordinator",
         "decision": "--id D1",
         "status": "--file /tmp/coord-status.json",
@@ -897,7 +1478,7 @@ def main(argv=None):
     s["join"].add_argument(
         "--pi-run-dir", help="the root launcher’s absolute $LOOP_PI_RUN_DIR, if separate"
     )
-    s["lanes"].add_argument("--target", help="MIN-MAX, or off to clear the target")
+    s["lanes"].add_argument("--target", metavar="MAX", help="lane ceiling, or off to clear it")
     s["lanes"].add_argument(
         "--nudge", action="store_true", help="request one idle-boundary refill check"
     )

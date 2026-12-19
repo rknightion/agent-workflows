@@ -115,6 +115,12 @@ class Programs(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(verb, result.stdout)
 
+    def test_the_shipped_drain_supports_the_mail_options_in_the_brief(self):
+        result = self.run_program("run-drive", "drain", "--help")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for option in ("--orca-run", "--terminal"):
+            self.assertIn(option, result.stdout)
+
     def test_run_coordinator_starts_and_shows_its_verbs(self):
         result = self.run_program("run-coordinator", "--help")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -445,9 +451,23 @@ class LoopSkill(unittest.TestCase):
     def test_every_plugin_path_in_the_skill_exists(self):
         skill = read(PLUGIN, "skills", "loop", "SKILL.md")
         paths = re.findall(r"\$\{CLAUDE_PLUGIN_ROOT\}/([\w./<>-]+)", skill)
-        self.assertEqual(sorted(paths), ["protocol/loop/run-claude.md", "protocol/loop/run.md"])
+        self.assertEqual(
+            sorted(paths),
+            [
+                "protocol/loop/run-claude.md",
+                "protocol/loop/run-reference.md",
+                "protocol/loop/run.md",
+            ],
+        )
         for rel in paths:
             self.assertTrue(os.path.isfile(os.path.join(PLUGIN, rel)), rel)
+
+    def test_codex_is_documentation_only_in_the_claude_plugin(self):
+        appendix = read(PLUGIN, "protocol", "loop", "run-codex.md")
+        self.assertIn("Root: Codex", appendix)
+        self.assertIn("agent_type", appendix)
+        self.assertNotIn("spawn_agent", read(PLUGIN, "skills", "loop", "SKILL.md"))
+        self.assertFalse(os.path.exists(os.path.join(PLUGIN, "codex-agents")))
 
     def test_the_coordinate_skill_reads_the_shipped_coordinator_brief(self):
         skill = read(PLUGIN, "skills", "coordinate", "SKILL.md")
@@ -457,9 +477,11 @@ class LoopSkill(unittest.TestCase):
         self.assertIn("the path was not substituted", skill)
         # Only the owner starts it: a root that could invoke it would lift its own unattended gate.
         self.assertIn("\ndisable-model-invocation: true\n", skill)
+        self.assertIn("Attach only when the owner asks", skill)
+        self.assertIn("Never approve routine steps", skill)
 
     def test_the_lane_agents_return_a_v3_block(self):
-        for name in ("worker", "composer", "senior", "senior-escalation", "reviewer", "scout"):
+        for name in ("worker", "senior", "reviewer", "scout"):
             with self.subTest(agent=name):
                 text = read(PLUGIN, "agents", name + ".md")
                 block = re.search(r"```lane-return\n(.*?)\n```", text, re.DOTALL)
@@ -467,6 +489,7 @@ class LoopSkill(unittest.TestCase):
                     self.fail(f"missing lane-return block in {name}.md")
                 self.assertEqual(json.loads(block.group(1))["v"], 3)
                 self.assertIn("`candidate`", text)
+                self.assertIn("Never read the root's Orca inbox", text)
 
 
 if __name__ == "__main__":

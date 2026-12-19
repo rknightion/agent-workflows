@@ -2,32 +2,25 @@
 
 Appendix to `run.md`.
 
-- **Root.** Opus 5.5 at high. The plugin refuses `AskUserQuestion` in the session while a file `UNATTENDED` exists in
-  the run folder; to remove it for the whole session, launch with
-  `claude --model claude-opus-5-5 --effort high --disallowedTools AskUserQuestion`.
-- **Hand over** at 250k tokens: update `RESUME.md`; the fresh session reads it.
+- **Root.** Opus 5.5 at medium. Start with `claude --model claude-opus-5-5 --effort medium`.
+  Dispatch read-only audits before asking the launch batch because `AskUserQuestion` blocks.
+  The plugin refuses `AskUserQuestion` in the session while a file `UNATTENDED` exists in
+  the run folder. For a wholly unattended session append `--disallowedTools AskUserQuestion`.
+- **Unattended.** Pair a progress update with the next action in the same turn. End a turn only for
+  completion, a real blocker or an armed wait with its event and deadline. Keep the hook and retry limit.
+- **Hand over** near 250k tokens. Write the next `RESUME.md` revision with live lane IDs and outstanding
+  waits. Yield ownership before the fresh Claude session reads it, checks the run state and takes over.
 - **Lanes** are the pinned role agents: `agent-workflows:worker`, `agent-workflows:senior`,
   `agent-workflows:reviewer` and `agent-workflows:scout`. The pin fixes model and effort: pass no `model`. Dispatch
   unnamed, in the background, with a `description` of `<lane> <task>`. A return arrives as a task notification;
-  send a repair to the same agent with `SendMessage`. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` caps every running
-  subagent, read-only ones included.
+  once the agent has finished, send a repair to the same agent with `SendMessage`. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (50) is a backstop on
+  Agent-tool spawns, read-only lanes included; a resume takes a slot unchecked. The run ceiling still governs.
 - **Worktrees.** Make each lane's worktree yourself with `git worktree add` (`isolation: "worktree"` branches from the
   default branch, not your base). Keep your shell at the repository checkout; never `cd` into a worktree, use
   `git -C` and absolute paths.
-- **Waits.** One background `run-drive wait` per run for PRs, else `wait-until --timeout <duration> --what
-  "<what>" -- <test>` (0 met, 124 timed out, 3 cannot tell; no shell, so `sh -c '...'`; a probe that exits 2 on "not yet" stops it
-  with 3). Run it as one `run_in_background` Bash command: its exit wakes you. Bash calls time out at 10 minutes.
-- **Landing.** `<plugin root>/bin/run-drive`: exit 0 means the pass ran; act on `needs_you`.
-  Inspect without GitHub writes: `run-drive status --run <run folder> --json`. Open once; sweep on wake:
-
-      run-drive open --run <run folder> --lane <id> --worktree <lane worktree> --body <worktree>/PR.md --review "Review: codex" --reviewer codex [--base main] [--no-auto] --json
-      run-drive arm --run <run folder> --lane <id> --json
-      run-drive sweep --run <run folder> [--signed-off <lane>="<who and why>"]... --json
-      run-drive wait --run <run folder> --timeout <dur> --json
-      run-drive answer --run <run folder> --lane <id> --match '<regex>' --reply '<text>' --json
-      run-drive repair-pushed --run <run folder> --lane <id> --json
-
-  `wait` exits 0 on a change (checks, verdict, merge, finding): sweep; 124 is the deadline.
-  `--no-auto` holds a ready PR until `arm`. `repair-start`, push, `answer`, `repair-pushed`, `sweep`. Old tool: pause and drain sweeps,
-  disarm auto-merge, push, `repair-pushed`, resume sweeps. Omit `--reviewer` for "Review: none".
-- **Code mode stays on.**
+- **Waits.** Start `run-drive drain` as one Bash task with `run_in_background`, outside the REPL.
+  Fall back to `run-drive wait` if unavailable. Use `wait-until` for other checks (`run.md`).
+  Its exit wakes you. The foreground ceiling defaults to 10 minutes. Use the
+  wait command’s own deadline; unattended background Bash also has a harness limit.
+- **Code mode stays on** (a Code Mode session resumes only with it on, and scripts batch waits instead of burning model
+  turns; never unset it or enable native tracing).

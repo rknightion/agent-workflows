@@ -38,7 +38,7 @@ lint:
 typecheck:
     uv run --locked ty check . {{ extensionless_python }}
 
-# Drive the hooks, the loop skill, the bin/ programs, dsreview and the tracker (with a stand-in gh)
+# Drive the hooks, the loop skill, the bin/ programs and the tracker (with a stand-in gh)
 # against temporary repositories.
 [group('check')]
 test:

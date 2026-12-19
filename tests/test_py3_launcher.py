@@ -265,7 +265,7 @@ class Registrations(unittest.TestCase):
             h["command"] for event in hooks.values() for group in event for h in group["hooks"]
         ]
         python = [c for c in commands if ".py" in c]
-        self.assertEqual(len(python), 3)
+        self.assertEqual(len(python), 4)  # Ask, handback observation, subagent stop and stop.
         for command in python:
             with self.subTest(command=command):
                 self.assertTrue(command.startswith(HOOK_PREFIX), command)

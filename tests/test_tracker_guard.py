@@ -234,6 +234,34 @@ class CheckTests(unittest.TestCase):
         self.assertIn("gh project close", message)
         self.assertIn("nothing writes it", message)
 
+    def test_tricky_wrappers_and_flags_cannot_bypass_project_writes(self):
+        for command in (
+            "env -C /tmp gh project close 5",
+            "env --unset GITHUB_TOKEN gh project close 5",
+            "env -S 'gh project close 5'",
+            "command -p gh project close 5",
+            "command -p -- gh project close 5",
+            "echo 5 | xargs --max-args 1 gh project close",
+            "echo 5 | xargs --max-lines gh project close",
+            "echo 5 | xargs --max-lines=1 gh project close",
+            "bash -c -- 'gh project close 5'",
+            "bash -o pipefail -c 'gh project close 5'",
+            "bash --rcfile /dev/null -c 'gh project close 5'",
+            "gh --hostname github.example.com project close 5",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(guard.check(command), f"allowed: {command!r}")
+        for command in (
+            "command -v gh project close 5",
+            "command -V gh project close 5",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(guard.check(command), [], f"blocked: {command!r}")
+
+    def test_exceeding_scan_depth_fails_closed(self):
+        deep = ("eval " * 17) + "gh api graphql --input -"
+        self.assertTrue(guard.check(deep), f"allowed deep eval bypass: {deep!r}")
+
 
 class CommandLineTests(unittest.TestCase):
     def run_guard(self, *argv, stdin=""):

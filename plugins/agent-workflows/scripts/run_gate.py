@@ -13,7 +13,7 @@ run's root while it is unattended when all of these hold:
     session in the same checkout is left alone;
   - the session is not the run's coordinator: `coordinator.json` in the run folder does not list its id
     under `sessions` (the owner's side session, which reads the run files too and may ask);
-  - the run's root is not in another harness: no `Root: pi` or `Root: agy` line heads `AUTHORITY.md`.
+  - the first `Root:` line at the head of `AUTHORITY.md` does not identify another harness.
 
 `ask` refuses the question prompt for that root and tells it to park the question in PARKED.md.
 `stop` sends that root back to work when it ends a turn, at most three times in a row, unless its
@@ -30,7 +30,9 @@ import sys
 RUN_DIR = re.compile(r"^run-\d{8}-\d+$")
 STATE_DIR_ENV = "AGENT_LOOPS_STATE_DIR"
 ROOT_LINE = re.compile(r"^Root:[ \t]*(.*)", re.IGNORECASE | re.MULTILINE)
-OTHER_ROOT = re.compile(r"(?:pi|agy)(?![\w/-])", re.IGNORECASE)
+OTHER_ROOT = re.compile(
+    r"(?:pi|agy|codex)(?![\w/-])|other \([^\s()][^()\r\n]*\)[ \t]*$", re.IGNORECASE
+)
 MAX_CONTINUATIONS = 3
 MAX_LEVELS = 64
 CHUNK = 8 << 20
@@ -84,7 +86,7 @@ def read_head(path):
 
 
 def other_harness(run):
-    """Whether the first Root: line of AUTHORITY.md, above its first section, names pi or agy. A fault says no."""
+    """Whether the first Root: line of AUTHORITY.md, above its first section, names another harness."""
     try:
         head = re.split(
             r"^##",
