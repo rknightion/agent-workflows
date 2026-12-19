@@ -4,7 +4,7 @@ Appendix to `run.md`.
 
 - **Root.** Use the `loop-pi` launcher: `gpt-6.3-astra` at max. Guard refuses model/thinking overrides.
 - **Launch.** pi has no `/loop` or run command: a launch prompt is plain text with no leading `/`, opening
-  `Run protocol v5: read <plugin root>/protocol/loop/run.md and run-pi.md, then <goal> in codex/run-<YYYYMMDD>-<n>/.`
+  `Run protocol v5.5: read <plugin root>/protocol/loop/run.md and run-pi.md, then <goal> in codex/run-<YYYYMMDD>-<n>/.`
   Include exactly one run path so the idle nudge recognises closeout.
   Separate error recovery uses `LOOP_PI_RUN_DIR`.
 - **Lanes.** In managed pi homes, lanes never dispatch or resume other lanes. Roots dispatch independent work directly.
