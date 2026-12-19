@@ -2545,8 +2545,15 @@ def lint_plan_text(text: str) -> list[str]:
     return found
 
 
+def run_protocol(text: str) -> str:
+    return text.partition("\n")[2].partition("\n")[0].strip()
+
+
+PROTOCOL_LINES = ("protocol: v5", "protocol: v5.5")
+
+
 def lint_run_doc_header(filename: str, word: str, text: str, run_name: str) -> list[str]:
-    """Ported from run-mods/hooks/lint.ts: check line 1 title and line 2 `protocol: v5`."""
+    """Check the run title and protocol on the first two lines."""
     lines = text.splitlines()
     found: list[str] = []
     first_line = lines[0] if lines else ""
@@ -2556,9 +2563,8 @@ def lint_run_doc_header(filename: str, word: str, text: str, run_name: str) -> l
         found.append(f'{filename}: the first line must be "# {word}: <repo> {expected_run}"')
     elif RUN_FOLDER_NAME.fullmatch(run_name) and m[1] != run_name:
         found.append(f"{filename}: the first line names {m[1]}, but the folder is {run_name}")
-    second_line = lines[1].strip() if len(lines) > 1 else ""
-    if second_line != "protocol: v5":
-        found.append(f'{filename}: the second line must be "protocol: v5"')
+    if run_protocol(text) not in PROTOCOL_LINES:
+        found.append(f'{filename}: the second line must be "protocol: v5" or "protocol: v5.5"')
     return found
 
 
@@ -2608,7 +2614,7 @@ def recipe(a):
         a.lines.append(json.dumps(a.data))
 
 
-def lint_run_docs(run_dir: str) -> list[str]:
+def lint_run_docs(run_dir: str, *, protocol_only: bool = False) -> list[str]:
     """Ported run-mods/hooks/lint.ts invariants for AUTHORITY.md, CLOSEOUT.md and PLAN.md."""
     found: list[str] = []
     run_name = os.path.basename(os.path.realpath(run_dir))
@@ -2625,6 +2631,19 @@ def lint_run_docs(run_dir: str) -> list[str]:
             return None
 
     authority = read_doc("AUTHORITY.md")
+    closeout = read_doc("CLOSEOUT.md")
+    if (
+        authority is not None
+        and closeout is not None
+        and run_protocol(authority) != run_protocol(closeout)
+    ):
+        found.append("run folder: AUTHORITY.md and CLOSEOUT.md disagree on protocol")
+    if protocol_only:
+        # Close also accepts retained evidence without a run authority.
+        if authority is not None and run_protocol(authority) not in PROTOCOL_LINES:
+            found.append("run folder: AUTHORITY.md: invalid protocol on the second line")
+        return found
+
     if authority is not None:
         found.extend(
             f"run folder: {msg}"
@@ -2633,7 +2652,6 @@ def lint_run_docs(run_dir: str) -> list[str]:
         if not any(ROOT_LINE.match(line) for line in authority.splitlines()):
             found.append('run folder: AUTHORITY.md: there is no "Root: <harness>" line')
 
-    closeout = read_doc("CLOSEOUT.md")
     if closeout is not None:
         found.extend(
             f"run folder: {msg}"
@@ -3828,6 +3846,10 @@ def close(a):
     if not a.prefix.strip("/"):
         raise Fail("close needs --prefix, or a --run folder named run-<YYYYMMDD>-<n>", "usage")
     run_dir, repos = os.path.abspath(a.run), run_repos(a)
+    protocol_errors = lint_run_docs(run_dir, protocol_only=True)
+    if protocol_errors:
+        a.lines.extend(protocol_errors)
+        raise Fail(f"{len(protocol_errors)} closeout finding(s)", "close-blocked", REFUSED)
     refs, trees, blocking = retained_evidence(run_dir)
     owns, ledger = cleanup_ownership(run_dir, a.prefix)
     expired_refs, expired_trees, errors = retained_evidence(run_dir, expired=True)
