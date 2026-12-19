@@ -28,14 +28,14 @@ only when the queue runs short and no candidates await landing.
 Read `${CLAUDE_PLUGIN_ROOT}/protocol/loop/run-claude.md` and Live recipes in
 `${CLAUDE_PLUGIN_ROOT}/protocol/loop/run-reference.md`.
 Start read-only audit lanes before `AskUserQuestion`. Ask in one batch, recommendation first.
-Can documented practice settle decisions? Ask for live `just` commands and checkouts.
+Can documented practice decide? Ask for live `just` commands and checkouts.
 In Claude, use four options: 15 (default), 10, 20 and 25; name 6 in the question as free text under Other.
 Verify green main.
 
-- `codex/run-<YYYYMMDD>-<n>/` (lowest free). `AUTHORITY.md` starts
-  `# Authority: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5`, `Root: Claude Code`. `CLOSEOUT.md` starts
-  `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5`, then `## Landed` (`- #<n> <title>`),
-  `## Parked`, `## Decisions needed` and `## Spend by role`.
+- `codex/run-<YYYYMMDD>-<n>/` (first free)
+  New `AUTHORITY.md` - `# Authority: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5`, `Root: Claude Code`.
+  `CLOSEOUT.md` - `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5` (v5 runs keep `protocol: v5`),
+  `## Landed` (`- #<n> <title>`), `## Parked`, `## Decisions needed`, `## Spend by role`.
 - Set `UNATTENDED` while the owner is away. Until closeout, hooks refuse questions (use `PARKED.md`) and
   resume up to three times in a row unless you end with `WAITING:`. Lanes are never affected.
   Report progress alongside the next action. After `WAITING:` name a live lane or bounded wake and deadline.

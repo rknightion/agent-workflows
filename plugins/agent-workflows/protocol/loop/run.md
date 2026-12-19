@@ -1,6 +1,6 @@
 # Runs
 
-Protocol v5. Start only on owner request. One root in any capable harness owns the run. It must
+Protocol v5.5. Start only on owner request. One root in any capable harness owns the run. It must
 read and write run files, use the shared run tools, dispatch isolated lanes on prepared worktrees,
 collect returns, resume repairs, enforce one remote writer, wait with deadlines and hand over safely.
 
@@ -26,8 +26,9 @@ lanes decide and cite it, asking only where it leaves a gap. Batch remaining que
 Include each live `just` command, target and checkout. On Claude use [live recipes](run-reference.md#live-recipes)
 only for the owner's exact approvals in that batch.
 
-Create `codex/run-<YYYYMMDD>-<n>/AUTHORITY.md` with first lines `# Authority: <repo> run-<YYYYMMDD>-<n>`,
-`protocol: v5`, `Root: <harness>`, exact answers and limits. Keep standing rules only. Mark a default as such.
+When resuming a run, keep the protocol marker in `AUTHORITY.md` unchanged.
+For a new run, create `codex/run-<YYYYMMDD>-<n>/AUTHORITY.md` with first lines `# Authority: <repo> run-<YYYYMMDD>-<n>`,
+`protocol: v5.5`, `Root: <harness>`, exact answers and limits. Keep standing rules only. Mark a default as such.
 Record seams, checks and runnable depth in `PLAN.md`. Use the [run files and claims](run-reference.md#start).
 
 Before wave 1 confirm latest main is green. Pause Renovate automerge or land its changes through the run
@@ -95,5 +96,6 @@ spend, credentials or missing approval in `PARKED.md` with recommendations and k
 
 Say why you stopped (goal met, empty queue or 3h without merge). Follow [closeout](run-reference.md#stop).
 Finish live invocations and retire their approvals before writing the closeout.
-Write `CLOSEOUT.md` with first lines `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5`.
+Write `CLOSEOUT.md` with first lines `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5`.
+For an existing v5 run, copy the v5 marker from `AUTHORITY.md` as the second line instead.
 Check final main once, release claims, restore Renovate and verify `run-check close --run <run folder>`.

@@ -462,6 +462,19 @@ class LoopSkill(unittest.TestCase):
         for rel in paths:
             self.assertTrue(os.path.isfile(os.path.join(PLUGIN, rel)), rel)
 
+    def test_new_runs_use_v55_and_existing_v5_runs_keep_their_version(self):
+        skill = " ".join(read(PLUGIN, "skills", "loop", "SKILL.md").split())
+        brief = " ".join(read(PLUGIN, "protocol", "loop", "run.md").split())
+        self.assertIn("`protocol: v5.5`, `Root: Claude Code`", skill)
+        self.assertIn(
+            "`# Closeout: <repo> run-<YYYYMMDD>-<n>`, "
+            "`protocol: v5.5` (v5 runs keep `protocol: v5`)",
+            skill,
+        )
+        for header in ("Authority", "Closeout"):
+            self.assertIn(f"`# {header}: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5`", brief)
+        self.assertIn("For an existing v5 run, copy the v5 marker from `AUTHORITY.md`", brief)
+
     def test_codex_is_documentation_only_in_the_claude_plugin(self):
         appendix = read(PLUGIN, "protocol", "loop", "run-codex.md")
         self.assertIn("Root: Codex", appendix)
