@@ -59,11 +59,15 @@ Run `run-drive next --run DIR --repo OWNER/REPO --ceiling N --json` on the track
 `--label LABEL` for a shared tracker's scope. Select up to `free` runnable candidates. Before each
 spawn repeat with updated builders and `--dispatch ISSUE` to recheck and claim it. Spawn only
 issues returned in `dispatch`. Leave stale or disputed claims for the owner.
+For a combined shortlist repeat `--also-repo OWNER/REPO` on discovery. Qualify issues from other
+trackers and dispatch with that tracker as the sole `--repo`. Discovery reuses each tracker for
+30 seconds. Use `--refresh` after external changes. Dispatch and claims always read live state.
 
 Log UTC and `live / ceiling / runnable / held_tasks` in `LOG.md` on each pass, for example
 `- 2030-01-01T12:30:00Z: refill live=3 / ceiling=6 / runnable=2 / held_tasks=1`. Explain holds (dependency, owner,
-coordinator-owned, gate) or no runnable work. No dummy or duplicate lanes. Skip discovery while candidates
-wait to land. Above six lanes per merge, combine scouting, building and integration in a whole-issue lane.
+coordinator-owned, gate) or no runnable work. No dummy or duplicate lanes. Reuse the shortlist while it covers
+free slots. As it thins, line up independent work from the same pass while open PRs land.
+Above six lanes per merge, combine scouting, building and integration in a whole-issue lane.
 Local load never limits dispatch (API-bound). Keep load figures out of run files. Under pressure pause heavy
 local work such as `local-gate:` or code generation.
 
@@ -77,6 +81,10 @@ Give goal, scope, barred commands, check, expected return, verbatim criteria and
 `LOOP.md` and `AGENTS.md`. Ask about missing assumptions. Never tighten them silently.
 Return a fenced `lane-return` v3 block with `complete`, `candidate`, `partial`, `blocked` or `failed` and
 `followups` (`title`, `finding`, `unmet`, `priority`, `refs`).
+
+Name one owner for each generator's inputs and outputs in the brief. That lane commits the matching
+generated files with the first change. Where [focused proof](#proof) applies, give the lane the
+workflow and inputs to return. The root starts the runs at publication. Return `candidate` while CI is owed.
 
 Format changed files in write mode and run light lint on changed files or packages only. Fix findings,
 defer timeouts to CI. Bound generator batches. No local compiles or full-repo lint unless `local-gate:`
@@ -99,7 +107,7 @@ requires them. Full `gate:` once per head as required checks. Without CI, use th
 - Pass `--run <run folder> --json` to run-drive. Exit 0 means the command ran. Act on `needs_you` and
   `clock` entries marked `stalled`. Use `status`, `open` (title on line one of `PR.md`), `sweep` and `arm`.
   Set `--reviewer codex` explicitly where required. `--no-auto` holds until `arm`. Hold only for a real dependency
-  or gate such as pending red proof. Target main, never merge into a stacked parent.
+  or gate that needs a human decision. Target main, never merge into a stacked parent.
   Use `repair` for disarm, push, `--answers` and review request, or `repair-start`, `answer`, `repair-pushed`.
   `friction` logs to `FRICTION.jsonl` on request.
 
@@ -110,10 +118,14 @@ For refactors and low-risk changes compare before and after. For red proof, take
 Run the same selector on comparator and fix.
 Follow the repository's dispatch line, for example
 `gh workflow run red-proof.yml -f ref=<branch> -f package=<pkg> -f run_pattern=<re>`.
-Check both job logs against the requested commits. Local runs are no proof where `LOOP.md` keeps tests in CI.
+For focused workflows with matching selectors, dispatch by full SHA and pass
+`--proof COMPARATOR_SHA RED_RUN_ID GREEN_RUN_ID "expected failure"` to `open` or `publish`.
+Drain checks both checkouts and the literal failure in test output, then releases the proof hold
+when the fix passes. Review waits clear on the exact-head verdict. Supply fresh runs after a repair.
+For other workflows check both job logs against the requested commits. Local runs are no proof where `LOOP.md` keeps tests in CI.
 
 Draft only a scratch or red-proof PR that never merges. Use `<lane branch>-red-never-merge` titled
-`[never merge]` when the check runs only on PRs. Open the real PR ready with `run-drive open --no-auto`.
+`[never merge]` when the check runs only on PRs. Open the real PR ready with `run-drive open --no-auto` for manual proof.
 Clear the proof hold only when the comparator fails for the expected reason and the fix passes.
 Then `run-drive arm` if clear, close the draft with job evidence and reap its branch.
 Use `<lane branch>-<kind>-never-merge` for other scratch work, such as
@@ -124,6 +136,9 @@ reaps the clean linked worktree and removes unchanged drain inputs. Check the re
 
 ## Repairs
 
+- Resume the original lane in its existing worktree with the current PR head, failing job or thread
+  and the relevant log excerpt. Preserve local changes and compare the local tip with that head.
+  Keep the branch attached for the next repair. Reap after merge.
 - Disable auto-merge before another push. Re-sync from main only for a conflict, a merged PR on the same
   files, a shared generated file or migration sequence, a `LOOP.md` hotspot or a ruleset needing up-to-date
   branches. Never for unrelated main advances. A sweep carry hint only suggests eligibility. Check its
@@ -148,7 +163,11 @@ red proof, integration, root inspection or a dependency.
 - Before dispatch make `scratch/drain/<lane>/` inside the run. Write `PR.md` (Conventional Commit title
   on line one, then the publish body) and `publish.json`, e.g.
   `{"worktree":"/absolute/lane","review":"Review: codex"}`. Only the root sets these. Review defaults to
-  Codex. Use `Review: none, <reason>` only where the review table allows.
+  Codex. For dispatched proof put the four `--proof` strings in a `proof` array. Use
+  `Review: none, <reason>` only where the review table allows. Optional `"no_auto": true`
+  holds after publish until `run-drive arm`; optional `"signed_off": "<reason>"` signs off guarded paths
+  on the published head only (never unseen findings or non-guarded refusals) and still requires an
+  exact-head review verdict.
 - Have the lane atomically rename its v3 return to `return.json` there as its last local step. Include
   `lane`, `worktree`, full `sha` (or a separate `Commit: <SHA>` line after the fenced block), and
   `status` of `candidate` (CI proof due) or `complete` (include `check` and `exit: 0`). A question or
@@ -168,6 +187,10 @@ For other checks use `wait-until --timeout <duration> --what "<what>" -- <test>`
 
 ## Records
 
+Read the PR's `lifecycle` in `state.json` or its history in `lifecycle.jsonl`. Each head records
+the hold reason and time, proof references and completion, verdict and release when applicable.
+`armed.jsonl` includes `arm_requested_at` and `arm_ack_at`. Use the actual merge time for delivery.
+
 Keep `RESUME.md` under 12,000 bytes. `AUTHORITY.md` holds 32 KiB, superseded rules go to
 `AUTHORITY-HISTORY.md`. Roll `LOG.md` at 256 KiB. Keep `state.json` and one `sweep.json` at the top level.
 Put working files in `scratch/`. Check `run-check folder --run <run folder>`.
@@ -180,7 +203,8 @@ Use `issue` in place of `pr` for a closed or released issue. Where lane history 
 ## Stop
 
 - `run-check reap --run <run folder>` is a dry run. With `--apply` it removes clean merged worktrees.
-  It also deletes this run's closed scratch branches from origin with a lease on each recorded tip.
+  It also deletes this run's closed scratch branches (and PR-less `*-never-merge` branches whose parent
+  lane PR is merged or closed) from origin with a lease on each checked tip.
   Leave locked, dirty or unmerged work in place and report it. Close other PRs. Closeout blocks an
   open scratch PR for a landed lane. Rerun close after the UTC expiry date to reap expired evidence
   under the same safety checks. List retained work per `close --help` or save

@@ -119,8 +119,9 @@ def is_timestamp(value):
 
 
 LAST_MERGED_Q = (
-    "query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
-    "{pullRequests(states:MERGED,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{mergedAt}}}}"
+    "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name)"
+    "{pullRequests(states:MERGED,first:50,after:$after,orderBy:{field:UPDATED_AT,direction:DESC})"
+    "{nodes{mergedAt updatedAt}pageInfo{hasNextPage endCursor}}}}"
 )
 
 MAIN_Q = (
@@ -129,7 +130,7 @@ MAIN_Q = (
 )
 
 
-def graphql(query, repo, deadline):
+def graphql(query, repo, deadline, after=None):
     timeout = min(
         5, deadline - monotonic() - 1
     )  # Leave time to reap gh and print the local result.
@@ -150,6 +151,7 @@ def graphql(query, repo, deadline):
                 f"owner={owner}",
                 "-f",
                 f"name={name}",
+                *(["-f", f"after={after}"] if after else []),
             ],
             timeout,
             dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1"),
@@ -161,28 +163,50 @@ def graphql(query, repo, deadline):
     return None
 
 
+def comparable_time(value):
+    parsed = parse_timestamp(value)
+    if parsed is None or parsed.tzinfo is not None:
+        return parsed
+    return parsed.replace(tzinfo=dt.UTC)
+
+
 def last_merged(repo, deadline):
-    repository = graphql(LAST_MERGED_Q, repo, deadline)
-    if not isinstance(repository, dict):
-        return None
-    pull_requests = repository.get("pullRequests")
-    if not isinstance(pull_requests, dict):
-        return None
-    nodes = pull_requests.get("nodes")
-    if not isinstance(nodes, list):
-        return None
-    best = None
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        value = node.get("mergedAt")
-        parsed = parse_timestamp(value)
-        if parsed is None:
-            continue
-        comparable = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.UTC)
-        if best is None or comparable > best[0]:
-            best = (comparable, value)
-    return best[1] if best is not None else None
+    # Share the original five-second gh allowance across all pages.
+    deadline = min(deadline, monotonic() + 6)
+    after = best = latest = None
+    while True:
+        repository = graphql(LAST_MERGED_Q, repo, deadline, after)
+        if not isinstance(repository, dict):
+            return None
+        prs = repository.get("pullRequests")
+        if not isinstance(prs, dict):
+            return None
+        nodes, page = prs.get("nodes"), prs.get("pageInfo")
+        if not isinstance(nodes, list) or not nodes or not isinstance(page, dict):
+            return None
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            value = node.get("mergedAt")
+            merged = comparable_time(value)
+            if merged is not None and (best is None or merged > best):
+                best, latest = merged, value
+        if page.get("hasNextPage") is False:
+            return latest
+        # Unseen PRs merged no later than they were updated. The last update
+        # on this descending page therefore bounds every remaining merge.
+        bound = comparable_time(nodes[-1].get("updatedAt")) if isinstance(nodes[-1], dict) else None
+        if best is not None and bound is not None and best >= bound:
+            return latest
+        cursor = page.get("endCursor")
+        if (
+            page.get("hasNextPage") is not True
+            or not isinstance(cursor, str)
+            or not cursor
+            or cursor == after
+        ):
+            return None
+        after = cursor
 
 
 def main_state(repo, deadline):

@@ -74,7 +74,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
@@ -326,9 +326,11 @@ class HoldRecord:
 
     @classmethod
     def from_dict(cls, raw: Any) -> HoldRecord | None:
-        if not isinstance(raw, dict):
-            return None
-        return cls(reason=raw.get("reason"), at=raw.get("at"))
+        if isinstance(raw, dict):
+            return cls(reason=raw.get("reason"), at=raw.get("at"))
+        if raw:
+            return cls(reason=raw if isinstance(raw, str) else "hold")
+        return None
 
 
 @dataclass(frozen=True)
@@ -1082,7 +1084,7 @@ def codex_history(e):
     return comments, reviews
 
 
-def codex_verdict_from(e, head, comments, reviews):
+def codex_verdict_from(e, head, comments, reviews, *, receipt=None):
     """Codex's verdict on head ('clear', 'findings' or None) and whether it answered since asked."""
     done = None
     for c in comments:
@@ -1093,6 +1095,8 @@ def codex_verdict_from(e, head, comments, reviews):
             cr = {}
         if cr.get("commit_sha") == head and cr.get("status") == "completed":
             done = cr
+            if receipt is not None:
+                receipt["at"] = normalize_ts(c.get("updated_at") or c.get("created_at"))
     verdict = None
     if done:
         if done.get("has_any_findings") or any(r.get("commit_id") == head for r in reviews):
@@ -1428,6 +1432,8 @@ def claim_operation(snapshot, ident):
         try:
             yield st
         finally:
+            with suppress(OSError):  # Discovery must never prevent the claim receipt.
+                issue_cache(run_dir, ident.split("#")[0]).unlink(missing_ok=True)
             if st.data != st.before:
                 st.save()
 
@@ -1442,10 +1448,62 @@ def refill_status(issue, label):
     return next(iter(status)) if status in ({"ready"}, {"in-progress"}) else None
 
 
+def issue_cache(run_dir, repo):
+    return Path(run_dir) / "scratch" / "next" / hashlib.sha256(repo.casefold().encode()).hexdigest()
+
+
+def discover_issues(run_dir, repo, refresh):
+    """Cache discovery only. Never reuse it to decide whether to claim."""
+    path = issue_cache(run_dir, repo)
+    if not refresh:
+        with suppress(OSError, ValueError), path.open() as cached:
+            if 0 <= time.time() - os.fstat(cached.fileno()).st_mtime < 30:
+                rows = json.load(cached)
+                if isinstance(rows, list):
+                    return rows
+    # Open before paging. A concurrent claim or refresh can unlink this inode
+    # without a lock, so a slow response cannot republish invalidated rows.
+    target = None
+    with suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        target = path.open("x")
+    try:
+        rows = [
+            {
+                "state": "open",
+                "number": issue["number"],
+                "title": issue["title"],
+                "labels": [{"name": item["name"]} for item in issue["labels"]],
+            }
+            for issue in gh_items(
+                f"repos/{repo}/issues?state=open&per_page=100", "--hostname", "github.com"
+            )
+            if refill_status(issue, None)
+        ]
+        if target:
+            with suppress(OSError):
+                target.write(json.dumps(rows))
+        return rows
+    finally:
+        if target:
+            with suppress(OSError):
+                target.close()
+
+
 def cmd_next(a, st):
     """The harness supplies the current builders and other live lanes, including unpublished work."""
     if a.ceiling < 0:
         raise Fail("--ceiling must be non-negative", "usage")
+    if a.dispatch and a.also_repo:
+        raise Fail("--dispatch takes a single tracker", "usage")
+    trackers = dict.fromkeys(repo.casefold() for repo in [a.repo, *a.also_repo])
+    for tracker in trackers:
+        if not re.fullmatch(REPO, tracker):
+            raise Fail("--also-repo takes OWNER/REPO", "usage")
+        if a.refresh or a.dispatch:
+            with suppress(OSError):
+                issue_cache(a.run, tracker).unlink(missing_ok=True)
     free = max(0, a.ceiling - len(a.building))
     closed = (Path(a.run) / "CLOSEOUT.md").exists()
     result = {"free": free, "candidates": [], "dispatch": [], "closeout": closed}
@@ -1468,15 +1526,17 @@ def cmd_next(a, st):
         result["dispatch"] = [row["issue"] for row in claims]
         return result, needs
 
-    # GitHub's labels filter is an intersection. Read all open pages once and take the union here.
-    for issue in gh_items(
-        f"repos/{repo}/issues?state=open&per_page=100", "--hostname", "github.com"
-    ):
-        status = refill_status(issue, a.label)
-        if status and (repo, issue["number"]) not in live:
-            result["candidates"].append(
-                {"issue": f"{repo}#{issue['number']}", "title": issue["title"], "status": status}
-            )
+    for repo in trackers:
+        for issue in discover_issues(a.run, repo, a.refresh):
+            status = refill_status(issue, a.label)
+            if status and (repo, issue["number"]) not in live:
+                result["candidates"].append(
+                    {
+                        "issue": f"{repo}#{issue['number']}",
+                        "title": issue["title"],
+                        "status": status,
+                    }
+                )
     return result, []
 
 
@@ -2163,9 +2223,135 @@ def sync_base(wt, old, base):
     return head
 
 
+def lifecycle(e, run_dir, **fields):
+    """One exact-head timeline, retained across delivery snapshot refreshes."""
+    life = e.get("lifecycle", {})
+    if life.get("head") != e["head"]:
+        life = e["lifecycle"] = {"head": e["head"]}
+    if fields:
+        life.update(fields)
+        if run_dir:
+            ledger(run_dir, "lifecycle", repo=e["repo"], pr=e["pr"], lane=e["lane"], **life)
+    return life
+
+
+def proof_selector(log, title, sha, expected):
+    """Read checkout and test output separately from the runner's echoed command and env."""
+    inputs = {}
+    current = None
+    checkout = testing = output = checked = matched = False
+    for line in log.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        job, step, raw = parts
+        text = raw.partition("Z ")[2]
+        if current != (job, step) or text.startswith("Post job cleanup."):
+            if not current or job != current[0]:
+                inputs = {}
+                checked = matched = False
+            current = job, step
+            checkout = testing = output = False
+        if text.startswith("##[group]Run "):
+            checkout = text.startswith("##[group]Run actions/checkout@")
+            if checkout:
+                checked = matched = False
+            testing = step.startswith(("Run focused ", "Run selected ")) or text.startswith(
+                '##[group]Run report="$RUNNER_TEMP/proof.xml"'
+            )
+            output = False
+        elif text == "##[endgroup]":
+            output = True
+        elif step == "Validate inputs" and not output and text.startswith("  INPUT_"):
+            key, _, value = text.strip().partition(":")
+            inputs[key] = value.strip()
+        elif checkout and output and text == sha:
+            checked = True
+        elif testing and checked and output and not text.startswith("##["):
+            # The selected step must have run tests. A green setup or checkout alone proves nothing.
+            clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+            if expected:
+                matched |= expected in clean
+            else:
+                matched |= bool(
+                    re.search(
+                        r"\b[1-9]\d* passed\b|^Ran [1-9]\d* tests? in |^\s*--- PASS: |^[#ℹ] pass [1-9]\d*\b",
+                        clean,
+                    )
+                )
+    if not checked or not matched:
+        return None
+    if inputs.pop("INPUT_REF", None) == sha and (
+        inputs.get("INPUT_PACKAGE") or inputs.get("INPUT_TARGET")
+    ):
+        return inputs
+    prefix = f"Proof of {sha} in "
+    if title.startswith(prefix) and not title.endswith("…"):
+        return title.removeprefix(prefix)
+    return None
+
+
+def proof_ready(e, run_dir, need):
+    proof = e["proof"]
+    if proof["head"] != e["head"]:
+        need("proof belongs to an earlier head, supply fresh --proof")
+        return False
+    if lifecycle(e, run_dir).get("proof_at"):
+        return True
+    base, red, green, expected = proof["runs"]
+    selectors = []
+    completed = []
+    for rid, sha, conclusion in ((red, base, "failure"), (green, e["head"], "success")):
+        info = gh_one("api", f"repos/{e['repo']}/actions/runs/{rid}")
+        if info.get("status") != "completed":
+            return False
+        if (
+            info.get("event") != "workflow_dispatch"
+            or info.get("path")
+            not in (".github/workflows/red-proof.yml", ".github/workflows/red-proof-web.yml")
+            or info.get("conclusion") != conclusion
+        ):
+            need(f"proof run {rid}: expected focused {conclusion}, inspect the run")
+            return False
+        completed.append(normalize_ts(info.get("updated_at")) or iso(now()))
+        selectors.append((info["path"], info["run_attempt"], info["display_title"], sha))
+    match = None
+    for rid, (path, attempt, title, sha) in zip((red, green), selectors, strict=True):
+        log = run(
+            ["gh", "run", "view", rid, "-R", e["repo"], "--attempt", str(attempt), "--log"]
+        ).stdout
+        selector = proof_selector(log, title, sha, expected if rid == red else None)
+        if not selector or (match and match != (path, selector)):
+            need(f"proof run {rid}: cannot confirm checkout, matching selector and expected result")
+            return False
+        match = path, selector
+    lifecycle(e, run_dir, proof_at=max(completed), proof_ref=green, comparator_ref=red)
+    return True
+
+
+def proof_args(parser):
+    parser.add_argument(
+        "--proof",
+        nargs=4,
+        metavar=("COMPARATOR", "RED_RUN", "GREEN_RUN", "EXPECTED_FAILURE"),
+        help="wait for focused hosted proof on the comparator and this head",
+    )
+
+
 def cmd_open(a, st, *, return_head=None):
     wt = os.path.abspath(a.worktree)
     head = run(["git", "-C", wt, "rev-parse", "HEAD"]).stdout.strip()
+    proof = getattr(a, "proof", None)
+    if proof and (
+        not re.fullmatch("[0-9a-f]{40}", proof[0])
+        or proof[0] == head
+        or not all(re.fullmatch("[1-9][0-9]*", rid) for rid in proof[1:3])
+        or proof[1] == proof[2]
+        or not proof[3].strip()
+    ):
+        raise Fail(
+            "expected distinct comparator SHA, two run IDs and expected failure", "invalid-input"
+        )
     if return_head is not None and head != return_head:
         raise Fail(f"lane returned {return_head}, checkout is at {head}", "head-mismatch")
     branch = run(["git", "-C", wt, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
@@ -2349,7 +2535,9 @@ def cmd_open(a, st, *, return_head=None):
         notes.append(f"recorded #{e['pr']} replaced by #{num}")
         e.pop("wait_snapshot", None)
         e.pop("delivery", None)
+        e.pop("lifecycle", None)
         e.pop("origins", None)
+        e.pop("signed_off", None)
         e.update(pr=num, url=url, asks=[], auto_merge=None)
     if not owned:
         e["origins"] = origins or {head: None}
@@ -2366,6 +2554,9 @@ def cmd_open(a, st, *, return_head=None):
             "reason": "--no-auto",
             "at": iso(now()),
         }  # sweep never arms it until run-drive arm
+    if proof and e.get("proof") != {"head": head, "runs": proof}:
+        e["proof"] = {"head": head, "runs": proof}
+        e.pop("lifecycle", None)
     prior_reviewers = e["reviewers"]
     wants_codex = bool(a.reviewer or re.match(r"^Review:\s*codex\b", a.review, re.IGNORECASE))
     e["reviewers"] = ["codex"] if prior_reviewers or wants_codex else []
@@ -2402,7 +2593,13 @@ def cmd_open(a, st, *, return_head=None):
         )
     if re.search(r"^Review:\s*codex\b", live_body, re.IGNORECASE | re.MULTILINE):
         e["reviewers"] = ["codex"]
-    if (e["reviewers"] and not prior_reviewers or is_draft or e.get("hold")) and v.get(
+    hold = HoldRecord.from_dict(e.get("hold"))
+    reason = (
+        hold.reason if hold else "proof" if e.get("proof") else "review" if e["reviewers"] else None
+    )
+    if reason and (not lifecycle(e, a.run).get("hold_reason") or getattr(a, "no_auto", False)):
+        lifecycle(e, a.run, hold_reason=reason, held_at=iso(now()), released_at=None)
+    if (e["reviewers"] and not prior_reviewers or is_draft or hold is not None or proof) and v.get(
         "autoMergeRequest"
     ) is not None:
         disable_auto(e, notes)
@@ -2424,8 +2621,11 @@ def cmd_open(a, st, *, return_head=None):
     }
     if is_draft:
         notes.append("draft: auto-merge not armed")
-    elif getattr(a, "no_auto", False):
-        notes.append("held (--no-auto): arm with run-drive arm")
+    elif getattr(a, "no_auto", False) or hold is not None:
+        reason = hold.reason if hold is not None else None
+        notes.append(f"held ({reason or '--no-auto'}): arm with run-drive arm")
+    elif e.get("proof"):
+        notes.append("waiting for focused hosted proof")
     elif (
         return_head is None
         and not e["reviewers"]
@@ -2663,6 +2863,7 @@ def apply_carry(e, old_sha, head, kind, reason):
     if updated.repairs != pr.repairs:
         e["repairs"] = updated.repairs
     e.pop("repair_pending", None)
+    e.pop("signed_off", None)
     e.update(head=updated.head, review_carry=mark_dict, auto_merge=None, auto_merge_live=False)
     return mark_dict
 
@@ -3067,8 +3268,67 @@ def evaluate_land_result(
     )
 
 
+# Successful branch-rule reads are shared across PRs in one pass only.
+_branch_rules = {}
+
+
+def github_required_checks(repo, base="main", *, need=None):
+    """Status check contexts enforced on base by active GitHub rulesets or classic branch protection."""
+    contexts: set[str] = set()
+    try:
+        endpoint = f"repos/{repo}/rules/branches/{base}?per_page=100"
+        if endpoint not in _branch_rules:
+            _branch_rules[endpoint] = gh_items(endpoint)
+        for rule in _branch_rules[endpoint]:
+            if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+                continue
+            params = rule.get("parameters") or {}
+            for item in params.get("required_status_checks") or ():
+                ctx = item.get("context") if isinstance(item, dict) else None
+                if isinstance(ctx, str) and ctx:
+                    contexts.add(ctx)
+    except Fail:
+        pass
+    if need is None or not need.issubset(contexts):
+        try:
+            endpoint = f"repos/{repo}/branches/{base}/protection/required_status_checks"
+            if endpoint not in _branch_rules:
+                _branch_rules[endpoint] = gh_one("api", endpoint)
+            prot = _branch_rules[endpoint]
+            if isinstance(prot, dict):
+                for ctx in prot.get("contexts") or ():
+                    if isinstance(ctx, str) and ctx:
+                        contexts.add(ctx)
+                for item in prot.get("checks") or ():
+                    ctx = item.get("context") if isinstance(item, dict) else None
+                    if isinstance(ctx, str) and ctx:
+                        contexts.add(ctx)
+        except Fail:
+            pass
+    return contexts
+
+
+NON_GUARDED_REFUSALS = (
+    "test-deleted:",
+    "test-skipped:",
+    "snapshot-or-baseline:",
+    "allowlist:",
+)
+
+
+def stored_signoff(e, head):
+    """Return a stored publish.json sign-off only when it matches the exact head SHA."""
+    raw = e.get("signed_off")
+    if not isinstance(raw, dict):
+        return None
+    reason, bound = raw.get("reason"), raw.get("head")
+    if isinstance(reason, str) and reason.strip() and isinstance(bound, str) and bound == head:
+        return reason.strip()
+    return None
+
+
 def can_arm_early(e, head, signed, metadata):
-    """Only GitHub-required pending checks may be deferred. A merely local requirement must already pass."""
+    """Only GitHub-required pending or unreported checks may be deferred. A merely local requirement must already pass."""
     try:
         rc = run_check()
     except SystemExit:
@@ -3081,34 +3341,66 @@ def can_arm_early(e, head, signed, metadata):
     if gate not in (None, "", "none") and e.get("local_gate_checked") != f"{head}:{gate}":
         return False
     required = rc.pr_checks(wt, pr, True)
-    pending = {c["name"] for c in required if c["bucket"] == "pending"}
-    if not pending or any(c["bucket"] not in ("pass", "skipping", "pending") for c in required):
+    if any(c["bucket"] not in ("pass", "skipping", "pending") for c in required):
         return False
+    pending = {c["name"] for c in required if c["bucket"] == "pending"}
     named = rc.globs(keys.get("ci-required"))
+    deferred: set[str] = set()
     if named:
         rows = rc.pr_checks(wt, pr, False)
+        if any(c.get("bucket") not in ("pass", "skipping", "pending") for c in rows):
+            return False
+        unverified: set[str] = set()
         for name in named:
             matches = [c for c in rows if c["name"] == name]
-            if len(matches) != 1:
+            if len(matches) > 1:
                 return False
-            bucket = matches[0]["bucket"]
-            if bucket not in ("pass", "skipping") and not (bucket == "pending" and name in pending):
+            if len(matches) == 1:
+                bucket = matches[0]["bucket"]
+                if bucket in ("pass", "skipping"):
+                    continue
+                if bucket != "pending":
+                    return False
+                if name in pending:
+                    continue
+            unverified.add(name)
+        if unverified:
+            branch_required = github_required_checks(e["repo"], "main", need=unverified)
+            if not unverified.issubset(branch_required):
                 return False
+            deferred.update(unverified)
+    if not (pending or deferred):
+        return False
     local = rc.large_diff(metadata)
-    if local:
-        diff = rc.oversized_diff(wt, pr, metadata, verify_rest=False)
-    else:
-        diff = run(["gh", "pr", "diff", str(pr), "--color", "never"], cwd=wt).stdout
-    if rc.refusals(diff, rc.globs(keys.get("guarded-paths"))) and not signed:
-        return False
+    if not signed:
+        if local:
+            diff = rc.oversized_diff(wt, pr, metadata, verify_rest=False)
+        else:
+            diff = run(["gh", "pr", "diff", str(pr), "--color", "never"], cwd=wt).stdout
+        if rc.refusals(diff, rc.globs(keys.get("guarded-paths"))):
+            return False
     v = view(e)
-    if local and v.get("baseRefOid") != metadata["baseRefOid"]:
+    if local and v.get("baseRefOid") != metadata.get("baseRefOid"):
         return False
-    return v["state"] == "OPEN" and v["headRefOid"] == head and v.get("baseRefName") == "main"
+    return (
+        v["state"] == "OPEN"
+        and v["headRefOid"] == head
+        and v.get("baseRefName") == "main"
+        and v.get("mergeStateStatus") == "BLOCKED"
+    )
 
 
 def sweep_one(
-    e, signed, report, mutate=True, repair_main=None, *, run_dir=None, draining=False, st=None
+    e,
+    signed,
+    report,
+    mutate=True,
+    repair_main=None,
+    *,
+    run_dir=None,
+    draining=False,
+    st=None,
+    waive_findings=None,
 ):
     def need(what):
         report(what)
@@ -3232,6 +3524,7 @@ def sweep_one(
         except (Fail, KeyError, TypeError) as err:
             health_error = str(err)
 
+    allow_findings = (not draining) if waive_findings is None else waive_findings
     obs = SweepObservation(
         github_state=gh_state,
         head=head,
@@ -3241,7 +3534,8 @@ def sweep_one(
         url=v.get("url"),
         now_at=now_at,
         mutate=mutate,
-        signed_off=signed,
+        # Pre-set drain signed_off covers run-check land (e.g. guarded paths), never unseen review findings.
+        signed_off=signed if allow_findings else None,
         repair_main=repair_main,
         main_health=health_val,
         default_branch=default_branch,
@@ -3267,14 +3561,15 @@ def sweep_one(
     rows = read_checks(e)
     failing, pending = check_buckets(rows)
     line.update(failing=failing, pending=pending)
-    gate_rows = gate_rows_of(e)
+    gate_rows = gate_rows_of(e, head, rows)
     observed = check_snapshot(rows, gate_rows)
     raw_verdict: Verdict | None = None
     refused: str | None = None
+    receipt = {}
     if pr.reviewers:
         if comments is None or reviews is None:
             comments, reviews = codex_history(e)
-        verdict_str, _, refused = codex_verdict_from(e, head, comments, reviews)
+        verdict_str, _, refused = codex_verdict_from(e, head, comments, reviews, receipt=receipt)
         raw_verdict = Verdict(verdict_str) if verdict_str is not None else None
     review_threads, latest, stable = thread_observation(e)
     unresolved = [t for t in review_threads if not t.get("isResolved")]
@@ -3303,13 +3598,31 @@ def sweep_one(
         obs,
         now_at=gate_now,
         checks_failing=tuple(failing),
-        checks_pending=tuple(pending),
+        checks_pending=tuple(pending or observed["gate_pending"]),
         required_green_at=observed["required_green_at"],
         codex_verdict=raw_verdict,
         codex_refused=refused,
         unresolved_threads=tuple(thread_text(t) for t in unresolved),
         worktree_available=os.path.isdir(pr.worktree),
     )
+    life = lifecycle(e, run_dir)
+    if head == e["head"] and not life.get("hold_reason") and pr.reviewers:
+        asked = asks(e, "codex", head)
+        lifecycle(
+            e, run_dir, hold_reason="review", held_at=asked[-1]["at"] if asked else iso(now_at)
+        )
+    if raw_verdict is not None and head == e["head"] and life.get("verdict") != raw_verdict:
+        lifecycle(e, run_dir, verdict=raw_verdict, verdict_at=receipt.get("at") or iso(gate_now))
+    waiting_proof = (
+        mutate
+        and e.get("proof")
+        and pr.hold is None
+        and head == pr.head
+        and not preflight.held
+        and not proof_ready(e, run_dir, need)
+    )
+    if waiting_proof:
+        pr = dc_replace(pr, hold=HoldRecord("waiting for proof"))
     gate = evaluate_sweep_gate(pr, gate_obs, preflight)
     assert gate.verdict is not None
     got_dict = {k: (str(val) if val is not None else None) for k, val in gate.verdict.got.items()}
@@ -3335,9 +3648,11 @@ def sweep_one(
     if gate.should_disable_auto_merge:
         disable_auto(e, notes)
     if not gate.should_run_land_check:
-        line["action"] = gate.action_text
+        line["action"] = "waiting for focused proof" if waiting_proof else gate.action_text
         return line
 
+    if life.get("hold_reason") and not life.get("released_at"):
+        lifecycle(e, run_dir, released_at=iso(now()))
     if draining and v.get("mergeStateStatus") == "DIRTY":
         if auto:
             disable_auto(e, notes)
@@ -3359,10 +3674,38 @@ def sweep_one(
             + flags,
             check=False,
         )
+    except Fail, OSError, ValueError:
+        if kept:
+            disable_auto(e, notes)
+        raise
+    said = tuple((rc.stdout + rc.stderr).strip().splitlines())
+    # run-check reports guarded paths even when the root signed off. A carried
+    # review or a sign-off cannot substitute for a verdict on these exact bytes.
+    if raw_verdict is None and any(part.startswith("guarded-path:") for part in said):
+        if kept:
+            disable_auto(e, notes)
+        need(f"guarded path requires an exact-head review verdict on {head}")
+        line["action"] = "held for guarded-path review"
+        return line
+    # Pre-set drain/stored sign-off covers guarded paths only (with an exact-head verdict);
+    # test deletion/skip, snapshot/baseline and allowlist hits require an explicit fresh --signed-off.
+    if not allow_findings and (
+        blocked_hits := [part for part in said if part.startswith(NON_GUARDED_REFUSALS)]
+    ):
+        if kept:
+            disable_auto(e, notes)
+        need(
+            "pre-set signed_off cannot waive non-guarded refusal(s): "
+            + "; ".join(blocked_hits)
+            + "; inspect and use explicit --signed-off"
+        )
+        line["action"] = "held for explicit sign-off"
+        return line
+    try:
         early = (
             not recovery
             and rc.returncode == 4
-            and bool(pending)
+            and bool(gate_obs.checks_pending)
             and can_arm_early(e, head, signed, v)
         )
         landable = rc.returncode == 0 or early
@@ -3380,15 +3723,6 @@ def sweep_one(
         if kept:
             disable_auto(e, notes)
         raise
-    said = tuple((rc.stdout + rc.stderr).strip().splitlines())
-    # run-check reports guarded paths even when the root signed off. A carried
-    # review or a sign-off cannot substitute for a verdict on these exact bytes.
-    if raw_verdict is None and any(part.startswith("guarded-path:") for part in said):
-        if kept:
-            disable_auto(e, notes)
-        need(f"guarded path requires an exact-head review verdict on {head}")
-        line["action"] = "held for guarded-path review"
-        return line
     land = evaluate_land_result(
         dc_replace(
             gate_obs,
@@ -3409,6 +3743,7 @@ def sweep_one(
     if land.should_arm_auto_merge:
         command = ["gh", "pr", "merge", str(e["pr"]), "-R", e["repo"]]
         pinned = ["--squash", "--match-head-commit", head]
+        lifecycle(e, run_dir, arm_requested_at=now().isoformat(), arm_ack_at=None)
         result = run([*command, "--auto", *pinned], check=False)
         if result.returncode:
             # Do not retry an ambiguous network failure as a direct merge.
@@ -3428,23 +3763,23 @@ def sweep_one(
             ):
                 raise Fail("direct merge requires the same clean main-bound head", "not-ready")
             run([*command, *pinned])
-            if run_dir:
-                ledger(
-                    run_dir,
-                    "armed",
-                    repo=e["repo"],
-                    pr=e["pr"],
-                    lane=e["lane"],
-                    head=head,
-                    action="direct",
-                )
+        lifecycle(e, run_dir, arm_ack_at=now().isoformat())
+        if run_dir:
+            ledger(
+                run_dir,
+                "armed",
+                repo=e["repo"],
+                pr=e["pr"],
+                lane=e["lane"],
+                **life,
+                **({"action": "direct"} if result.returncode else {}),
+            )
+        if result.returncode:
             notes.append(f"merged directly at {head}")
             line["action"] = "direct merge requested"
             return line
         e["auto_merge"] = AutoMergeRecord(head=head, at=iso(now())).to_dict()
         e["auto_merge_live"] = True
-        if run_dir:
-            ledger(run_dir, "armed", repo=e["repo"], pr=e["pr"], lane=e["lane"], head=head)
     line["action"] = land.action_text
     return line
 
@@ -3512,6 +3847,7 @@ def delivery_outcomes(st, lines):
 
 
 def refresh(a, st, mutate):
+    _branch_rules.clear()
     signed = dict(s.split("=", 1) for s in getattr(a, "signed_off", None) or [])
     local = dict(s.split("=", 1) for s in getattr(a, "local_checked", None) or [])
     lines, needs = [], []
@@ -3634,16 +3970,20 @@ def cmd_arm(a, st):
     e = st.lane(a.lane)
     if e["status"] != "open":
         raise Fail(f"#{e['pr']} is {e['status']}, not open", "not-ready")
-    held = e.pop("hold", None)
+    held = HoldRecord.from_dict(e.pop("hold", None))
+    if held:
+        lifecycle(e, a.run, hold_reason=held.reason, manual_released_at=iso(now()))
+    stored_signed = stored_signoff(e, e["head"])
     needs = []
     line = sweep_one(
         e,
-        a.signed_off,
+        a.signed_off or stored_signed,
         lambda what: needs.append({"lane": a.lane, "pr": e["pr"], "what": what}),
         run_dir=os.path.dirname(st.path),
         st=st,
+        waive_findings=bool(a.signed_off),
     )
-    line["notes"].insert(0, "hold cleared" if held else "no hold was recorded")
+    line["notes"].insert(0, "hold cleared" if held is not None else "no hold was recorded")
     return line, needs
 
 
@@ -3898,6 +4238,15 @@ def cmd_repair_single(a, st):
         pushed = True
         notes.append(f"pushed {local_head[:10]} to {e['branch']}")
         v = view(e)
+        # GitHub can report the pre-push head for a while after accepting a push. Wait out
+        # only that; any other head, or a PR no longer open, is refused at once.
+        lag_until = monotonic() + HEAD_LAG_S
+        while v["state"] == "OPEN" and v["headRefOid"] == live_head:
+            left = lag_until - monotonic()
+            if left <= 0:
+                break
+            pause(min(left, HEAD_LAG_POLL_S))
+            v = view(e)
         if v["state"] != "OPEN":
             raise Fail(f"#{e['pr']} is {v['state']}, not open", "not-ready")
         if v["headRefOid"] != local_head:
@@ -3925,6 +4274,7 @@ def cmd_repair_single(a, st):
                 old=e["head"],
                 new=updated.head,
             )
+        e.pop("signed_off", None)
         e.update(
             head=updated.head,
             repairs=e["repairs"] if a.verb == "sync-pr" else updated.repairs,
@@ -3963,6 +4313,7 @@ def cmd_repair(a, st):
     e.pop("repair_pending", None)
     e["reviewers"] = list(updated.reviewers)
     if not retry:
+        e.pop("signed_off", None)
         e.update(head=updated.head, repairs=updated.repairs)
     notes.extend(transition_notes)
     st.save()
@@ -4018,6 +4369,8 @@ WAIT_GRACE_S = 5 * 60
 WAIT_INTERVAL_S = 120
 WAIT_TIMED_OUT = 124
 WAIT_CAP_S = 60 * 60
+HEAD_LAG_S = 60  # repair: how long GitHub may still show the pre-push head
+HEAD_LAG_POLL_S = 5
 monotonic = time.monotonic  # tests replace both, so no test really waits
 
 
@@ -4075,17 +4428,18 @@ def run_check():
     return _rc
 
 
-def gate_rows_of(e):
+def gate_rows_of(e, head, checks):
     """The rows of the checks that gate landing: the ruleset's required checks plus LOOP.md ci-required
     (unreported ci-required checks count as pending); None when there are none or the gate is unreadable."""
     try:
         rc = run_check()
-        named = _named.get(e["lane"]) if read_deadline is not None else None
+        key = (e["lane"], head)
+        named = _named.get(key) if read_deadline is not None else None
         if named is None:  # LOOP.md is fetched once a wait, not every read
             named = rc.globs(rc.loop_keys(e["worktree"]).get("ci-required"))
             if read_deadline is not None:
-                _named[e["lane"]] = named
-        rows = rc.gate_rows(e["worktree"], e["pr"], named)
+                _named[key] = named
+        rows = rc.gate_rows(e["worktree"], e["pr"], named, all_rows=checks)
         seen = {c.get("name") for c in rows}
         rows = [
             *rows,
@@ -4144,7 +4498,8 @@ def snapshot(e):
         if v["state"] == GitHubPRState.MERGED:
             snap["merged_at"] = normalize_ts(v.get("mergedAt"))
         return snap
-    snap.update(check_snapshot(read_checks(e), gate_rows_of(e)))
+    checks = read_checks(e)
+    snap.update(check_snapshot(checks, gate_rows_of(e, v["headRefOid"], checks)))
     if e["reviewers"]:
         verdict, _, refused = codex_read(e, v["headRefOid"])
         snap.update(
@@ -4540,12 +4895,38 @@ def cmd_friction(a) -> dict[str, Any]:
 
 def drain_publish(run_dir, st, folder):
     """The root sets the checkout and review policy. A lane supplies only its return."""
-    plan = json.loads((folder / "publish.json").read_text())
-    wt = plan["worktree"]
-    if not os.path.isabs(wt) or set(plan) - {"worktree", "review"}:
+    try:
+        plan = json.loads((folder / "publish.json").read_text())
+    except ValueError as err:
+        raise Fail(f"invalid JSON in publish.json: {err}", "invalid-input") from err
+    if not isinstance(plan, dict) or set(plan) - {
+        "worktree",
+        "review",
+        "no_auto",
+        "signed_off",
+        "proof",
+    }:
         raise Fail(
-            "expected an absolute worktree and optional review in publish.json", "invalid-input"
+            "expected an absolute worktree and optional review, proof, no_auto and signed_off in publish.json",
+            "invalid-input",
         )
+    wt = plan.get("worktree")
+    if not isinstance(wt, str) or not os.path.isabs(wt):
+        raise Fail("expected an absolute worktree path in publish.json", "invalid-input")
+    review = plan.get("review", "Review: codex")
+    if not isinstance(review, str):
+        raise Fail("expected review to be a string in publish.json", "invalid-input")
+    no_auto = plan.get("no_auto", False)
+    if not isinstance(no_auto, bool):
+        raise Fail("expected no_auto to be a boolean in publish.json", "invalid-input")
+    signed_off = None
+    if "signed_off" in plan:
+        raw_signed = plan["signed_off"]
+        if not isinstance(raw_signed, str) or not raw_signed.strip():
+            raise Fail(
+                "expected signed_off to be a non-empty string in publish.json", "invalid-input"
+            )
+        signed_off = raw_signed.strip()
     path = folder / "return.json"
     if not path.exists():
         return None
@@ -4574,31 +4955,49 @@ def drain_publish(run_dir, st, folder):
             "invalid-input",
         )
     returned = iso(dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC))
-    args = cli().parse_args(
-        [
-            "publish",
-            "--run",
-            run_dir,
-            "--lane",
-            lane,
-            "--worktree",
-            wt,
-            "--body",
-            str(folder / "PR.md"),
-            "--returned-at",
-            returned,
-            "--review",
-            plan.get("review", "Review: codex"),
-        ]
-    )
+    argv = [
+        "publish",
+        "--run",
+        run_dir,
+        "--lane",
+        lane,
+        "--worktree",
+        wt,
+        "--body",
+        str(folder / "PR.md"),
+        "--returned-at",
+        returned,
+        "--review",
+        review,
+    ]
+    if "proof" in plan:
+        proof = plan["proof"]
+        if (
+            not isinstance(proof, list)
+            or len(proof) != 4
+            or not all(isinstance(v, str) for v in proof)
+        ):
+            raise Fail("expected four strings for proof in publish.json", "invalid-input")
+        argv.extend(["--proof", *proof])
+    if no_auto:
+        argv.append("--no-auto")
+    args = cli().parse_args(argv)
     inputs = {
         name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
         for name in run_check().DRAIN_FILES
     }
     _, needs = cmd_open(args, st, return_head=commits.pop())
+    entry = st.lane(lane)
+    had_signed = "signed_off" in entry
+    if signed_off is not None:
+        entry["signed_off"] = {"reason": signed_off, "head": entry["head"]}
+    else:
+        entry.pop("signed_off", None)
     if not needs:
-        st.lane(lane)["drain_inputs"] = inputs
-        st.lane(lane).pop("drain_publishing", None)
+        entry["drain_inputs"] = inputs
+        entry.pop("drain_publishing", None)
+        st.save()
+    elif signed_off is not None or had_signed:
         st.save()
     return [need["what"] for need in needs]
 
@@ -4636,10 +5035,12 @@ def drain_lane(run_dir, st, folder, lane):
     e = st.data["prs"].get(lane)
     if st.data.get("owners", {}).get(lane, {}).get("owner") == "coordinator":
         return None
+    hold = HoldRecord.from_dict(e.get("hold")) if e else None
     if e and (
         (e["status"] != "open" and not e.get("cleanup_pending"))
         or not st.owns(e)
-        or any(e.get(k) for k in ("hold", "repair_pending", "adopted", "comparator"))
+        or any(e.get(k) for k in ("repair_pending", "adopted", "comparator"))
+        or (hold is not None and not e.get("drain_publishing"))
     ):
         return None
     if not e or e.get("drain_publishing"):
@@ -4649,8 +5050,20 @@ def drain_lane(run_dir, st, folder, lane):
         e = st.lane(lane)
         if needs:
             return {"lane": lane, "pr": e["pr"], "head": e["head"], "needs": needs}
+        hold = HoldRecord.from_dict(e.get("hold"))
+        if hold is not None:
+            return {
+                "lane": lane,
+                "pr": e["pr"],
+                "head": e["head"],
+                "action": f"held ({hold.reason or '--no-auto'})",
+                "held": True,
+            }
+    if HoldRecord.from_dict(e.get("hold")) is not None:
+        return None
     needs = []
-    line = sweep_one(e, None, needs.append, run_dir=run_dir, draining=True, st=st)
+    signed = stored_signoff(e, e["head"])
+    line = sweep_one(e, signed, needs.append, run_dir=run_dir, draining=True, st=st)
     st.save()
     if needs and needs[0].startswith("cannot verify default branch CI:"):
         raise Fail(needs[0])
@@ -4693,27 +5106,52 @@ def drain_inbox(a, folder):
     return wake
 
 
+def drain_outcomes(run_dir, observed):
+    if not observed:
+        return []
+    try:
+        st = State(run_dir, lock=False)
+    except Fail, OSError:
+        return []
+    lines = [
+        observed[lane]
+        for lane in sorted(observed)
+        if lane in st.data["prs"] and isinstance(st.data["prs"][lane].get("delivery"), dict)
+    ]
+    return delivery_outcomes(st, lines)
+
+
 def drain_loop(a, folder, interval, deadline):
     global read_deadline
     failures = 0
     merged = []
+    observed: dict[str, dict[str, Any]] = {}
     while monotonic() < deadline:
         lane = None
         try:
             read_deadline = min(deadline, monotonic() + 120)
             if mail := drain_inbox(a, folder):
-                return {"wake": "mail", "messages": mail, "merged": merged}, 0
+                return (
+                    {"wake": "mail", "messages": mail, "merged": merged},
+                    0,
+                    drain_outcomes(a.run, observed),
+                )
             st = State(a.run, lock=False)
             clock = build_clock(st)
             if clock["stalled"]:
-                return {
-                    "wake": "failure",
-                    "merged": merged,
-                    "needs": [stall_notice(clock)],
-                    "clock": clock,
-                }, 0
+                return (
+                    {
+                        "wake": "failure",
+                        "merged": merged,
+                        "needs": [stall_notice(clock)],
+                        "clock": clock,
+                    },
+                    0,
+                    drain_outcomes(a.run, observed),
+                )
             # A sync or repair since the last pass may have changed the named checks.
             _named.clear()
+            _branch_rules.clear()
             # Process new returns before revisiting open PRs. Completed manifests are inert.
             prs = st.data["prs"]
             queued = {p.parent.name for p in folder.glob("*/publish.json")} - prs.keys()
@@ -4727,21 +5165,31 @@ def drain_loop(a, folder, interval, deadline):
                     line = drain_lane(a.run, st, folder / lane, lane)
                 if line is None:
                     continue
+                if line.get("state") and line.get("head"):
+                    observed[lane] = line
                 if line.get("needs"):
-                    return {
-                        "wake": "review"
-                        if line.get("findings")
-                        or (line.get("reviews") or {}).get("codex") == "findings"
-                        else "failure",
-                        "merged": merged,
-                        **line,
-                    }, 0
+                    return (
+                        {
+                            "wake": "review"
+                            if line.get("findings")
+                            or (line.get("reviews") or {}).get("codex") == "findings"
+                            else "failure",
+                            "merged": merged,
+                            **line,
+                        },
+                        0,
+                        drain_outcomes(a.run, observed),
+                    )
                 if line.get("state") == "MERGED":
                     merged.append(line)
-                else:
+                elif not line.get("held"):
                     waiting = True
             if not waiting:
-                return {"wake": "empty", "merged": merged}, 0
+                return (
+                    {"wake": "empty", "merged": merged},
+                    0,
+                    drain_outcomes(a.run, observed),
+                )
             failures = 0
             delay = min(interval, clock["stall_remaining_s"])
         except Exception as err:  # noqa: BLE001
@@ -4753,19 +5201,27 @@ def drain_loop(a, folder, interval, deadline):
                 and err.code not in ("tool-error", "lock-held", "lane-conflict")
             ):
                 e = State(a.run, lock=False).data["prs"].get(lane, {}) if lane else {}
-                return {
-                    "wake": "failure",
-                    "merged": merged,
-                    "lane": lane,
-                    "head": e.get("head"),
-                    "pr": e.get("pr"),
-                    "needs": [issue],
-                }, 0
+                return (
+                    {
+                        "wake": "failure",
+                        "merged": merged,
+                        "lane": lane,
+                        "head": e.get("head"),
+                        "pr": e.get("pr"),
+                        "needs": [issue],
+                    },
+                    0,
+                    drain_outcomes(a.run, observed),
+                )
             delay = min(60, 2**failures)
         finally:
             read_deadline = None
         pause(min(delay, max(0, deadline - monotonic())))
-    return {"wake": "deadline", "merged": merged}, WAIT_TIMED_OUT
+    return (
+        {"wake": "deadline", "merged": merged},
+        WAIT_TIMED_OUT,
+        drain_outcomes(a.run, observed),
+    )
 
 
 def cmd_drain(a):
@@ -4994,6 +5450,7 @@ def cli():
     )
     o.add_argument("--body", required=True, help="PR.md: the title on line one, then the body")
     o.add_argument("--review", required=True, help='the "Review: ..." line for the body')
+    proof_args(o)
     o.add_argument("--reviewer", action="append", choices=["codex"])
     o.add_argument("--base")
     o.add_argument(
@@ -5036,6 +5493,7 @@ def cli():
             default="Review: codex",
             help="Review: codex (default) or Review: none, <reason>",
         )
+        proof_args(pub)
         pub.add_argument("--no-auto", action="store_true", help="hold for an explicit arm")
         pub.set_defaults(base="main", pr=None, reviewer=None, draft=False, origin=[])
         if name == "compose":
@@ -5127,6 +5585,16 @@ def cli():
         "in dispatch. No work after CLOSEOUT.md or at capacity.",
     )
     n.add_argument("--repo", required=True, metavar="OWNER/REPO", help="issue tracker")
+    n.add_argument(
+        "--also-repo",
+        action="append",
+        default=[],
+        metavar="OWNER/REPO",
+        help="additional discovery tracker (repeatable)",
+    )
+    n.add_argument(
+        "--refresh", action="store_true", help="discard the 30 second discovery snapshot"
+    )
     n.add_argument("--ceiling", type=int, required=True)
     n.add_argument(
         "--building",
@@ -5188,7 +5656,8 @@ def cli():
         "--lane L1 --worktree ../lane",
         "Single-step idempotent repair: disarms auto-merge if live, pushes the lane branch from --worktree "
         "(unless --no-push), records the new head and repair round, optionally replies to and resolves threads "
-        "matching --answers, and asks Codex once when review is required.",
+        "matching --answers, and asks Codex once when review is required. After a push it re-reads the PR "
+        "for up to 60s while GitHub still shows the old head.",
     )
     rp.add_argument("--lane", required=True)
     rp.add_argument(
@@ -5243,8 +5712,8 @@ def cli():
         "publish lane returns and land owned PRs in one background task",
         "--timeout 4h",
         "Queue scratch/drain/<lane>/publish.json with absolute worktree and optional review, "
-        "and PR.md with title and body. Have the lane write its v3 return.json atomically. "
-        "Drain watches these and open root PRs. It emits one JSON wake and exits on failure, "
+        "no_auto and signed_off, and PR.md with title and body. Have the lane write its v3 return.json atomically. "
+        "Drain watches these and open root PRs. It emits one JSON wake with outcomes and exits on failure, "
         "review findings, a hold or question, empty queue, or deadline (124).",
     )
     drain.add_argument("--timeout", default="4h", help="whole task deadline (default 4h)")
@@ -5342,12 +5811,12 @@ def main(argv=None):
                     print(f"warning: {warning}", file=sys.stderr)
             return 0
         if a.verb == "drain":
-            result, code = cmd_drain(a)
+            result, code, outcomes = cmd_drain(a)
             needs = [
                 {"lane": result.get("lane"), "pr": result.get("pr"), "what": n}
                 for n in result.get("needs", [])
             ]
-            show(a.verb, result, needs, True)
+            show(a.verb, result, needs, True, outcomes=outcomes)
             return code
         if a.verb == "wait":
             result, code, clock = cmd_wait(a)
