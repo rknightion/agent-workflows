@@ -32,9 +32,9 @@ Appendix to `run.md`.
   Keep each `bash` call under ten minutes. These limits do not extend the root wait.
   End the turn without a status line once a timer (`wake_at`), watcher or running lane can wake it.
   Process returns first. An idle stop gets one nudge. Reserve `PAUSED: <reason>` for a deliberate pause.
-- **Handover.** Near 250k tokens refresh the rolling handover, settle outstanding child returns and
-  preserve their trees. Start a fresh `loop-pi` session with the same run path and read the handover
-  and ledgers before dispatch. Keep the old session for its child resumes and final cleanup.
+- **Compaction.** pi compacts in place (Astra near 245k tokens, Sol and Terra near 450k). Stay in this session,
+  never hand over for size. Lanes, watches and typed messages survive; exact ids, SHAs and reasons may not.
+  Keep `RESUME.md` current. Afterwards reread it, `AUTHORITY.md` and the ledgers.
 - **Freedom.** Act on the goal's intent and `AUTHORITY.md`. Approval covers ordinary steps, including replacing a guard
   that only blocks the approved outcome with an equal or stronger one. Never weaken a test of real behaviour. Settle
   reversible choices, record them, carry on. Phases order dispatch only.
