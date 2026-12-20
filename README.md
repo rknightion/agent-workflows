@@ -1,98 +1,45 @@
-# agent-workflows
+# agent-workflows - Claude Code plugin for autonomous multi-agent loops
 
-One session, the root, owns a run. It does small tasks itself, hands the rest to lanes in separate
-git worktrees, reads every diff, lands pull requests and writes a closeout. The owner can request
-a run in any session that meets the requirements in `protocol/loop/run.md`. This marketplace
-packages the skills, agents and hooks for Claude Code.
+[![CI](https://github.com/rknightion/agent-workflows/actions/workflows/ci.yml/badge.svg)](https://github.com/rknightion/agent-workflows/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-rob--knight.com%2Floop-003f40)](https://rob-knight.com/loop/)
+[![Protocol](https://img.shields.io/badge/protocol-Loop%20v5.5-003f40)](https://rob-knight.com/loop/protocol/)
+[![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 
-The write-up is at https://rob-knight.com/loop/ and the rendered protocol is at
-https://rob-knight.com/loop/protocol/.
+`agent-workflows` is a Claude Code plugin marketplace for long-running, autonomous coding loops
+built on the Loop v5.5 protocol. One session, the root, owns a run: it does small tasks itself,
+dispatches the rest to pinned subagent lanes in isolated git worktrees, reads every diff, lands
+pull requests through automated review and CI checks, and writes a closeout.
 
-## What the plugin contains
+The owner can request a run in any session that meets the requirements in
+[`protocol/loop/run.md`](plugins/agent-workflows/protocol/loop/run.md). This marketplace packages
+the skills, pinned lane agents, unattended hooks, PR landing tools and GitHub Issues tracker shim
+for Claude Code.
 
-Everything lives in `plugins/agent-workflows/`.
+Read the full write-up at [rob-knight.com/loop](https://rob-knight.com/loop/) and the rendered
+protocol at [rob-knight.com/loop/protocol](https://rob-knight.com/loop/protocol/).
 
-- `skills/loop/`: the `loop` skill (`/agent-workflows:loop <what you want>`). It starts a run in the
-  session you invoke it in: the root reads `protocol/loop/run.md` and its Claude appendix and begins.
-- `skills/coordinate/`: the `coordinate` skill (`/agent-workflows:coordinate [run folder]`), which you
-  type yourself in a second session to make it the optional coordinator of a run that is going. It reads
-  `protocol/loop/run-coordinator.md` and attaches with `run-coordinator`. The coordinator can set
-  a lane ceiling. There is no minimum. The launch rules cover routine decisions.
-- `agents/`: the four lane roles, each with its model and effort pinned. A brief gives the goal, the
-  check that proves it, what is in and out of scope, and what to send back; the lane decides what the
-  goal implies and returns a fenced `lane-return` v3 block followed by prose:
+## How a run works
 
-  | Agent | Model / effort | Use |
-  |---|---|---|
-  | `agent-workflows:worker` | Sonnet 5.5 / high | build and commit locally, including composing or batching small disjoint changes |
-  | `agent-workflows:senior` | Opus 5.5 / medium | a shared interface, an unknown cause, a security or privacy call, a task where a wrong answer could pass, or an escalation retry |
-  | `agent-workflows:reviewer` | Sonnet 5.5 / high | read-only review, PASS or FAIL with findings |
-  | `agent-workflows:scout` | Sonnet 5.5 / medium | read-only mapping, sweeps and log reduction |
+```mermaid
+flowchart LR
+    Issues["Goal or GitHub issues (ready)"] --> Root["Root session (/agent-workflows:loop)"]
+    Coord["Optional coordinator (/agent-workflows:coordinate)"] <-->|"run-coordinator + Orca mail"| Root
+    Hooks["Unattended hooks (run_gate.py, lane_return.py)"] -.->|"gate stops & record returns"| Root
+    Root --> Lanes
+    subgraph Lanes["Isolated git worktree subagents"]
+        Worker["worker (Sonnet 5.5 / high)"]
+        Senior["senior (Opus 5.5 / medium)"]
+        Reviewer["reviewer (Sonnet 5.5 / high)"]
+        Scout["scout (Sonnet 5.5 / medium)"]
+    end
+    Lanes -->|"lane-return v3 + local commits"| Root
+    Root -->|"run-check + run-drive"| PRs["GitHub PRs, reviews, CI & auto-merge"]
+    PRs --> Closeout["CLOSEOUT.md & worktree reap"]
+```
 
-- `hooks/hooks.json` and `scripts/`: the run gate and the lane record. A run keeps its files in
-  `codex/run-<YYYYMMDD>-<n>/`; the root writes an `UNATTENDED` file there when you leave and removes it
-  when you are back. While it is there and the run has no `CLOSEOUT.md`, `scripts/run_gate.py` refuses
-  the root's question prompt (the root parks the question in `PARKED.md` and carries on) and sends
-  the root back to work when it ends a turn, at most three times in a row, unless its reply ends with
-  a `WAITING:` line. Both act only on the main thread of a session whose transcript names that run
-  folder, never on a subagent, a session listed under `sessions`
-  in the run's `coordinator.json`, or any session of a run whose `AUTHORITY.md` names `Root: pi`,
-  `Root: agy`, `Root: Codex` or `Root: other (<harness>)`. Both allow the call or stop on any fault of their own.
-  `scripts/lane_return.py` (SubagentStop, the four roles only) records the status from a fenced `lane-return` v3 block
-  or a legacy `Status:` line, plus the branch and commit from prose. It never sends a lane back over the shape of its return.
-- `scripts/tmux_title_state.sh`: hooks that put the session's state (working, waiting, done,
-  failed) in a tmux pane option, `@cc_state`, for a tmux title to show. Outside tmux they do
-  nothing.
-- `bin/`: the programs the protocol tells the root and the lanes to run. While the plugin is enabled,
-  Claude Code puts this directory on the Bash tool's PATH, so the skill, the root and the lanes run
-  them by name.
-  - `run-check`: the run brief's checks. `land` says whether a pull request may land now and refuses
-    guarded diffs until the root signs them off, `reap` removes the run's merged worktrees and `close`
-    says whether the run can close. It never merges or pushes.
-  - `run-drive` handles landing. `open` pushes a lane's branch,
-    opens its pull request and asks the named reviewers; `sweep` goes over every open pull request
-    of the run and enables auto-merge on an exact head only when its reviews, threads, checks and
-    `run-check land` are all clear; `answer` and `repair-pushed` handle review threads and repairs.
-    `drain` watches the queue and can read the root's Orca inbox. Holds and questions wake the root
-    with the full body. Other mail goes to `scratch/drain/info.jsonl` for the next pass.
-    Lanes leave the inbox alone.
-  - `run-coordinator`: the coordinator's record in the run folder: its lease, the two sessions' Orca
-    Runs for mail, lane handover between root and coordinator, the lane ceiling and the status
-    snapshot the root publishes. It loads `run-drive` from beside it.
-  - `run-status`: a read-only JSON summary of a checkout's newest run, `run-status --json <checkout>`:
-    its run files, what needs you, what is parked, the landing queue and the coordinator's record. When
-    the checkout's origin is on GitHub it also asks `gh` for the last merge and, for a run with a
-    coordinator, the default branch's checks. It never writes. Its launcher looks only for Homebrew's
-    Python 3.15 (`/opt/homebrew/bin` or `/home/linuxbrew/.linuxbrew/bin`), never on PATH or through uv;
-    elsewhere run it as `python3.15 <plugin root>/bin/run-status`.
-  - `wait-until`: a bounded wait. It runs a test command until it exits 0 or a timeout passes, and
-    exits 124 on the timeout, so a root or lane never waits without a deadline.
-- `tools/tracker/`: `tracker`, a thin shim over `gh` for GitHub issues and labels: `queue` lists the
-  open issues labelled `ready`, and `create`, `claim`, `status`, `handoff`, `tick` and `close` write
-  them as your `gh` login. `close` posts an evidence comment, then closes the issue. A
-  `just tracker <command>` recipe of your own can run it: see
-  `protocol/README.md` and `tools/tracker/README.md`.
-- `protocol/`: the run brief (`loop/run.md`), reference (`loop/run-reference.md`), Claude Code and pi appendices and the optional
-  coordinator brief (`loop/run-coordinator.md`). See `protocol/README.md`.
+## Quick start
 
-## Requirements
-
-- Claude Code with plugin support (tested with 2.1.303). The skill relies on Claude Code
-  substituting `${CLAUDE_PLUGIN_ROOT}` in skill text, and the protocol relies on the plugin `bin/`
-  directory being on the Bash tool's PATH.
-- git, and Python 3.15 or later for the hooks, the tools and the programs in `bin/`: `brew install python@3.15`,
-  or `uv python install 3.15` if you use uv. The hooks start through `scripts/py3`, which finds it on PATH, in
-  Homebrew or through uv. Without it each Python hook does nothing and shows a non-blocking hook error, so
-  your sessions keep working but the unattended run gate is off.
-- The GitHub CLI `gh`, signed in to the repository's host: `run-check` and `run-drive` read pull
-  requests, checks and reviews through it, and the root opens issues and pull requests with it.
-- Something to do: what you name when you start a run, or open GitHub issues labelled `ready`.
-- Recommended: `just`, because the protocol's gate examples are `just` recipes (any gate command
-  works).
-- For the tracker tool, only if you use it: `gh` signed in.
-- For mail between the root and an optional coordinator, install the Orca CLI (`orca`).
-
-## Install
+### 1. Install the plugin
 
 Inside Claude Code:
 
@@ -111,7 +58,7 @@ claude plugin install agent-workflows@rob-knight
 Start a new session (or run `/reload-plugins`). `claude plugin details agent-workflows` should list
 two skills, four agents and the hooks.
 
-## Prepare a repository
+### 2. Prepare a repository
 
 1. Ignore the run directory: run files live in `codex/` and never get committed.
 
@@ -136,7 +83,7 @@ two skills, four agents and the hooks.
    your workstation) and `guarded-paths` lists the paths `run-check land` refuses until the root signs
    the diff off after a fresh-context review.
 
-## Start a run
+### 3. Start a run
 
 1. From the repository, start `claude --model claude-opus-5-5 --effort medium`. Run
    `/agent-workflows:loop <what you want>`. The root starts read-only audits before asking for
@@ -146,6 +93,81 @@ two skills, four agents and the hooks.
    questions instead of asking. Tell it when you are back.
 3. The run stops when the goal is met, the queue is empty or three hours pass without a merge.
    Remove the run's worktrees and write `CLOSEOUT.md` in the run folder.
+
+## What the plugin contains
+
+Everything lives in [`plugins/agent-workflows/`](plugins/agent-workflows/).
+
+### Skills
+
+- `skills/loop/`: the `loop` skill (`/agent-workflows:loop <what you want>`). It starts a run in the
+  session you invoke it in: the root reads `protocol/loop/run.md` and its Claude appendix and begins.
+- `skills/coordinate/`: the `coordinate` skill (`/agent-workflows:coordinate [run folder]`), which you
+  type yourself in a second session to make it the optional coordinator of a run that is going. It reads
+  `protocol/loop/run-coordinator.md` and attaches with `run-coordinator`. The coordinator can set
+  a lane ceiling. There is no minimum. The launch rules cover routine decisions.
+
+### Pinned lane agents
+
+`agents/` ships four lane roles, each with its model and effort pinned. A brief gives the goal, the
+check that proves it, what is in and out of scope, and what to send back; the lane decides what the
+goal implies and returns a fenced `lane-return` v3 block followed by prose:
+
+| Agent | Model / effort | Use |
+|---|---|---|
+| `agent-workflows:worker` | Sonnet 5.5 / high | build and commit locally, including composing or batching small disjoint changes |
+| `agent-workflows:senior` | Opus 5.5 / medium | a shared interface, an unknown cause, a security or privacy call, a task where a wrong answer could pass, or an escalation retry |
+| `agent-workflows:reviewer` | Sonnet 5.5 / high | read-only review, PASS or FAIL with findings |
+| `agent-workflows:scout` | Sonnet 5.5 / medium | read-only mapping, sweeps and log reduction |
+
+### Hooks and scripts
+
+- `hooks/hooks.json` and `scripts/`: the run gate and the lane record. A run keeps its files in
+  `codex/run-<YYYYMMDD>-<n>/`; the root writes an `UNATTENDED` file there when you leave and removes it
+  when you are back. While it is there and the run has no `CLOSEOUT.md`, `scripts/run_gate.py` refuses
+  the root's question prompt (the root parks the question in `PARKED.md` and carries on) and sends
+  the root back to work when it ends a turn, at most three times in a row, unless its reply ends with
+  a `WAITING:` line. Both act only on the main thread of a session whose transcript names that run
+  folder, never on a subagent, a session listed under `sessions`
+  in the run's `coordinator.json`, or any session of a run whose `AUTHORITY.md` names `Root: pi`,
+  `Root: agy`, `Root: Codex` or `Root: other (<harness>)`. Both allow the call or stop on any fault of their own.
+  `scripts/lane_return.py` (SubagentStop, the four roles only) records the status from a fenced `lane-return` v3 block
+  or a legacy `Status:` line, plus the branch and commit from prose. It never sends a lane back over the shape of its return.
+- `scripts/tmux_title_state.sh`: hooks that put the session's state (working, waiting, done,
+  failed) in a tmux pane option, `@cc_state`, for a tmux title to show. Outside tmux they do
+  nothing.
+
+### Run tools, tracker and protocol
+
+While the plugin is enabled, Claude Code puts `plugins/agent-workflows/bin/` on the Bash tool's
+PATH, so the skill, the root and the lanes run these programs by name:
+
+| Component | Purpose |
+|---|---|
+| `bin/run-check` | Enforces run brief checks: `land` verifies whether a pull request may land now and refuses guarded diffs until root sign-off; `reap` removes merged worktrees; `close` checks whether the run can close. Never merges or pushes. |
+| `bin/run-drive` | Handles landing: `open` pushes a lane branch, opens its PR and asks named reviewers; `sweep` enables auto-merge on an exact head once reviews, threads, checks and `run-check land` are clear; `answer` and `repair-pushed` handle review threads and repairs; `drain` watches the queue and reads the root's Orca inbox (holds and questions wake the root; other mail goes to `scratch/drain/info.jsonl`; lanes leave the inbox alone). |
+| `bin/run-coordinator` | Manages the coordinator's record in the run folder: lease, Orca Runs for mail, lane handover between root and coordinator, lane ceiling and published status snapshot. Loads `run-drive` from beside it. |
+| `bin/run-status` | Read-only JSON summary of a checkout's newest run (`run-status --json <checkout>`): run files, what needs you, parked items, landing queue, coordinator record, and (on GitHub origins) last merge and default-branch checks. Never writes. Launcher uses Homebrew Python 3.15 (`/opt/homebrew/bin` or `/home/linuxbrew/.linuxbrew/bin`), or invoke `python3.15 <plugin root>/bin/run-status`. |
+| `bin/wait-until` | Bounded wait: runs a test command until exit 0 or timeout (exits 124 on timeout), so a root or lane never waits without a deadline. |
+| `tools/tracker/` | Thin `gh` shim (`tracker`) for GitHub issues and labels: `queue` lists open `ready` issues; `create`, `claim`, `status`, `handoff`, `tick` and `close` (posts evidence comment before closing) write as your `gh` login. See [`protocol/README.md`](plugins/agent-workflows/protocol/README.md) and [`tools/tracker/README.md`](plugins/agent-workflows/tools/tracker/README.md). |
+| `protocol/` | The Loop v5.5 run brief (`loop/run.md`), reference (`loop/run-reference.md`), Claude Code, Codex and pi appendices, and the optional coordinator brief (`loop/run-coordinator.md`). See [`protocol/README.md`](plugins/agent-workflows/protocol/README.md). |
+
+## Requirements
+
+- Claude Code with plugin support (tested with 2.1.303). The skill relies on Claude Code
+  substituting `${CLAUDE_PLUGIN_ROOT}` in skill text, and the protocol relies on the plugin `bin/`
+  directory being on the Bash tool's PATH.
+- git, and Python 3.15 or later for the hooks, the tools and the programs in `bin/`: `brew install python@3.15`,
+  or `uv python install 3.15` if you use uv. The hooks start through `scripts/py3`, which finds it on PATH, in
+  Homebrew or through uv. Without it each Python hook does nothing and shows a non-blocking hook error, so
+  your sessions keep working but the unattended run gate is off.
+- The GitHub CLI `gh`, signed in to the repository's host: `run-check` and `run-drive` read pull
+  requests, checks and reviews through it, and the root opens issues and pull requests with it.
+- Something to do: what you name when you start a run, or open GitHub issues labelled `ready`.
+- Recommended: `just`, because the protocol's gate examples are `just` recipes (any gate command
+  works).
+- For the tracker tool, only if you use it: `gh` signed in.
+- For mail between the root and an optional coordinator, install the Orca CLI (`orca`).
 
 ## What the hooks write outside the repository
 
@@ -183,4 +205,4 @@ being merged.
 
 ## Licence
 
-Apache-2.0. See `LICENSE`.
+Apache-2.0. See [`LICENSE`](LICENSE).
