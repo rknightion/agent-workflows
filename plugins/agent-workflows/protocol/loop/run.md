@@ -31,6 +31,10 @@ For a new run, create `codex/run-<YYYYMMDD>-<n>/AUTHORITY.md` with first lines `
 `protocol: v5.5`, `Root: <harness>`, exact answers and limits. Keep standing rules only. Mark a default as such.
 Record seams, checks and runnable depth in `PLAN.md`. Use the [run files and claims](run-reference.md#start).
 
+Aim for enough independent `ready` issues to fill the cap with a spare wave in scope. Count issues
+sharing a migration sequence or generated output as one runnable lane until the dependency clears.
+Start with what is ready and prepare the next wave while builders work.
+
 Before wave 1 confirm latest main is green. Pause Renovate automerge or land its changes through the run
 while it owns the queue. Over `ci-budget:`? Prioritise a proven speed-up. Two failures of a required job
 on unchanged inputs call for runner triage.
@@ -43,13 +47,15 @@ on unchanged inputs call for runner triage.
   Use the launch cap unless `run-coordinator ceiling` sets one. See [refill](run-reference.md#refill).
 - One lane owns a feature through PR and repairs. One design pass and one review, then build or park.
   Root creates the worktree and branch `run-<YYYYMMDD>-<n>/<lane>` from fresh `origin/main` before spawning.
+  Keep that branch and worktree through repairs until merge.
   Write [briefs](run-reference.md#lanes) to files and pass only paths.
   For pi, prepare a run-local `LANE.md` before dispatch. Each brief gives its `Rules:` path.
 - Lanes run format, diff check, privacy sweep, cheap lint and generators for touched packages. No test suites.
   Resume the finished lane for CI, review or rebase repairs. Never message a running lane. After one failed
   repair the root diagnoses and re-plans before retrying.
 - Root alone pushes, merges and writes issues. No lane credentials or live changes. Move authorised deploys and
-  device or browser proof to a second seat when available, otherwise a background script. Keep landing.
+  device or browser proof to a second seat when available, otherwise a background script.
+  Track rollout pins and deploy receipts separately from feature proof. Only dependent work waits.
 - Budget every command's output. Batch 4-10 commands per call. Use one compact status call, no per-PR polls
   or status-only turns. One background waiter per decisive check wakes the root on change. Default to one
   `run-drive drain` per run. See [waits and fallback](run-reference.md#waits).
@@ -59,9 +65,9 @@ on unchanged inputs call for runner triage.
 Use `<plugin root>/bin/run-check` and `run-check land`. `<plugin root>/bin/run-drive` prints JSON.
 See `run-drive --help`, `run-check --help` and [landing details](run-reference.md#land).
 
-1. Root integrates. Compose lane commits into one PR per issue. Run generators, fix mechanical test,
-   format, lint or generated-file failures of about ten lines or fewer and format your edits.
-   Log old and new SHAs and why. Send behaviour changes back to the lane.
+1. Root integrates. Compose lane commits into one PR per issue. Regenerate only outputs affected by
+   integration. Fix mechanical test, format, lint or generated-file failures of about ten lines or fewer
+   and format your edits. Log old and new SHAs and why. Send behaviour changes back to the lane.
 2. For bug fixes, regressions and protected changes, get a test-only comparator commit, fix commit,
    hosted selector and expected base failure from the lane. Dispatch [red and green](run-reference.md#proof)
    together on pushed refs. Use a draft never-merge PR only for PR-only checks. New features need no red

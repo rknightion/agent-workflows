@@ -1,7 +1,7 @@
 #!/usr/bin/env python3.15
 """Observe lane returns without blocking them.
 
-PreToolUse on SubagentHandback sees the actual report in auto mode. For workers and seniors,
+For workers and seniors, both SubagentStop (`last_assistant_message`) and PreToolUse on SubagentHandback
 count missing v3 statuses and missing check evidence in handback-gaps.jsonl. Keep the report private.
 
 SubagentStop reads the status from a leading fenced lane-return v3 block, or from a legacy `Status:` line. Branch and
@@ -13,12 +13,14 @@ the four agent-workflows roles; any fault, malformed input included, lets the st
 """
 
 import datetime
+import hashlib
 import json
 import os
 import re
 import sys
 
 ROLES = {"agent-workflows:" + role for role in ("worker", "senior", "reviewer", "scout")}
+WRITER_ROLES = ("agent-workflows:worker", "agent-workflows:senior")
 STATE_DIR_ENV = "AGENT_LOOPS_STATE_DIR"
 SCAN_CHARS = 65536
 RETURN_OPEN = re.compile(r"\A\s*```lane-return[ \t]*\r?\n")
@@ -93,16 +95,29 @@ def state_directory():
     return os.environ.get(STATE_DIR_ENV) or os.path.expanduser("~/.local/state/agent-loops")
 
 
-def observe_handback(payload):
+def claim_gap(directory, payload):
+    """Atomically claim one gap across both hooks, without reading the log or waiting on a lock."""
+    agent = payload.get("agent_id")
+    if not isinstance(agent, str) or not agent.strip():
+        return True
+    # Older payloads have no turn id. Use the agent run as the unit in that case.
+    key = [payload.get(field) for field in ("session_id", "agent_type", "agent_id", "turn_id")]
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    markers = os.path.join(directory, "handback-seen")
+    os.makedirs(markers, exist_ok=True)
+    try:
+        with open(os.path.join(markers, digest), "x", encoding="utf-8"):
+            return True
+    except FileExistsError:
+        return False
+
+
+def observe_gap(payload, message):
+    """Observe writer gaps without persisting report text or touching disk on valid handbacks."""
     role = payload.get("agent_type")
-    if payload.get("tool_name") != "SubagentHandback":
+    if role not in WRITER_ROLES or not isinstance(message, str):
         return
-    if role not in ("agent-workflows:worker", "agent-workflows:senior"):
-        return
-    inputs = payload.get("tool_input")
-    if not isinstance(inputs, dict) or not isinstance(inputs.get("message"), str):
-        return
-    block, _ = parse_return(inputs["message"])
+    block, _ = parse_return(message)
     block = block or {}
     status = block.get("status")
     if status not in V3_STATUSES:
@@ -110,9 +125,21 @@ def observe_handback(payload):
         status = None
     elif status in ("complete", "candidate"):
         check = block.get("check")
-        if isinstance(check, str) and check.strip() and type(block.get("exit")) is int:
+        # v3 uses null for an unrun check. Candidates still owe hosted proof.
+        if (
+            status == "candidate"
+            and isinstance(check, str)
+            and "exit" in block
+            and block["exit"] is None
+        ):
             return
-        reason = "missing_check"
+        result = block.get("exit")
+        if isinstance(check, str) and check.strip() and type(result) is int:
+            if result == 0 or status == "candidate":
+                return
+            reason = "failed_check"
+        else:
+            reason = "missing_check"
     else:
         return
     entry = {
@@ -123,8 +150,19 @@ def observe_handback(payload):
     }
     directory = state_directory()
     os.makedirs(directory, exist_ok=True)
+    if not claim_gap(directory, payload):
+        return
     with open(os.path.join(directory, "handback-gaps.jsonl"), "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry) + "\n")
+
+
+def observe_handback(payload):
+    if payload.get("tool_name") != "SubagentHandback":
+        return
+    inputs = payload.get("tool_input")
+    if not isinstance(inputs, dict):
+        return
+    observe_gap(payload, inputs.get("message"))
 
 
 def record(payload):
@@ -136,11 +174,12 @@ def record(payload):
         return
     if payload.get("hook_event_name") not in (None, "SubagentStop"):
         return
+    message = payload.get("last_assistant_message")
     entry = {
         "at": datetime.datetime.now(datetime.UTC).isoformat(timespec="milliseconds"),
         "agent_id": agent_id,
         "agent_type": agent_type,
-        **extract(payload.get("last_assistant_message")),
+        **extract(message),
     }
     session = (
         re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "unknown")).lstrip(".")
@@ -150,6 +189,7 @@ def record(payload):
     os.makedirs(directory, exist_ok=True)
     with open(os.path.join(directory, session + ".jsonl"), "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry) + "\n")
+    observe_gap(payload, message)
 
 
 def main():

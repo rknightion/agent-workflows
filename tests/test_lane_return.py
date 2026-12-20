@@ -183,9 +183,45 @@ class LaneReturnHook(unittest.TestCase):
             json.loads((self.state / "handback-gaps.jsonl").read_text())["reason"], "missing_status"
         )
 
+    def test_passive_gap_retries_and_dual_events_count_once_per_turn(self):
+        self.run_hook(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "SubagentHandback",
+                "agent_type": "agent-workflows:worker",
+                "agent_id": "lane-1",
+                "session_id": "root-1",
+                "tool_input": {"message": "missing"},
+            },
+            event="PreToolUse",
+        )
+        self.lane("different stop text")
+        self.lane("different stop text")
+        self.lane("missing", turn_id="next")
+        self.lane("missing", session_id="root-2")
+        self.lane("missing", agent_id="lane-2")
+        self.assertEqual(len(self.records()), 4)
+        self.assertEqual(len((self.state / "handback-gaps.jsonl").read_text().splitlines()), 4)
+
+    def test_passive_gap_pending_ci_requires_a_string_check(self):
+        for i, check in enumerate([False, {}, 42, None]):
+            self.lane(v3_return("candidate", check=check, exit=None), agent_id=f"invalid-{i}")
+        rows = (self.state / "handback-gaps.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(row)["reason"] for row in rows], ["missing_check"] * 4)
+
+    def test_passive_gap_pending_ci_is_a_candidate_only(self):
+        self.handback(v3_return("candidate", check="", exit=None))
+        self.lane(v3_return("candidate", exit=None))
+        self.assertEqual(self.records()[0]["status"], "candidate")
+        self.assertFalse((self.state / "handback-gaps.jsonl").exists())
+        self.lane(v3_return("complete", exit=None), agent_id="lane-2")
+        self.lane(v3_return("complete", exit=1), agent_id="lane-3")
+        rows = (self.state / "handback-gaps.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(r)["reason"] for r in rows], ["missing_check", "failed_check"])
+
     def test_completed_work_needs_both_command_and_result(self):
         self.handback(v3_return("complete", check=" "), role="senior")
-        self.handback(v3_return("candidate", exit=None))
+        self.handback(v3_return("candidate", exit=False))
         rows = [
             json.loads(line)
             for line in (self.state / "handback-gaps.jsonl").read_text().splitlines()
@@ -202,6 +238,66 @@ class LaneReturnHook(unittest.TestCase):
         self.state.write_text("a file where the state directory should be")
         result = self.handback("private report")
         self.assertNotIn("private report", result.stderr)
+
+    def test_subagent_stop_gap_ignores_good_returns_and_read_only_roles(self):
+        self.lane(v3_return())
+        self.lane(v3_return("complete"), role="senior")
+        self.lane(v3_return("blocked", check="", exit=None))
+        self.lane("no status", role="reviewer")
+        self.lane("no status", role="scout")
+        self.lane(None)
+        self.assertFalse((self.state / "handback-gaps.jsonl").exists())
+
+    def test_subagent_stop_gap_logs_missing_status_without_report_text(self):
+        self.lane("a private stop report")
+        self.lane(GOOD, role="senior")
+        gap_log = self.state / "handback-gaps.jsonl"
+        text = gap_log.read_text()
+        self.assertNotIn("a private stop report", text)
+        rows = [json.loads(line) for line in text.splitlines()]
+        for row in rows:
+            self.assertEqual(datetime.datetime.fromisoformat(row.pop("at")).tzinfo, datetime.UTC)
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "agent_type": "agent-workflows:worker",
+                    "status": None,
+                    "reason": "missing_status",
+                },
+                {
+                    "agent_type": "agent-workflows:senior",
+                    "status": None,
+                    "reason": "missing_status",
+                },
+            ],
+        )
+
+    def test_subagent_stop_gap_logs_missing_check_for_worker_and_senior(self):
+        self.lane(v3_return("complete", check=" "), role="senior")
+        self.lane(v3_return("candidate", exit=False))
+        rows = [
+            json.loads(line)
+            for line in (self.state / "handback-gaps.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual(
+            [(r["agent_type"], r["status"], r["reason"]) for r in rows],
+            [
+                ("agent-workflows:senior", "complete", "missing_check"),
+                ("agent-workflows:worker", "candidate", "missing_check"),
+            ],
+        )
+
+    def test_subagent_stop_gap_allows_stop_on_unwritable_state(self):
+        self.state.write_text("a file where the state directory should be")
+        result = self.lane("private stop report")
+        self.assertNotIn("private stop report", result.stderr)
+
+    def test_subagent_stop_gap_allows_stop_and_keeps_record_on_unwritable_gap_log(self):
+        (self.state / "handback-gaps.jsonl").mkdir(parents=True)
+        result = self.lane("private stop report")
+        self.assertNotIn("private stop report", result.stderr)
+        self.assertEqual(len(self.records()), 1)
 
     def test_a_v5_return_is_recorded_with_status_branch_and_commit(self):
         self.lane(GOOD)

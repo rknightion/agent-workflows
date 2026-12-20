@@ -566,14 +566,21 @@ def pr_checks(repo, pr, required):
     raise Fail("gh pr checks returned invalid JSON")
 
 
-def gate_rows(repo, pr, named):
+def gate_rows(repo, pr, named, *, all_rows=None):
     """The checks the landing gate waits on: the ruleset's required checks plus those LOOP.md ci-required names."""
     required = pr_checks(repo, pr, True)
-    return required + (
-        [c for c in pr_checks(repo, pr, False) if c.get("name") in named and c not in required]
-        if named
-        else []
-    )
+    if not named:
+        return required
+    # Observers already have the full list with additional fields. Land always
+    # fetches its own rows. Compare the same three fields in either case.
+    if all_rows is None:
+        all_rows = pr_checks(repo, pr, False)
+    named_rows = [
+        {key: c.get(key) for key in ("name", "state", "bucket")}
+        for c in all_rows
+        if c.get("name") in named
+    ]
+    return required + [row for row in named_rows if row not in required]
 
 
 CI_SCRATCH = re.compile(r"^renovate/|never-merge|red-proof|scratch", re.IGNORECASE)
@@ -2016,8 +2023,11 @@ def cleanup_ownership(run_dir, prefix, *, receipts=None):
     return owns, status
 
 
-def pr_for(cwd, branch, owns):
-    """Use the newest same-repository PR, but do not fall back to an older one if it is unowned."""
+PR_LIST_LIMIT = 20
+
+
+def latest_pr_state(cwd, branch):
+    """The newest same-repository PR for branch (owned or not), and whether the list hit its cap."""
     prs = gh_json(
         cwd,
         "pr",
@@ -2027,7 +2037,7 @@ def pr_for(cwd, branch, owns):
         "--state",
         "all",
         "--limit",
-        "20",
+        str(PR_LIST_LIMIT),
         "--json",
         CLEANUP_PR_FIELDS,
     )
@@ -2040,6 +2050,12 @@ def pr_for(cwd, branch, owns):
         key=lambda p: p["number"],
         default=None,
     )
+    return latest, len(prs) >= PR_LIST_LIMIT
+
+
+def pr_for(cwd, branch, owns):
+    """Use the newest same-repository PR, but do not fall back to an older one if it is unowned."""
+    latest, _ = latest_pr_state(cwd, branch)
     return latest if latest and owns(latest) else None
 
 
@@ -2283,12 +2299,16 @@ def scratch_parent(branch):
 
 
 def reap_red_proof_branches(a, repo, prefix, owns, retained, *, expired=None):
-    """Delete the run's scratch branches from origin once their draft PR is closed unmerged.
+    """Delete the run's scratch branches from origin once their draft PR is closed unmerged,
+    or (when PR-less, e.g. workflow_dispatch red proof) once their parent lane's owned PR is
+    merged or closed.
 
     A pi root's loop-guard refuses `git push --delete` written by the model, so this tool does it.
-    Only a branch under the run prefix ending `-never-merge`, whose newest same-repository PR
-    the run owns, is CLOSED, and still has the remote tip that PR last had, is deleted, and the
-    delete carries that tip as its lease. A branch the closeout retains as evidence is kept."""
+    Only a branch under the run prefix ending `-never-merge` is considered. When a PR exists on the
+    branch, it must be owned, CLOSED, and still at the remote tip that PR last had. When no PR
+    exists on the branch, its parent lane must have an owned MERGED or CLOSED PR in the same
+    repository. Every delete carries the checked remote tip as its lease. A branch the closeout
+    retains as evidence is kept."""
     listing = git(repo, "ls-remote", "--heads", "origin", check=False)
     if listing.returncode:
         a.lines.append(f"kept red-proof branches of {repo}: cannot list origin's branches")
@@ -2309,29 +2329,46 @@ def reap_red_proof_branches(a, repo, prefix, owns, retained, *, expired=None):
         if (common_dir(repo), branch) in retained:
             a.lines.append(f"kept remote branch {branch}: retained evidence")
             continue
-        pr = pr_for(repo, branch, owns)
-        if not pr or pr["state"] != "CLOSED":
-            state = (
-                f"pull request #{pr['number']} {pr['state'].lower()}"
-                if pr
-                else "no owned pull request"
-            )
-            a.lines.append(f"kept remote branch {branch}: {state}")
+        latest, truncated = latest_pr_state(repo, branch)
+        if latest is not None:
+            if not owns(latest):
+                a.lines.append(f"kept remote branch {branch}: no owned pull request")
+                continue
+            if latest["state"] != "CLOSED":
+                a.lines.append(
+                    f"kept remote branch {branch}: pull request #{latest['number']} {latest['state'].lower()}"
+                )
+                continue
+            if tip != latest.get("headRefOid", ""):
+                a.lines.append(
+                    f"kept remote branch {branch}: its tip moved after #{latest['number']} closed"
+                )
+                continue
+            reason = f"#{latest['number']} closed"
+        elif truncated:
+            a.lines.append(f"kept remote branch {branch}: pull request list truncated")
             continue
-        if tip != pr.get("headRefOid", ""):
-            a.lines.append(
-                f"kept remote branch {branch}: its tip moved after #{pr['number']} closed"
-            )
-            continue
+        else:
+            parent = scratch_parent(branch)
+            parent_pr = pr_for(repo, parent, owns) if parent and on_run(parent, prefix) else None
+            if not parent_pr:
+                a.lines.append(f"kept remote branch {branch}: no owned pull request")
+                continue
+            if parent_pr["state"] not in ("MERGED", "CLOSED"):
+                a.lines.append(
+                    f"kept remote branch {branch}: parent pull request #{parent_pr['number']} {parent_pr['state'].lower()}"
+                )
+                continue
+            reason = f"parent #{parent_pr['number']} {parent_pr['state'].lower()}"
         if not a.apply:
-            a.lines.append(f"would delete remote branch {branch} (#{pr['number']} closed)")
+            a.lines.append(f"would delete remote branch {branch} ({reason})")
             continue
         lease = f"--force-with-lease=refs/heads/{branch}:{tip}"
         r = git(repo, "push", lease, "origin", "--delete", branch, check=False)
         if r.returncode:
             a.lines.append(f"kept remote branch {branch}: delete failed: {r.stderr.strip()[:200]}")
         else:
-            a.lines.append(f"deleted remote branch {branch} (#{pr['number']} closed)")
+            a.lines.append(f"deleted remote branch {branch} ({reason})")
 
 
 RESUME_CAP, LOG_CAP = 12000, 65536  # LOG_CAP is for copied CI logs, not LOG.md.
@@ -2357,6 +2394,7 @@ ISSUE_REF = re.compile(r"#[1-9][0-9]*")
 RUN_FILES = {
     "published.jsonl",
     "armed.jsonl",
+    "lifecycle.jsonl",
     "closed.jsonl",
     "carry-log.jsonl",
     "AUTHORITY.md",
