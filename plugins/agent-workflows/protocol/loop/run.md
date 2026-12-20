@@ -92,6 +92,7 @@ See `run-drive --help`, `run-check --help` and [landing details](run-reference.m
 Rewrite one numbered `RESUME.md` about every 10 minutes with standing rules, open PRs and next steps.
 Keep append-only published, armed, closed and carry-log [ledgers](run-reference.md#records) beside it.
 At about 250k context tokens write the handover and transfer to one fresh root before compaction.
+On pi, stay in the session and let it compact ([pi](run-pi.md)).
 
 ## Questions
 
