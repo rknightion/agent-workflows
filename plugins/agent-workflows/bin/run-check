@@ -784,7 +784,15 @@ def ci_budget(a):
     a.data = data
 
 
-LANE_HISTORY_RING_CAP = 200
+# loop-pi keeps the last 5000 lane ends. Builds before that kept 200, so exactly 200 rows may be a cut-off file.
+LANE_HISTORY_RING_CAP = 5000
+LANE_HISTORY_OLD_RING_CAP = 200
+
+
+def lane_history_capped(rows):
+    return len(rows) == LANE_HISTORY_OLD_RING_CAP or len(rows) >= LANE_HISTORY_RING_CAP
+
+
 INTERVAL_MAX_SECONDS = 24 * 3600
 LOG_LEAD_TS = re.compile(
     r"^\s*(?:[-*]\s+|#{1,6}\s+)?\[?"
@@ -1095,7 +1103,7 @@ def lanes(a):
         if not isinstance(raw_history, list):
             raise Fail(f"{history_path} must contain an array")
         sources.append("lane-history.json")
-        history_capped = len(raw_history) >= LANE_HISTORY_RING_CAP
+        history_capped = lane_history_capped(raw_history)
         for idx, row in enumerate(raw_history):
             lane_id, started, ended = extract_interval(row, idx, "lane-history.json")
             record_interval(lane_id, started, ended)
@@ -1347,7 +1355,7 @@ def lanes(a):
             # from the earliest retained completion onward (pre-boundary active lanes are carried in).
             earliest_complete = min(history_ends)
             notes.append(
-                f"lane-history.json has {LANE_HISTORY_RING_CAP}+ entries (ring cap reached; "
+                f"lane-history.json has {len(history_ends)} entries (ring cap reached; "
                 f"window clamped to earliest retained completion {iso_utc(earliest_complete)} for complete coverage)"
             )
             points += [ev.at for ev in all_events if ev.at >= earliest_complete]
@@ -3699,7 +3707,7 @@ def census_sessions(folder, override, notes):
         return None
     if not isinstance(data, list):
         raise Fail(f"{history} needs an array of lane intervals")
-    if history.name == "lane-history.json" and len(data) >= LANE_HISTORY_RING_CAP:
+    if history.name == "lane-history.json" and lane_history_capped(data):
         notes.append("Lane history capped. Supply --sessions-json for lanes per merge.")
         return None
     intervals = {}

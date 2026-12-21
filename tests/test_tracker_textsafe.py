@@ -260,7 +260,7 @@ class PatternFileTests(unittest.TestCase):
         )
 
     def test_a_line_added_to_a_copy_of_the_file_is_honoured(self):
-        self.point_at("\n".join(self.committed_lines() + ["zz-sample-[0-9]+"]))
+        self.point_at("\n".join([*self.committed_lines(), "zz-sample-[0-9]+"]))
         self.assertEqual([h.kind for h in textsafe.sweep("note ZZ-Sample-42 here")], ["identifier"])
         self.assertEqual([h.kind for h in textsafe.sweep("mail me@Gmail")], ["identifier"])
 

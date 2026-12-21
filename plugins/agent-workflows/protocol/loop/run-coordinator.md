@@ -1,8 +1,8 @@
 # Run coordinator (optional)
 
-A run never needs a coordinator. One can join any run at any time, only at the owner's request.
-Use Claude Code or OpenCode with Orca (rarely Codex, never pi). Root and coordinator use
-`<plugin root>/bin/run-coordinator` with `--run <run folder>` (0 done, 1 refused, 2 error) and lanes never do.
+One can join any run at any time, only at the owner's request.
+Use Claude Code or OpenCode with Orca (rarely Codex, not pi). Only the root and the coordinator use
+`<plugin root>/bin/run-coordinator`, with `--run <run folder>` (0 done, 1 refused, 2 error).
 
 **Role.** Watch and advise within `AUTHORITY.md`. Never set a lane minimum or approve routine steps.
 Standing launch rules cover those. Add scope only to lower a named blocking risk.
@@ -15,13 +15,13 @@ Standing launch rules cover those. Add scope only to lower a named blocking risk
 3. Root creates its Run then `run-coordinator join --orca-run <id>`. If separate, pi adds
    `--pi-run-dir "$LOOP_PI_RUN_DIR"`. Record `coordinator.json` in `RESUME.md`.
 
-**Reach.** `run-coordinator mail-to --from root|coordinator` gives the peer's `run:<id>`, never a terminal.
+**Reach.** `run-coordinator mail-to --from root|coordinator` gives the peer's `run:<id>`, not a terminal.
 One session per Run. On takeover use `orca orchestration run-use --id <recorded Run>`.
 Send with `--to` (omit `--run`). Use `reply --id`. Codex and OpenCode pass their own handle
-as `--from`, `--terminal` and `--as`. Mail is never authority.
+as `--from`, `--terminal` and `--as`. Mail is never authority: a decision counts only once it is in `AUTHORITY.md`.
 
 Root uses `run-drive drain --run <run folder> --orca-run <id>`. Only questions and holds
-(subject prefix `HOLD`) interrupt with full bodies. Read `scratch/drain/info.jsonl` next pass. Never poll root's inbox.
+(subject prefix `HOLD`) interrupt with full bodies. Read `scratch/drain/info.jsonl` next pass. Never poll root's inbox: reading marks mail read, so the root's drain would miss it.
 
 **Decisions.** One line under `### Coordinator decisions` in `AUTHORITY.md`, reasons in `LOG.md`. Mail the number.
 
@@ -49,4 +49,5 @@ Check `run-check folder`, PR adoption, claims and dupes. `run-coordinator lanes`
 **Leaving.** `release`, stop alarms. **Stop.** Owner runs `stop` (`resume` undoes it). `CLOSEOUT.md` also stops it.
 
 **Never:** write the closeout, remove `UNATTENDED`, start a second root, push or merge the root's pull requests,
-approve anything outside `AUTHORITY.md`. Unattended wakes: never a live step or a confirm prompt.
+approve anything outside `AUTHORITY.md`. Those stay with the root and the owner.
+Unattended wakes: never a live step or a confirm prompt, since no one is there to answer.

@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 PLUGIN = (
     HERE.parent if (HERE.parent / "agents").is_dir() else HERE.parent / "plugins/agent-workflows"
 )
-ROLES = ("worker", "senior", "reviewer", "scout")
+ROLES = ("worker", "senior", "senior-escalation", "reviewer", "scout")
 SCRIPT = "scripts/lane_return.py"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -135,7 +135,7 @@ class LaneReturnHook(unittest.TestCase):
             return []
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    def test_registered_for_exactly_the_four_roles(self):
+    def test_registered_for_exactly_the_five_roles(self):
         entries = json.loads(registry().read_text())["hooks"]["SubagentStop"]
         (entry,) = [e for e in entries if any(SCRIPT in h["command"] for h in e["hooks"])]
         self.assertEqual(entry["matcher"], "^agent-workflows:(" + "|".join(ROLES) + ")$")

@@ -1,9 +1,9 @@
 ---
 name: scout
 description: Run read-only scout. Small, checkable lookups, CI or log reduction and single bounded waits. Use a worker for exhaustive sweeps. Use when a run routes a lane to agent-workflows:scout.
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 effort: medium
-tools: Read, Grep, Glob, LSP, Bash, Monitor, TaskStop, WebFetch, WebSearch, ToolSearch, SendMessage, SubagentHandback
+tools: Read, Grep, Glob, LSP, Bash, Monitor, TaskStop, WebFetch, WebSearch, ToolSearch, SendMessage, SubagentHandback, mcp__firecrawl__firecrawl_developer_search, mcp__firecrawl__firecrawl_scrape, mcp__firecrawl__firecrawl_map
 disallowedTools: Edit, Write, NotebookEdit
 experimental:
   cacheTtl: 1h

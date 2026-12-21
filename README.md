@@ -27,10 +27,11 @@ flowchart LR
     Hooks["Unattended hooks (run_gate.py, lane_return.py)"] -.->|"gate stops & record returns"| Root
     Root --> Lanes
     subgraph Lanes["Isolated git worktree subagents"]
-        Worker["worker (Sonnet 5.5 / high)"]
-        Senior["senior (Opus 5.5 / medium)"]
-        Reviewer["reviewer (Sonnet 5.5 / high)"]
-        Scout["scout (Sonnet 5.5 / medium)"]
+        Worker["worker (Sonnet 5.6 / medium)"]
+        Senior["senior (Opus 5.6 / medium)"]
+        Escalation["senior-escalation (Opus 5.6 / high), third attempt only"]
+        Reviewer["reviewer (Sonnet 5.6 / high)"]
+        Scout["scout (Sonnet 5.6 / medium)"]
     end
     Lanes -->|"lane-return v3 + local commits"| Root
     Root -->|"run-check + run-drive"| PRs["GitHub PRs, reviews, CI & auto-merge"]
@@ -56,7 +57,7 @@ claude plugin install agent-workflows@rob-knight
 ```
 
 Start a new session (or run `/reload-plugins`). `claude plugin details agent-workflows` should list
-two skills, four agents and the hooks.
+two skills, five agents and the hooks.
 
 ### 2. Prepare a repository
 
@@ -85,7 +86,7 @@ two skills, four agents and the hooks.
 
 ### 3. Start a run
 
-1. From the repository, start `claude --model claude-opus-5-5 --effort medium`. Run
+1. From the repository, start `claude --model claude-opus-5-6 --effort medium`. Run
    `/agent-workflows:loop <what you want>`. The root starts read-only audits before asking for
    decisions in one batch. It records the standing rules in `codex/run-<YYYYMMDD>-<n>/` and checks
    that main is green before dispatching the first wave.
@@ -109,16 +110,17 @@ Everything lives in [`plugins/agent-workflows/`](plugins/agent-workflows/).
 
 ### Pinned lane agents
 
-`agents/` ships four lane roles, each with its model and effort pinned. A brief gives the goal, the
+`agents/` ships five lane roles, each with its model and effort pinned. A brief gives the goal, the
 check that proves it, what is in and out of scope, and what to send back; the lane decides what the
 goal implies and returns a fenced `lane-return` v3 block followed by prose:
 
 | Agent | Model / effort | Use |
 |---|---|---|
-| `agent-workflows:worker` | Sonnet 5.5 / high | build and commit locally, including composing or batching small disjoint changes |
-| `agent-workflows:senior` | Opus 5.5 / medium | a shared interface, an unknown cause, a security or privacy call, a task where a wrong answer could pass, or an escalation retry |
-| `agent-workflows:reviewer` | Sonnet 5.5 / high | read-only review, PASS or FAIL with findings |
-| `agent-workflows:scout` | Sonnet 5.5 / medium | read-only mapping, sweeps and log reduction |
+| `agent-workflows:worker` | Sonnet 5.6 / medium | build and commit locally, including composing or batching small disjoint changes |
+| `agent-workflows:senior` | Opus 5.6 / medium | a shared interface, an unknown cause, a security or privacy call, a task where a wrong answer could pass, or an escalation retry |
+| `agent-workflows:senior-escalation` | Opus 5.6 / high | the third attempt at a task that failed twice, the second time with a senior |
+| `agent-workflows:reviewer` | Sonnet 5.6 / high | read-only review, PASS or FAIL with findings |
+| `agent-workflows:scout` | Sonnet 5.6 / medium | read-only mapping, sweeps and log reduction |
 
 ### Hooks and scripts
 
@@ -131,7 +133,7 @@ goal implies and returns a fenced `lane-return` v3 block followed by prose:
   folder, never on a subagent, a session listed under `sessions`
   in the run's `coordinator.json`, or any session of a run whose `AUTHORITY.md` names `Root: pi`,
   `Root: agy`, `Root: Codex` or `Root: other (<harness>)`. Both allow the call or stop on any fault of their own.
-  `scripts/lane_return.py` (SubagentStop, the four roles only) records the status from a fenced `lane-return` v3 block
+  `scripts/lane_return.py` (SubagentStop, the five roles only) records the status from a fenced `lane-return` v3 block
   or a legacy `Status:` line, plus the branch and commit from prose. It never sends a lane back over the shape of its return.
 - `scripts/tmux_title_state.sh`: hooks that put the session's state (working, waiting, done,
   failed) in a tmux pane option, `@cc_state`, for a tmux title to show. Outside tmux they do
@@ -174,15 +176,16 @@ PATH, so the skill, the root and the lanes run these programs by name:
 - Under `~/.local/state/agent-loops/`: one line per lane return in `lane-returns/<session>.jsonl`
   (status, branch and commit), and the count of turn-end continuations in `run-stop/<session>.json`.
   Nothing in this repository reads the first; you can delete either at any time.
-- In auto mode the PreToolUse hook on `SubagentHandback` observes worker and senior reports. If a report lacks
+- Both the SubagentStop hook (`last_assistant_message`) and the PreToolUse hook on `SubagentHandback` observe
+  worker and senior reports. If a report lacks
   a v3 status, or a `complete` or `candidate` report lacks a check command or integer exit code, the hook adds
   the UTC time, role, recognised status and reason to `handback-gaps.jsonl` in the same state directory.
-  It always lets the handback through.
+  It always lets the stop or handback through.
 
 ## Not included
 
 - pi and Codex runtimes, hooks and agents. Their appendices in `protocol/loop/` are for reference.
-  A Codex root needs `gpt-6.3-astra` at `ultra` and its own named roles. It starts only on request
+  A Codex root needs `gpt-6.3-astra`, at any effort, and its own named roles. It starts only on request
   in the existing session.
 - Tools from the author's own setup: syncing `codex/` between machines, the session catalogue that reports a run's usage, the remote gate
   runner, the watchdog and scheduled verification. The protocol mentions some of them; skip those
