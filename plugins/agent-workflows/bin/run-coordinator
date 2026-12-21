@@ -116,7 +116,6 @@ class RefusalCode(StrEnum):
 class LeaseState(StrEnum):
     FREE = "free"
     HELD_BY_SELF = "held-by-self"
-    HELD_BY_OTHER = "held-by-other"
     EXPIRED = "expired"
 
 
@@ -734,19 +733,6 @@ class Record:
         raw = (self.data or {}).get("lease")
         parsed = Lease.from_dict(raw, self.path)
         return parsed.to_dict() if parsed is not None and parsed.is_fresh(now()) else None
-
-    def gate(self, holder):
-        """Refuse a closed or stopped run or another holder; return the fresh lease if there is one."""
-        raw = (self.data or {}).get("lease")
-        result = evaluate_lease_gate(
-            Lease.from_dict(raw, self.path),
-            holder,
-            now_at=now(),
-            closed=run_closed(self.run),
-            stopped=self.stopped(),
-            stop_path=self.stop,
-        )
-        return result.fresh_lease.to_dict() if result.fresh_lease is not None else None
 
     def mine(self, holder):
         """Refuse unless holder has the fresh lease and nothing stopped it."""
