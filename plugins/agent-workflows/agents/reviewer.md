@@ -1,9 +1,9 @@
 ---
 name: reviewer
 description: Run read-only reviewer with a fresh context. Correctness, false passes, races, lost state, privacy and authorisation of a bounded change, and adversarial security review on request. Returns PASS or FAIL with findings. Use when a run routes a lane to agent-workflows:reviewer.
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 effort: high
-tools: Read, Grep, Glob, LSP, Bash, Monitor, TaskStop, WebFetch, WebSearch, ToolSearch, Skill, SendMessage, SubagentHandback
+tools: Read, Grep, Glob, LSP, Bash, Monitor, TaskStop, WebFetch, WebSearch, ToolSearch, Skill, SendMessage, SubagentHandback, mcp__firecrawl__firecrawl_developer_search, mcp__firecrawl__firecrawl_scrape, mcp__firecrawl__firecrawl_map
 disallowedTools: Edit, Write, NotebookEdit
 experimental:
   cacheTtl: 1h

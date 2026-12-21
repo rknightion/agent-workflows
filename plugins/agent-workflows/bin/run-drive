@@ -58,6 +58,7 @@ __doc__ = (
     """run-drive: refresh a run ledger, drive reviewed pull requests and manage issue claims."""
 )
 import argparse
+import collections
 import datetime as dt
 import fcntl
 import hashlib
@@ -84,6 +85,18 @@ from typing import Any
 
 CODEX_BOT = "chatgpt-codex-connector[bot]"
 VERDICT_LIMIT_S = 10 * 60  # from the head's required checks going green, not from the request
+# reference/review.md: ask Codex for every head that needs a verdict until one of these stops applies.
+REVIEW_ASK_LIMIT = (
+    6  # Codex requests on one pull request; a retry after a failed reply does not count
+)
+REPAIR_KINDS = ("review", "mechanical", "cut-scope")
+KIND_HELP = (
+    "what the ledger records: review (default): a fix for review findings, counted in repairs; mechanical: a "
+    "repair that answers no finding (CI-only, lint, format, fixture, generated-file or rebase); cut-scope: a "
+    "scope cut. No kind is capped: the stop is six Codex requests on the pull request (review.md)"
+)
+ERROR_REPLY = re.compile(r"something went wrong", re.IGNORECASE)
+QUOTA_REPLY = re.compile(r"usage limit|limit (?:has been |was )?reached|quota", re.IGNORECASE)
 STALL_LIMIT_S = 3 * 60 * 60  # stop rule: three hours with no merged PR
 RUN_CHECK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "run-check")
 THREADS_Q = (
@@ -97,6 +110,9 @@ MAIN_Q = (
     "{defaultBranchRef{name target{... on Commit{statusCheckRollup{state}}}}}}"
 )
 LOCK_WAIT_S = 60
+DRAIN_BUSY_LANE_S = (
+    300  # a lane another call holds this long is reported; until then the drain carries on
+)
 LOCK_POLL_S = 0.25
 FRICTION_KINDS = ("tool", "hook", "rule", "ci", "permission", "env")
 FRICTION_LINE_CAP = 4096
@@ -404,6 +420,7 @@ class PRRecord:
     auto_merge_live: bool | None = None
     repairs: int = 0
     repair_pending: bool = False
+    pending_review: str | None = None
     adopted: bool = False
     ownership: str | None = None
     hold: HoldRecord | None = None
@@ -441,6 +458,7 @@ class PRRecord:
             auto_merge_live=raw.get("auto_merge_live"),
             repairs=int(raw.get("repairs") or 0),
             repair_pending=bool(raw.get("repair_pending")),
+            pending_review=raw.get("pending_review"),
             adopted=bool(raw.get("adopted")),
             ownership=raw.get("ownership"),
             hold=HoldRecord.from_dict(raw.get("hold")),
@@ -546,6 +564,10 @@ class Fail(Exception):
     def __init__(self, message, code="tool-error"):
         super().__init__(message)
         self.code = code
+
+
+class LaneBusy(Fail):
+    """Another call holds this lane's operation lock. Only the lock raises it, never a changed ledger."""
 
 
 def now():
@@ -802,7 +824,7 @@ def operation_lock(run_dir, kind, key):
                 raise Fail(
                     f"claim update in progress for {key}; retry this issue", "lock-held"
                 ) from err
-            raise Fail(f"another call is working on lane {key}", "lane-conflict") from err
+            raise LaneBusy(f"another call is working on lane {key}", "lane-conflict") from err
         yield
 
 
@@ -1053,21 +1075,131 @@ def asks(e, reviewer, head):
     return [a for a in e["asks"] if a["reviewer"] == reviewer and a["head"] == head]
 
 
+def counted_asks(asks_):
+    """Codex requests that count toward REVIEW_ASK_LIMIT: a retry after a failed reply does not."""
+    return sum(1 for a in asks_ if _get(a, "reviewer") == "codex" and _get(a, "via") != "retry")
+
+
+def _get(a, name):
+    return a.get(name) if isinstance(a, dict) else getattr(a, name)
+
+
+def ask_limit_reached(asks_):
+    if counted_asks(asks_) >= REVIEW_ASK_LIMIT:
+        return (
+            f"{REVIEW_ASK_LIMIT} Codex requests on this pull request: ask no more, "
+            "Rob decides this head (review.md)"
+        )
+    return None
+
+
+def existing_request(e, head):
+    """Another writer's `@codex review` for head: posted after GitHub first saw the head and not ours.
+
+    The head's earliest check suite marks when it was pushed; a commit's own date can be older than
+    the push. No check suite, or anything unreadable, means no known request, so run-drive asks."""
+    ours = {a.get("comment_id") for a in e["asks"] if a.get("comment_id")}
+    try:
+        suites = gh_one("api", f"repos/{e['repo']}/commits/{head}/check-suites?per_page=100")
+        seen = [
+            when(s["created_at"]) for s in suites.get("check_suites") or [] if s.get("created_at")
+        ]
+        if not seen:
+            return None
+        comments = gh_items(f"repos/{e['repo']}/issues/{e['pr']}/comments?per_page=100")
+    except Fail, ValueError, AttributeError, TypeError:
+        return None
+    since = min(seen)
+    for c in comments:
+        body = (c.get("body") or "").strip() if isinstance(c, dict) else ""
+        if (
+            re.match(r"@codex review\b", body)
+            and c.get("id") not in ours
+            and when(c.get("created_at")) >= since
+        ):
+            return c
+    return None
+
+
 def ask(e, reviewer, head, notes):
-    """Ask once a head: a reviewer already asked for this head is never asked again."""
+    """Ask once a head: a reviewer already asked for this head is never asked again.
+
+    Stops after REVIEW_ASK_LIMIT counted requests, and records another writer's request instead of adding one."""
     if asks(e, reviewer, head):
         return None
+    if stop := ask_limit_reached(e["asks"]):
+        notes.append(f"not asking {reviewer} for {head[:10]}: {stop}")
+        return None
+    if found := existing_request(e, head):
+        rec = {
+            "reviewer": reviewer,
+            "head": head,
+            # The request's own time, so a reply to it counts as an answer to this ask.
+            "at": normalize_ts(found.get("created_at")) or iso(now()),
+            "via": "existing",
+            "comment_id": found.get("id"),
+            "comment_at": found.get("created_at"),
+            "outcome": "already requested",
+        }
+        e["asks"].append(rec)
+        if e.get("pending_review") == head:
+            e.pop("pending_review")
+        notes.append(f"{reviewer} already asked for {head[:10]} by another writer: not asked again")
+        return rec
     rec = {"reviewer": reviewer, "head": head, "at": iso(now())}
-    out = run(
-        ["gh", "pr", "comment", str(e["pr"]), "-R", e["repo"], "--body", "@codex review"]
-    ).stdout
-    m = re.search(r"#issuecomment-(\d+)", out)
-    rec.update(via="comment", comment_id=int(m.group(1)) if m else None, outcome="requested")
+    rec.update(via="comment", comment_id=post_codex_request(e), outcome="requested")
     e["asks"].append(rec)
     if e.get("pending_review") == head:
         e.pop("pending_review")
     notes.append(f"asked {reviewer} for {head[:10]}: {rec['outcome']}")
     return rec
+
+
+def post_codex_request(e):
+    out = run(
+        ["gh", "pr", "comment", str(e["pr"]), "-R", e["repo"], "--body", "@codex review"]
+    ).stdout
+    m = re.search(r"#issuecomment-(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def retry_codex(e, head, comments, reviews, refused, now_at, notes):
+    """Ask once more on the same head after an error reply or no reply ten minutes after the request.
+
+    review.md: the retry counts toward no limit. A second failure, a quota reply or any other refusal is
+    reported as before. An eyes reaction alone is no reply."""
+    mine = asks(e, "codex", head)
+    if not mine or any(a.get("via") == "retry" for a in mine):
+        return False
+    since = when(mine[-1]["at"])
+    if refused:
+        if QUOTA_REPLY.search(refused) or not ERROR_REPLY.search(refused):
+            return False
+        why = "error reply"
+    else:
+        replied = any(
+            when(c.get("updated_at") or c.get("created_at")) >= since for c in comments
+        ) or any(when(r.get("submitted_at")) >= since for r in reviews)
+        if replied or (now_at - since).total_seconds() < VERDICT_LIMIT_S:
+            return False
+        why = "no reply ten minutes after the request"
+    try:
+        comment_id = post_codex_request(e)
+    except Fail as err:
+        notes.append(f"codex retry for {head[:10]} not posted: {err}")
+        return False
+    e["asks"].append(
+        {
+            "reviewer": "codex",
+            "head": head,
+            "at": iso(now()),
+            "via": "retry",
+            "comment_id": comment_id,
+            "outcome": "requested",
+        }
+    )
+    notes.append(f"asked codex once more for {head[:10]} after {why}")
+    return True
 
 
 def codex_history(e):
@@ -2235,11 +2367,68 @@ def lifecycle(e, run_dir, **fields):
     return life
 
 
+ANSI_COLOUR = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")  # gh prints the escape byte as "^["
+
+
+def workspace_root(path):
+    """Whether a checkout's `path:` replaces the job's own checkout. An unread form counts as the root."""
+    clean = os.path.normpath(path.strip() or ".")
+    return clean == "." or clean.startswith("..") or not re.match(r"[\w.]", clean)
+
+
+def name_steps(log, jobs):
+    """Name the steps of a log gh prints as UNKNOWN STEP, which it does when GitHub kept no per-step files.
+
+    Each step that ran opens one `Run` group, in order. A nested action's group sits between its start-action
+    and end-action lines. When the groups and the steps do not match one to one the job stays unnamed.
+    """
+    steps = {}
+    for job in jobs:
+        ran = [
+            s["name"]
+            for s in job["steps"]
+            if s["conclusion"] != "skipped"
+            and s["name"] not in ("Set up job", "Complete job")
+            and not s["name"].startswith("Post ")
+        ]
+        steps[job["name"]] = [] if job["name"] in steps else ran  # one name, two jobs: ambiguous
+    lines, opened, depth = [], collections.Counter(), collections.Counter()
+    for line in log.splitlines():
+        job, tab, rest = line.partition("\tUNKNOWN STEP\t")
+        text = rest.partition("Z ")[2]
+        if text.startswith("##[start-action "):
+            depth[job] += 1
+        elif text.startswith("##[end-action "):
+            depth[job] -= 1
+        elif text.startswith("##[group]Run ") and not depth[job]:
+            opened[job] += 1
+        lines.append((job, tab, rest, opened[job]))
+    return "\n".join(
+        f"{job}\t{steps[job][n - 1]}\t{rest}"
+        if tab and n and len(steps.get(job, ())) == opened[job]
+        else job + tab + rest
+        for job, tab, rest, n in lines
+    )
+
+
+# Tests that ran and passed, as unittest, pytest, Vitest, Go, node:test and Swift Testing print them.
+PROOF_PASSED = re.compile(
+    r"\b[1-9]\d* passed\b|^Ran [1-9]\d* tests? in |^\s*--- PASS: |^[#ℹ] pass [1-9]\d*\b"
+    r"|^\S+ Test run with [1-9]\d* tests?(?: in \d+ suites?)? passed\b"
+)
+PROOF_MESSAGE_MIN = 16  # a shorter message of a two-message failure could match by chance
+
+
 def proof_selector(log, title, sha, expected):
     """Read checkout and test output separately from the runner's echoed command and env."""
+    messages = set(expected.split("; ")) if expected else set()
+    if any(len(message) < PROOF_MESSAGE_MIN for message in messages):
+        messages = set()
     inputs = {}
     current = None
-    checkout = testing = output = checked = matched = False
+    checkout = testing = output = checked = False
+    seen = set()  # what the selected step printed of the expected failure or a pass
+    header = None  # the `with:` block of a checkout whose group is still open
     for line in log.splitlines():
         parts = line.split("\t", 2)
         if len(parts) != 3:
@@ -2249,19 +2438,29 @@ def proof_selector(log, title, sha, expected):
         if current != (job, step) or text.startswith("Post job cleanup."):
             if not current or job != current[0]:
                 inputs = {}
-                checked = matched = False
+                checked, seen = False, set()
             current = job, step
             checkout = testing = output = False
+            header = None
         if text.startswith("##[group]Run "):
-            checkout = text.startswith("##[group]Run actions/checkout@")
-            if checkout:
-                checked = matched = False
+            # Decided at the group's end, once its inputs are known: a checkout into a subfolder
+            # (a dependency) leaves the target standing. Any checkout into the root replaces it.
+            header = {} if text.startswith("##[group]Run actions/checkout@") else None
+            checkout = False
             testing = step.startswith(("Run focused ", "Run selected ")) or text.startswith(
                 '##[group]Run report="$RUNNER_TEMP/proof.xml"'
             )
             output = False
         elif text == "##[endgroup]":
             output = True
+            if header is not None:
+                checkout = workspace_root(header.get("path", ""))
+                if checkout:
+                    checked, seen = False, set()
+                header = None
+        elif header is not None and not output:
+            if found := re.match(r"^  ([a-z-]+): (.*)$", text):
+                header[found[1]] = found[2]
         elif step == "Validate inputs" and not output and text.startswith("  INPUT_"):
             key, _, value = text.strip().partition(":")
             inputs[key] = value.strip()
@@ -2269,20 +2468,18 @@ def proof_selector(log, title, sha, expected):
             checked = True
         elif testing and checked and output and not text.startswith("##["):
             # The selected step must have run tests. A green setup or checkout alone proves nothing.
-            clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+            clean = ANSI_COLOUR.sub("", text)
             if expected:
-                matched |= expected in clean
-            else:
-                matched |= bool(
-                    re.search(
-                        r"\b[1-9]\d* passed\b|^Ran [1-9]\d* tests? in |^\s*--- PASS: |^[#ℹ] pass [1-9]\d*\b",
-                        clean,
-                    )
-                )
-    if not checked or not matched:
+                seen |= {message for message in (expected, *messages) if message in clean}
+            elif PROOF_PASSED.search(clean):
+                seen.add("passed")
+    # A failure given as "one; two" is one literal, or two messages that must both appear.
+    if not checked or not ((expected or "passed") in seen or (messages and messages <= seen)):
         return None
     if inputs.pop("INPUT_REF", None) == sha and (
-        inputs.get("INPUT_PACKAGE") or inputs.get("INPUT_TARGET")
+        inputs.get("INPUT_PACKAGE")
+        or inputs.get("INPUT_TARGET")
+        or (inputs.get("INPUT_VARIANT") and inputs.get("INPUT_RUN_PATTERN"))
     ):
         return inputs
     prefix = f"Proof of {sha} in "
@@ -2320,9 +2517,18 @@ def proof_ready(e, run_dir, need):
         log = run(
             ["gh", "run", "view", rid, "-R", e["repo"], "--attempt", str(attempt), "--log"]
         ).stdout
+        unnamed = "\tUNKNOWN STEP\t" in log
+        if unnamed:
+            path_ = f"repos/{e['repo']}/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100"
+            named = name_steps(log, gh_one("api", path_)["jobs"])
+            unnamed = named.splitlines() == log.splitlines()
+            log = named
         selector = proof_selector(log, title, sha, expected if rid == red else None)
         if not selector or (match and match != (path, selector)):
-            need(f"proof run {rid}: cannot confirm checkout, matching selector and expected result")
+            why = "checkout, matching selector and expected result"
+            if unnamed:
+                why += " (gh named no steps in this log and they do not match the run's step list, so setup and tests cannot be told apart)"
+            need(f"proof run {rid}: cannot confirm {why}")
             return False
         match = path, selector
     lifecycle(e, run_dir, proof_at=max(completed), proof_ref=green, comparator_ref=red)
@@ -2902,7 +3108,7 @@ def evaluate_verdict(
         asked = pr.asks_for("codex", head)
         last_ask = asked[-1] if asked else None
         if last_ask is None:
-            msg = "codex not asked for this head (rerun open)"
+            msg = ask_limit_reached(pr.asks) or "codex not asked for this head (rerun open)"
             if carry_hint:
                 msg = f"{msg}, or {carry_hint}"
             needs.append(msg)
@@ -3570,6 +3776,14 @@ def sweep_one(
         if comments is None or reviews is None:
             comments, reviews = codex_history(e)
         verdict_str, _, refused = codex_verdict_from(e, head, comments, reviews, receipt=receipt)
+        if (
+            mutate
+            and verdict_str is None
+            and head == e["head"]
+            and retry_codex(e, head, comments, reviews, refused, now_at, notes)
+        ):
+            refused = None
+            pr = dc_replace(pr, asks=PRRecord.from_dict(e).asks)
         raw_verdict = Verdict(verdict_str) if verdict_str is not None else None
     review_threads, latest, stable = thread_observation(e)
     unresolved = [t for t in review_threads if not t.get("isResolved")]
@@ -4025,10 +4239,13 @@ def transition_repair_pushed(
     github_state: GitHubPRState,
     live_head: str,
     auto_merge_live: bool,
+    kind: str = "review",
 ) -> tuple[PRRecord, bool, bool, tuple[str, ...]]:
     # The same head is accepted once, to retry a Codex request that failed after the repair was recorded:
-    # the round is already counted and the head has no Codex request.
-    retry = live_head == pr.head and pr.repairs > 0 and not pr.asks_for("codex", pr.head)
+    # the repair is recorded (a counted round, or a pending request for an uncounted one) and the head
+    # has no Codex request.
+    recorded = pr.repairs > 0 or pr.pending_review == pr.head
+    retry = live_head == pr.head and recorded and not pr.asks_for("codex", pr.head)
     if github_state != GitHubPRState.OPEN or (live_head == pr.head and not retry):
         raise Fail(
             f"#{pr.pr} is {github_state} at the recorded head {pr.head}: push the repair first",
@@ -4041,9 +4258,9 @@ def transition_repair_pushed(
         )
         updated = dc_replace(pr, repair_pending=False, reviewers=("codex",))
     else:
-        repairs = pr.repairs + 1
-        if repairs > 2:
-            notes.append(f"repair round {repairs}: the review rule caps a pull request at two")
+        repairs = pr.repairs + 1 if kind == "review" else pr.repairs
+        if kind != "review":
+            notes.append(f"{kind} repair: not a review repair round")
         updated = dc_replace(
             pr,
             head=live_head,
@@ -4060,6 +4277,7 @@ def transition_repair(
     github_state: GitHubPRState,
     target_head: str,
     auto_merge_live: bool,
+    kind: str = "review",
 ) -> tuple[PRRecord, bool, bool, bool, tuple[str, ...]]:
     """Pure transition for single-step idempotent `run-drive repair`.
 
@@ -4070,7 +4288,7 @@ def transition_repair(
     needs_review = bool(pr.reviewers)
     notes: list[str] = []
     if target_head == pr.head:
-        if pr.repairs == 0:
+        if pr.repairs == 0 and pr.pending_review != pr.head:
             raise Fail(
                 f"#{pr.pr} is still at the recorded head {pr.head}: commit or push the repair first",
                 "not-ready",
@@ -4096,9 +4314,9 @@ def transition_repair(
             auto_merge_live=False if should_disarm else auto_merge_live,
         )
         return updated, should_disarm, False, should_ask, tuple(notes)
-    repairs = pr.repairs + 1
-    if repairs > 2:
-        notes.append(f"repair round {repairs}: the review rule caps a pull request at two")
+    repairs = pr.repairs + 1 if kind == "review" else pr.repairs
+    if kind != "review":
+        notes.append(f"{kind} repair: not a review repair round")
     if not needs_review:
         notes.append("review not required: codex not asked")
     updated = dc_replace(
@@ -4208,12 +4426,20 @@ def cmd_repair_single(a, st):
         ).returncode:
             raise Fail("new head must descend from the recorded head", "head-mismatch")
         privacy_sweep(wt, main, target_head, "")
-    updated, should_disarm, head_changed, should_ask, transition_notes = transition_repair(
-        PRRecord.from_dict(e),
-        github_state=gh_state,
-        target_head=target_head,
-        auto_merge_live=auto_live,
-    )
+    try:
+        updated, should_disarm, head_changed, should_ask, transition_notes = transition_repair(
+            PRRecord.from_dict(e),
+            github_state=gh_state,
+            target_head=target_head,
+            auto_merge_live=auto_live,
+            kind="mechanical" if a.verb == "sync-pr" else getattr(a, "kind", "review"),
+        )
+    except Fail:
+        if auto_live and live_head != e["head"]:
+            # An unreviewed head is already live: never leave it armed when refusing.
+            disable_auto(e, notes)
+            st.save()
+        raise
     if should_disarm or (needs_push and auto_live):
         disable_auto(e, notes)
         st.save()
@@ -4261,9 +4487,9 @@ def cmd_repair_single(a, st):
     if wt and os.path.isdir(wt):
         e["worktree"] = wt
     if head_changed:
+        if should_ask:
+            e["pending_review"] = updated.head
         if strict:
-            if should_ask:
-                e["pending_review"] = updated.head
             ledger(
                 a.run,
                 "carry-log",
@@ -4302,11 +4528,13 @@ def cmd_repair_single(a, st):
 def cmd_repair(a, st):
     e, notes = st.lane(a.lane), []
     v = view(e)
+    kind = getattr(a, "kind", "review")
     updated, should_disarm, retry, transition_notes = transition_repair_pushed(
         PRRecord.from_dict(e),
         github_state=GitHubPRState(v["state"]),
         live_head=v["headRefOid"],
         auto_merge_live=v.get("autoMergeRequest") is not None,
+        kind=kind,
     )
     if should_disarm:
         disable_auto(e, notes)
@@ -4314,7 +4542,8 @@ def cmd_repair(a, st):
     e["reviewers"] = list(updated.reviewers)
     if not retry:
         e.pop("signed_off", None)
-        e.update(head=updated.head, repairs=updated.repairs)
+        # ask() clears pending_review once the request is posted or found.
+        e.update(head=updated.head, repairs=updated.repairs, pending_review=updated.head)
     notes.extend(transition_notes)
     st.save()
     ask(e, "codex", e["head"], notes)
@@ -4841,6 +5070,71 @@ def _serialize_friction_entry(entry: dict[str, Any], cap: int = FRICTION_LINE_CA
     )
 
 
+RESERVE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+RESERVE_DIGEST = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def cmd_reserve(a) -> dict[str, Any]:
+    """Record one reservation in state.json's `reservations`, under the same lock as every other write."""
+    issue = a.issue
+    if not re.fullmatch("[1-9][0-9]*", issue):
+        raise Fail("--issue takes a positive issue number", "usage")
+    fragments = list(a.fragment)
+    for label, names in (
+        ("--lane", [a.lane]),
+        ("--migration", [a.migration]),
+        ("--fragment", fragments),
+    ):
+        if not all(RESERVE_NAME.fullmatch(name) for name in names):
+            raise Fail(f"{label} takes letters, digits, dots, dashes and underscores", "usage")
+    for label, digest in (("--base", a.base), ("--predecessor", a.predecessor)):
+        if not RESERVE_DIGEST.fullmatch(digest):
+            raise Fail(f"{label} takes the full lowercase hex digest", "usage")
+    if len(set(fragments)) != len(fragments):
+        raise Fail("--fragment names the same fragment twice", "usage")
+    entry = {
+        "lane": a.lane,
+        "migration": a.migration,
+        "fragments": fragments,
+        "issue": int(issue),
+        "base": a.base,
+        "predecessor": a.predecessor,
+    }
+
+    def same(held):
+        return (
+            held.get("lane") == entry["lane"]
+            and str(held.get("migration")) == entry["migration"]
+            and sorted(map(str, held.get("fragments") or [])) == sorted(fragments)
+            and str(held.get("issue")) == issue
+            and held.get("base") == entry["base"]
+            and held.get("predecessor") == entry["predecessor"]
+        )
+
+    with State(a.run, lock_wait=LOCK_WAIT_S) as st:
+        held = st.data.setdefault("reservations", [])
+        if not isinstance(held, list) or not all(isinstance(h, dict) for h in held):
+            raise Fail(f"{st.path}: reservations is not a list of reservations", "invalid-state")
+        if recorded := next((h for h in held if same(h)), None):
+            # Print what the ledger holds, not what this call asked for.
+            return {"action": "already reserved", "reservation": recorded, "total": len(held)}
+        clashes = []
+        for h in held:
+            who = f"reserved for lane {h.get('lane')} (issue {h.get('issue')})"
+            if str(h.get("migration")) == entry["migration"]:
+                clashes.append(f"migration {entry['migration']} is {who}")
+            clashes += [
+                f"fragment {name} is {who}"
+                for name in fragments
+                if name in map(str, h.get("fragments") or [])
+            ]
+        if clashes:
+            raise Fail("; ".join(clashes), "lane-conflict")
+        held.append(entry)
+        st.save()
+        return {"action": "reserved", "reservation": entry, "total": len(held)}
+
+
 def cmd_friction(a) -> dict[str, Any]:
     """Append one opt-in friction entry without acquiring state.json.lock."""
     run_dir = os.path.abspath(a.run)
@@ -5126,6 +5420,7 @@ def drain_loop(a, folder, interval, deadline):
     failures = 0
     merged = []
     observed: dict[str, dict[str, Any]] = {}
+    busy: dict[str, float] = {}  # lane -> when this pass first found another call holding it
     while monotonic() < deadline:
         lane = None
         try:
@@ -5159,10 +5454,33 @@ def drain_loop(a, folder, interval, deadline):
                 k for k, e in prs.items() if e["status"] == "open" or e.get("cleanup_pending")
             ]
             waiting = False
-            for lane in sorted(queued) + sorted(watching):
+            lanes = sorted(queued) + sorted(watching)
+            busy = {k: v for k, v in busy.items() if k in lanes}
+            for lane in lanes:
                 read_deadline = min(deadline, monotonic() + 120)
-                with lane_operation(a.run, lane), DriveState(a.run) as st:
-                    line = drain_lane(a.run, st, folder / lane, lane)
+                try:
+                    with lane_operation(a.run, lane), DriveState(a.run) as st:
+                        line = drain_lane(a.run, st, folder / lane, lane)
+                except LaneBusy as err:
+                    # Usually the root's own publish or repair. Leave it, finish the others, retry next pass.
+                    held_s = monotonic() - busy.setdefault(lane, monotonic())
+                    if held_s < DRAIN_BUSY_LANE_S:
+                        waiting = True
+                        continue
+                    e = st.data["prs"].get(lane, {})
+                    return (
+                        {
+                            "wake": "failure",
+                            "merged": merged,
+                            "lane": lane,
+                            "head": e.get("head"),
+                            "pr": e.get("pr"),
+                            "needs": [f"{err}; still held after {int(held_s)}s"],
+                        },
+                        0,
+                        drain_outcomes(a.run, observed),
+                    )
+                busy.pop(lane, None)
                 if line is None:
                     continue
                 if line.get("state") and line.get("head"):
@@ -5218,7 +5536,7 @@ def drain_loop(a, folder, interval, deadline):
             read_deadline = None
         pause(min(delay, max(0, deadline - monotonic())))
     return (
-        {"wake": "deadline", "merged": merged},
+        {"wake": "deadline", "merged": merged} | ({"busy": sorted(busy)} if busy else {}),
         WAIT_TIMED_OUT,
         drain_outcomes(a.run, observed),
     )
@@ -5533,7 +5851,9 @@ def cli():
             "--head", required=name == "push-next", help="expected previous full SHA"
         )
         changed.add_argument("--worktree")
-        changed.set_defaults(answers=None, no_push=False)
+        changed.set_defaults(answers=None, no_push=False, kind="mechanical")
+        if name == "push-next":
+            changed.add_argument("--kind", choices=REPAIR_KINDS, default="review", help=KIND_HELP)
     for name, summary, detail in (
         (
             "status",
@@ -5673,11 +5993,14 @@ def cli():
         action="store_true",
         help="skip git push and reconcile the already-pushed live PR head on GitHub",
     )
+    rp.add_argument("--kind", choices=REPAIR_KINDS, default="review", help=KIND_HELP)
     for name, help_text in (
         ("repair-start", "disarm and hold a PR before pushing a repair"),
         ("repair-pushed", "record a pushed repair and ask Codex once"),
     ):
-        verb(name, help_text, "--lane L1").add_argument("--lane", required=True)
+        rv = verb(name, help_text, "--lane L1")
+        rv.add_argument("--lane", required=True)
+        rv.add_argument("--kind", choices=REPAIR_KINDS, default="review", help=KIND_HELP)
     arm = verb(
         "arm",
         "clear a --no-auto hold and arm the lane's pull request if its head is clear",
@@ -5734,6 +6057,26 @@ def cli():
         help="the deadline, e.g. 20m (default: the longest ci-budget in LOOP.md plus 5m); capped at 60m either way",
     )
     x.add_argument("--interval", default=f"{WAIT_INTERVAL_S}s", help="between reads (default 120s)")
+    rs = verb(
+        "reserve",
+        "record a lane's migration number and fragments in the run ledger",
+        "--lane L1 --issue 24 --migration 281 --fragment 000000001703 --base SHA --predecessor DIGEST",
+        "Under state.json.lock add one entry to `reservations`: lane, migration, fragments, issue, base and "
+        "predecessor. Refuse a migration number or fragment another reservation holds (exit 2, lane-conflict). "
+        "An identical repeat changes nothing and succeeds. It does not read the repository's own migrations. "
+        "Log a reservation only from this output.",
+    )
+    rs.add_argument("--lane", required=True)
+    rs.add_argument("--issue", required=True, help="the issue number")
+    rs.add_argument("--migration", required=True, help="the migration number, kept as a string")
+    rs.add_argument(
+        "--fragment",
+        action="append",
+        default=[],
+        help="a fragment name the lane will add; repeat for several",
+    )
+    rs.add_argument("--base", required=True, help="the base commit, full hex")
+    rs.add_argument("--predecessor", required=True, help="the predecessor digest, full hex")
     fr = verb(
         "friction",
         "append one opt-in friction entry without acquiring state.json.lock",
@@ -5809,6 +6152,13 @@ def main(argv=None):
                 print(f"recorded friction ({result['entry']['kind']}) -> {result['path']}")
                 for warning in result["warnings"]:
                     print(f"warning: {warning}", file=sys.stderr)
+            return 0
+        if a.verb == "reserve":
+            result = cmd_reserve(a)
+            if a.json:
+                show(a.verb, result, [], True)
+            else:
+                print(f"{result['action']}: {json.dumps(result['reservation'], sort_keys=True)}")
             return 0
         if a.verb == "drain":
             result, code, outcomes = cmd_drain(a)

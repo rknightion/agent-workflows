@@ -8,23 +8,24 @@ Read the repository's `AGENTS.md` and `LOOP.md`. Follow the matching appendix wh
 (`run-claude.md`, `run-pi.md` or `run-codex.md`). On another harness, map these duties
 to its native tools and record the mapping in `PLAN.md`. Stop before launch if a capability is missing.
 Use the exact line `Root: other (<harness>)` for such a root. Give a non-empty name on one line
-without parentheses or trailing text. Never start another harness to run the loop.
+without parentheses or trailing text. Never start another harness to run the loop: it would be a second root.
 
 Run without a coordinator unless the owner attaches one to watch (`run-coordinator.md`).
-A coordinator never sets a floor or approves routine work.
+A coordinator sets no floor, and routine work needs no approval from it.
 
 **Open a ready PR within a minute of each candidate return.** Arm as soon as clear. GitHub orders merges.
-Priority and phases order dispatch only. Never hold work to batch landings, share a base or wait for exact-main CI.
+Priority and phases order dispatch only. Land each change as it clears rather than holding it to batch landings, share a base or wait for exact-main CI.
 
 ## Start
 
 Start read-only audits of the named work or `label:ready` in the same turn, before asking a blocking question.
-Ask one batch, recommendation first, for implied approvals (publishing, collectors, rollouts) and initial lane cap
-(15 default, offer 6, 10, 15, 20, 25), including goal files for other harnesses. Include every foreseeable
-decision. May documented practice from named comparable products settle product questions? If authorised,
+Ask one batch, recommendation first, for deploys or releases outside the scope of the named work, destructive or
+irreversible steps and initial lane cap (15 default, offer 6, 10, 15, 20, 25), including goal files for other
+harnesses. A deploy inside that scope needs no approval. Include every foreseeable decision. May documented practice from named comparable products settle product questions? If authorised,
 lanes decide and cite it, asking only where it leaves a gap. Batch remaining questions before the owner leaves.
-Include each live `just` command, target and checkout. On Claude use [live recipes](run-reference.md#live-recipes)
-only for the owner's exact approvals in that batch.
+Include each in-scope live `just` command, target and checkout. On Claude use [live recipes](run-claude.md#live-recipes)
+only on the owner's exact words in that batch: the permission check needs them, so the batch names the recipes
+and is not a second ask.
 
 When resuming a run, keep the protocol marker in `AUTHORITY.md` unchanged.
 For a new run, create `codex/run-<YYYYMMDD>-<n>/AUTHORITY.md` with first lines `# Authority: <repo> run-<YYYYMMDD>-<n>`,
@@ -42,16 +43,18 @@ on unchanged inputs call for runner triage.
 ## Working
 
 - Publish returns first. Each pass, fill free slots (ceiling minus building lanes) from one live query for
-  `ready` and `in-progress` issues without a live lane. Recheck state and claim at dispatch. File follow-ups as
-  they arise. No lane floor. Dispatch only work leading to a merge. Leave slots empty when nothing is ready.
+  `ready` and `in-progress` issues without a live lane. Recheck state and claim at dispatch. Fix small
+  findings in the work that met them and file the rest as they arise. No lane floor. Dispatch only work
+  leading to a merge. Leave slots empty when nothing is ready.
   Use the launch cap unless `run-coordinator ceiling` sets one. See [refill](run-reference.md#refill).
 - One lane owns a feature through PR and repairs. One design pass and one review, then build or park.
   Root creates the worktree and branch `run-<YYYYMMDD>-<n>/<lane>` from fresh `origin/main` before spawning.
   Keep that branch and worktree through repairs until merge.
   Write [briefs](run-reference.md#lanes) to files and pass only paths.
   For pi, prepare a run-local `LANE.md` before dispatch. Each brief gives its `Rules:` path.
-- Lanes run format, diff check, privacy sweep, cheap lint and generators for touched packages. No test suites.
-  Resume the finished lane for CI, review or rebase repairs. Never message a running lane. After one failed
+- Lanes run format, diff check, privacy sweep, cheap lint and generators for touched packages, and the single
+  narrowest test for what they changed. Full suites and broad compiles stay with hosted CI.
+  Resume the finished lane for CI, review or rebase repairs. Never message a running lane: that starts a duplicate. After one failed
   repair the root diagnoses and re-plans before retrying.
 - Root alone pushes, merges and writes issues. No lane credentials or live changes. Move authorised deploys and
   device or browser proof to a second seat when available, otherwise a background script.
@@ -74,30 +77,31 @@ See `run-drive --help`, `run-check --help` and [landing details](run-reference.m
    proof unless protected. Prove behaviour at a real entry point beyond unit tests alone.
 3. Use the review table. Review at open. Ask Codex for behaviour and guarded changes.
    **Never arm a PR touching `guarded-paths:` without a verdict for that exact head.** Record every eligible
-   skipped re-review with `run-drive carry-review` under the [carry rules](carry-review.md).
+   skipped re-review with `run-drive carry-review` under the [carry rules](carry-review.md). Ask for every
+   other new head without approval. `run-drive` stops at six requests.
 4. Arm `gh pr merge <n> --auto --squash --match-head-commit <sha>` immediately with no hold and either
-   `Review: none` or a clear verdict. GitHub waits for required checks. Never bypass checks or force push.
+   `Review: none` or a clear verdict. GitHub waits for required checks. Never bypass checks or force push, which skips the gate or rewrites shared history.
 5. Routine retries, re-anchors, lint, format, generator fixes and base-only syncs with an exact merge tree
-   need no new approval. CI-only, lint, format, fixture, generated-file and rebase repairs sit outside
-   the two repair rounds. Review FAILs count. Then cut scope or park. [Repair limits](run-reference.md#repairs)
-   still protect tests, behaviour and guards.
+   need no new approval. Repair rounds have no cap. At six Codex requests on one PR cut scope or park.
+   [Repair limits](run-reference.md#repairs) still protect tests, behaviour and guards.
 6. Name scratch branches `<lane branch>-<kind>-never-merge` with a one-word kind, including
    `<lane branch>-baseline-never-merge` for a pinned base. Title their drafts `[never merge]`.
    After each landing run `run-check reap --run <run folder> --apply`. For multi-criterion issues use
-   `Refs #N` until a read-only explorer maps every criterion to merged code and job IDs. Turn gaps into lanes.
-   Close with an evidence comment only when every criterion has proof, otherwise release to `ready` naming gaps.
+   `Refs #N` until a read-only explorer maps every criterion to merged code and job IDs. Turn blocking gaps into lanes.
+   Close with an evidence comment once the main intent is met (about 80%, only non-blocking work left) and file
+   follow-ups for the rest, as `reference/issues.md` says. Otherwise release to `ready` naming gaps.
 
 ## Checkpoints
 
 Rewrite one numbered `RESUME.md` about every 10 minutes with standing rules, open PRs and next steps.
 Keep append-only published, armed, closed and carry-log [ledgers](run-reference.md#records) beside it.
-At about 250k context tokens write the handover and transfer to one fresh root before compaction.
+At about 250k context tokens write the handover and hand over through Orca to one fresh root before compaction.
 On pi, stay in the session and let it compact ([pi](run-pi.md)).
 
 ## Questions
 
 Proceed on reversible recommendations, log them and note in closeout. Park irreversible or destructive steps,
-spend, credentials or missing approval in `PARKED.md` with recommendations and keep going. `UNATTENDED` blocks prompts.
+credentials, and deploys or releases outside the scope of the named work in `PARKED.md` with recommendations and keep going. `UNATTENDED` blocks prompts.
 
 ## Stop
 

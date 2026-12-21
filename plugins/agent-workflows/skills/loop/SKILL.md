@@ -24,21 +24,21 @@ only when the queue runs short and no candidates await landing.
 
 ## Claude Code
 
-`claude --model claude-opus-5-5 --effort medium`
-Read `${CLAUDE_PLUGIN_ROOT}/protocol/loop/run-claude.md` and Live recipes in
+`claude --model claude-opus-5-6 --effort medium`
+Read `${CLAUDE_PLUGIN_ROOT}/protocol/loop/run-claude.md`. Look up detail in
 `${CLAUDE_PLUGIN_ROOT}/protocol/loop/run-reference.md`.
 Start read-only audit lanes before `AskUserQuestion`. Ask in one batch, recommendation first.
 Can documented practice decide? Ask for live `just` commands and checkouts.
 In Claude, use four options: 15 (default), 10, 20 and 25; name 6 in the question as free text under Other.
-Verify green main.
 
 - `codex/run-<YYYYMMDD>-<n>/` (first free)
   New `AUTHORITY.md` - `# Authority: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5`, `Root: Claude Code`.
   `CLOSEOUT.md` - `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5` (v5 runs keep `protocol: v5`),
   `## Landed` (`- #<n> <title>`), `## Parked`, `## Decisions needed`, `## Spend by role`.
-- Set `UNATTENDED` while the owner is away. Until closeout, hooks refuse questions (use `PARKED.md`) and
+- Set `UNATTENDED` if the owner is away. Until closeout, hooks refuse questions (use `PARKED.md`) and
   resume up to three times in a row unless you end with `WAITING:`. Lanes are never affected.
   Report progress alongside the next action. After `WAITING:` name a live lane or bounded wake and deadline.
-- `agent-workflows:worker`, `senior`, `reviewer`, `scout` (falsify-shared-premise on senior retries).
+- `agent-workflows:worker`, `senior` (falsify-shared-premise retries), `senior-escalation` (try 3),
+  `reviewer`, `scout`.
   A return starts with a fenced `lane-return` v3 block then prose (legacy `Status:` recorded),
   nothing rejects a return over its format.

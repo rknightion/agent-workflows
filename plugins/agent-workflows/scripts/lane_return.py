@@ -1,7 +1,7 @@
 #!/usr/bin/env python3.15
 """Observe lane returns without blocking them.
 
-For workers and seniors, both SubagentStop (`last_assistant_message`) and PreToolUse on SubagentHandback
+For workers, seniors and senior escalations, both SubagentStop (`last_assistant_message`) and PreToolUse on SubagentHandback
 count missing v3 statuses and missing check evidence in handback-gaps.jsonl. Keep the report private.
 
 SubagentStop reads the status from a leading fenced lane-return v3 block, or from a legacy `Status:` line. Branch and
@@ -9,7 +9,7 @@ commit come from the prose, not the block. Append them, one JSON line per stop, 
 `<state>/lane-returns/<session>.jsonl` (state is `$AGENT_LOOPS_STATE_DIR`, else `~/.local/state/agent-loops`).
 The root reads the return itself and repairs what it needs; the hook never sends a lane back over the
 shape of its return. A return with no recognised status is recorded with a null status. It acts only on
-the four agent-workflows roles; any fault, malformed input included, lets the stop through.
+the five agent-workflows roles; any fault, malformed input included, lets the stop through.
 """
 
 import datetime
@@ -19,8 +19,15 @@ import os
 import re
 import sys
 
-ROLES = {"agent-workflows:" + role for role in ("worker", "senior", "reviewer", "scout")}
-WRITER_ROLES = ("agent-workflows:worker", "agent-workflows:senior")
+ROLES = {
+    "agent-workflows:" + role
+    for role in ("worker", "senior", "senior-escalation", "reviewer", "scout")
+}
+WRITER_ROLES = (
+    "agent-workflows:worker",
+    "agent-workflows:senior",
+    "agent-workflows:senior-escalation",
+)
 STATE_DIR_ENV = "AGENT_LOOPS_STATE_DIR"
 SCAN_CHARS = 65536
 RETURN_OPEN = re.compile(r"\A\s*```lane-return[ \t]*\r?\n")
