@@ -97,7 +97,9 @@ Follow the repository's dispatch line, for example
 For focused workflows with matching selectors, dispatch by full SHA and pass
 `--proof COMPARATOR_SHA RED_RUN_ID GREEN_RUN_ID "expected failure"` to `open` or `publish`.
 Drain checks both checkouts and the literal failure in test output, then releases the proof hold
-when the fix passes. Review waits clear on the exact-head verdict. Supply fresh runs after a repair.
+when the fix passes. Review waits clear on the exact-head verdict. A `sync-pr` base sync keeps the proof;
+supply fresh runs after a repair. If drain cannot confirm the logs of finished runs, read both yourself, then
+`run-drive arm --lane <lane> --signed-off "<what they prove>"` releases the hold. A pending run or a wrong conclusion still holds.
 For other workflows check both job logs against the requested commits. Local runs are no proof where `LOOP.md` keeps tests in CI.
 
 Draft only a scratch or red-proof PR that never merges. Use `<lane branch>-red-never-merge` titled
@@ -156,7 +158,7 @@ red proof, integration, root inspection or a dependency: drain would publish and
   `sync-pr`, retries a cancelled required Actions run once and arms through the normal landing gate.
   It backs off on errors (`scratch/drain/errors.jsonl`) and refuses a second copy. A lane another call
   holds (your own publish, repair or status) waits for the next pass; drain reports it after 5 minutes.
-  It refuses a focused proof log it cannot confirm.
+  It reports a focused proof log it cannot confirm: see Proof for `arm --signed-off`.
 - To receive Orca mail pass the root's `--orca-run <id>` or `--terminal <handle>`. Read
   `scratch/drain/info.jsonl` next pass. Questions and subjects starting with `HOLD` wake with full bodies.
   Other wakes are failure, review finding and empty queue. Act on the result, then restart if work remains.
