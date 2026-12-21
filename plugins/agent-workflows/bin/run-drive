@@ -69,6 +69,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -634,29 +635,69 @@ class Deadline(Exception):
 
 
 read_deadline = None  # wait and drain bound subprocesses by the time left
+HOOK_LIMIT_S = 15 * 60  # a repository hook may build or test before git push or merge returns
+HOOKED_GIT = frozenset(("push", "merge", "cherry-pick"))
+
+
+def run_hooked(cmd, cwd, stdin, limit):
+    """Run git with its hooks in their own process group, so a stuck hook cannot outlive the limit."""
+    with subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="surrogateescape",
+        start_new_session=True,
+    ) as proc:
+        try:
+            out, err = proc.communicate(stdin, timeout=limit)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def run(cmd, cwd=None, check=True, stdin=None):
+    global read_deadline
     limit = None
     if read_deadline is not None:
         limit = read_deadline - monotonic()
         if limit <= 0:
             raise Deadline()
+    # Hooks take as long as the repository's checks do. That time does not count against the reads.
+    hooked = limit is not None and cmd[0] == "git" and not HOOKED_GIT.isdisjoint(cmd[1:4])
+    started = monotonic()
     try:
-        r = subprocess.run(
-            cmd,
-            cwd=cwd,
-            capture_output=True,
-            encoding="utf-8",
-            errors="surrogateescape",
-            input=stdin,
-            timeout=limit,
-            check=False,
-        )
+        if hooked:
+            r = run_hooked(cmd, cwd, stdin, HOOK_LIMIT_S)
+        else:
+            r = subprocess.run(
+                cmd,
+                cwd=cwd,
+                capture_output=True,
+                encoding="utf-8",
+                errors="surrogateescape",
+                input=stdin,
+                timeout=limit,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
+        if hooked:
+            raise Fail(
+                f"{' '.join(cmd[:4])} did not finish within {HOOK_LIMIT_S // 60}m: a hook may be stuck",
+                "not-ready",
+            )
         raise Deadline()
     except OSError as e:
         raise Fail(f"{cmd[0]}: {e}")
+    finally:
+        if hooked and read_deadline is not None:
+            read_deadline += monotonic() - started
     if check and r.returncode != 0 and cmd[0] == "git" and "push" in cmd:
         # A pre-push hook may write to either stream, and says why it refused at the end.
         said = "\n".join(s for s in (r.stdout.strip(), r.stderr.strip()) if s)
@@ -1898,6 +1939,17 @@ def read_followups(path):
     return rec
 
 
+def same_title_issue(repo, title):
+    """The URL of an issue with this title, open or closed. Search avoids listing the whole tracker."""
+    words = " ".join(re.sub(r'["\\]', " ", title).split())[:200]
+    found = gh_one(
+        *("issue", "list", "-R", repo, "--state", "all", "--limit", "100"),
+        *("--search", f'in:title "{words}"', "--json", "title,url"),
+    )
+    key = title.casefold()
+    return next((i["url"] for i in found if i["title"].strip().casefold() == key), None)
+
+
 def cmd_followups(a, st):
     rec = read_followups(a.return_file)
     items = rec.get("followups", [])
@@ -1906,17 +1958,18 @@ def cmd_followups(a, st):
     lane = st.lane(a.lane) if a.lane else st.data["prs"].get(rec.get("lane"), {})
     branch = f"`{lane['branch']}`" if lane.get("branch") else "Not recorded."
     pr = lane.get("url") or "Not opened or not recorded."
+    # The newest page covers issues that search has not indexed yet.
     existing = {
         i["title"].strip().casefold(): i["html_url"]
-        for i in gh_items(f"repos/{a.repo}/issues?state=all&per_page=100")
+        for i in gh_one("api", f"repos/{a.repo}/issues?state=all&per_page=100")
         if "pull_request" not in i
     }
     result = []
     for item in items:
         title = item["title"].strip()
         key = title.casefold()
-        if key in existing:
-            result.append({"issue": existing[key], "action": "duplicate title - not filed"})
+        if found := existing.get(key) or same_title_issue(a.repo, title):
+            result.append({"issue": found, "action": "duplicate title - not filed"})
             continue
         unmet = "\n".join(f"- {line}" for line in item["unmet"]) or "None recorded."
         refs = ", ".join(item["refs"]) or "None recorded."
@@ -2295,9 +2348,8 @@ def finish_claim(a, st, repo, number, ident):
     closed = current["state"] == "closed" and a.verb == "done"
     if "pull_request" in current or (not closed and current["state"] != "open"):
         raise Fail("expected an issue with a current claim", "not-ready")
-    who, status, _, audit = latest_claim(
-        gh_items(endpoint + "/comments?per_page=100", "--hostname", "github.com")
-    )
+    comments = gh_items(endpoint + "/comments?per_page=100", "--hostname", "github.com")
+    who, status, _, audit = latest_claim(comments)
     if (
         who not in holders
         or status not in CLAIMED
@@ -2316,7 +2368,9 @@ def finish_claim(a, st, repo, number, ident):
     else:
         body = "Evidence: " + a.evidence.strip()
         action = "closed"
-    run(["gh", "issue", "comment", *destination, "--body", body])
+    # An earlier try may have posted this evidence and then failed to close the issue.
+    if a.verb != "done" or not any((c.get("body") or "").split() == body.split() for c in comments):
+        run(["gh", "issue", "comment", *destination, "--body", body])
     if a.verb == "done":
         if not closed:
             claim_visibility(repo, visibility)
@@ -2621,9 +2675,13 @@ def proof_ready(e, run_dir, need, read_by_root=None):
     if lifecycle(e, run_dir).get("proof_at"):
         return True
     base, red, green, expected = proof["runs"]
+    fixed = proof.get(
+        "tested", e["head"]
+    )  # sync-pr moves the head without changing what was proved
+    read_by_root = read_by_root or proof.get("read_by_root")
     selectors = []
     completed = []
-    for rid, sha, conclusion in ((red, base, "failure"), (green, e["head"], "success")):
+    for rid, sha, conclusion in ((red, base, "failure"), (green, fixed, "success")):
         info = gh_one("api", f"repos/{e['repo']}/actions/runs/{rid}")
         if info.get("status") != "completed":
             return False
@@ -2659,7 +2717,9 @@ def proof_ready(e, run_dir, need, read_by_root=None):
             )
             return False
         match = path, selector
-    accepted = {"proof_signed_off": read_by_root} if read_by_root else {}
+    accepted = {}
+    if read_by_root:
+        accepted["proof_signed_off"] = proof["read_by_root"] = read_by_root
     lifecycle(e, run_dir, proof_at=max(completed), proof_ref=green, comparator_ref=red, **accepted)
     return True
 
@@ -2889,7 +2949,8 @@ def cmd_open(a, st, *, return_head=None):
             "reason": "--no-auto",
             "at": iso(now()),
         }  # sweep never arms it until run-drive arm
-    if proof and e.get("proof") != {"head": head, "runs": proof}:
+    held_proof: Any = e.get("proof") or {}
+    if proof and (held_proof.get("head"), held_proof.get("runs")) != (head, proof):
         e["proof"] = {"head": head, "runs": proof}
         e.pop("lifecycle", None)
     prior_reviewers = e["reviewers"]
@@ -2944,7 +3005,13 @@ def cmd_open(a, st, *, return_head=None):
         e["auto_merge_live"] = v.get("autoMergeRequest") is not None
     if e["reviewers"] and not is_draft:
         st.save()
-        ask(e, "codex", head, notes)
+        reviewed = None
+        if owned and not asks(e, "codex", head):
+            reviewed = codex_verdict_from(e, head, *codex_history(e))[0]
+        if reviewed:
+            notes.append(f"codex already reviewed {head[:10]} ({reviewed}): not asked again")
+        else:
+            ask(e, "codex", head, notes)
         st.save()
     claims, needs = apply_claims(a, st, pr_issue_refs(live_body, repo), "in-progress", a.lane)
     result = {
@@ -3645,8 +3712,10 @@ def stored_signoff(e, head):
     return None
 
 
-def can_arm_early(e, head, signed, metadata, kept=False):
-    """Only GitHub-required pending or unreported checks may be deferred. A merely local requirement must already pass."""
+def can_arm_early(e, head, signed, metadata, kept=False, *, diff_clear=False):
+    """Only GitHub-required pending or unreported checks may be deferred. A merely local requirement must already pass.
+
+    diff_clear: run-check land has just found nothing in the diff to refuse. Checks move, so read those again."""
     try:
         rc = run_check()
     except SystemExit:
@@ -3690,7 +3759,7 @@ def can_arm_early(e, head, signed, metadata, kept=False):
     if not (pending or deferred):
         return False
     local = rc.large_diff(metadata)
-    if not signed:
+    if not signed and not diff_clear:
         if local:
             diff = rc.oversized_diff(wt, pr, metadata, verify_rest=False)
         else:
@@ -4039,7 +4108,15 @@ def sweep_one(
             not recovery
             and rc.returncode == 4
             and bool(gate_obs.checks_pending)
-            and can_arm_early(e, head, signed, v, kept)
+            and can_arm_early(
+                e,
+                head,
+                signed,
+                v,
+                kept,
+                # land gives this code only after the diff had no hit that still needs a sign-off.
+                diff_clear=any(part.startswith("refused: checks-not-ready") for part in said),
+            )
         )
         landable = rc.returncode == 0 or early
         recovery_recheck_ok = True
@@ -4385,7 +4462,11 @@ def transition_repair_pushed(
     # the repair is recorded (a counted round, or a pending request for an uncounted one) and the head
     # has no Codex request.
     recorded = pr.repairs > 0 or pr.pending_review == pr.head
-    retry = live_head == pr.head and recorded and not pr.asks_for("codex", pr.head)
+    # An adopted entry does not say whether its review was waived, so ask.
+    reviewers = ("codex",) if pr.reviewers or pr.adopted else ()
+    retry = (
+        live_head == pr.head and recorded and bool(reviewers) and not pr.asks_for("codex", pr.head)
+    )
     if github_state != GitHubPRState.OPEN or (live_head == pr.head and not retry):
         raise Fail(
             f"#{pr.pr} is {github_state} at the recorded head {pr.head}: push the repair first",
@@ -4396,7 +4477,7 @@ def transition_repair_pushed(
         notes.append(
             f"repair round {pr.repairs} already counted: retrying the codex request for {pr.head[:10]}"
         )
-        updated = dc_replace(pr, repair_pending=False, reviewers=("codex",))
+        updated = dc_replace(pr, repair_pending=False, reviewers=reviewers)
     else:
         repairs = pr.repairs + 1 if kind == "review" else pr.repairs
         if kind != "review":
@@ -4406,8 +4487,10 @@ def transition_repair_pushed(
             head=live_head,
             repairs=repairs,
             repair_pending=False,
-            reviewers=("codex",),
+            reviewers=reviewers,
         )
+        if not reviewers:
+            notes.append("review not required: codex not asked")
     return updated, auto_merge_live, retry, tuple(notes)
 
 
@@ -4667,6 +4750,10 @@ def cmd_repair_single(a, st):
                 new=updated.head,
             )
         e.pop("signed_off", None)
+        proof = e.get("proof")
+        if a.verb == "sync-pr" and proof and proof["head"] == e["head"]:
+            # The new head is the exact merge of the proved head and main.
+            e["proof"] = {"tested": e["head"]} | proof | {"head": updated.head}
         e.update(
             head=updated.head,
             repairs=e["repairs"] if a.verb == "sync-pr" else updated.repairs,
@@ -4708,16 +4795,13 @@ def cmd_repair(a, st):
     e["reviewers"] = list(updated.reviewers)
     if not retry:
         e.pop("signed_off", None)
-        # ask() clears pending_review once the request is posted or found.
-        e.update(
-            head=updated.head,
-            repairs=updated.repairs,
-            pending_review=updated.head,
-            repaired_head=updated.head,
-        )
+        e.update(head=updated.head, repairs=updated.repairs, repaired_head=updated.head)
+        if updated.reviewers:
+            e["pending_review"] = updated.head  # ask() clears it once a request is posted or found
     notes.extend(transition_notes)
     st.save()
-    ask(e, "codex", e["head"], notes)
+    if updated.reviewers:
+        ask(e, "codex", e["head"], notes)
     return {"lane": a.lane, "pr": e["pr"], "head": e["head"], "notes": notes}, []
 
 
@@ -6187,7 +6271,7 @@ def cli():
     rp.add_argument("--kind", choices=REPAIR_KINDS, default="review", help=KIND_HELP)
     for name, help_text in (
         ("repair-start", "disarm and hold a PR before pushing a repair"),
-        ("repair-pushed", "record a pushed repair and ask Codex once"),
+        ("repair-pushed", "record a pushed repair and ask Codex once if the PR needs review"),
     ):
         rv = verb(name, help_text, "--lane L1")
         rv.add_argument("--lane", required=True)
@@ -6198,13 +6282,16 @@ def cli():
         "--lane L1",
         "Clear the lane's hold, then arm with gh pr merge --auto --squash --match-head-commit <head> if the exact "
         "head is clear (review, required checks may still be pending, no findings, run-check land). "
-        "If it is not clear the hold is still cleared and a later sweep arms it when it is.",
+        "If it is not clear the hold is still cleared and a later sweep arms it when it is. "
+        "When a finished focused proof is held because its logs cannot be confirmed, read both logs, then "
+        "use --signed-off WHY to accept them. A pending run or a wrong conclusion still holds.",
     )
     arm.add_argument("--lane", required=True)
     arm.add_argument(
         "--signed-off",
         metavar="WHY",
-        help="root sign-off, also for focused proof logs you have read; still needs a guarded head verdict",
+        help="root sign-off for land refusals, answered findings, or a finished focused proof whose logs you "
+        "have read; a guarded path still needs its exact-head verdict",
     )
     c = verb(
         "carry-review",
