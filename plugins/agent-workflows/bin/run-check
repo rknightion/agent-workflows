@@ -3288,6 +3288,20 @@ def tracker_repos(repos, extra):
     return {slug.lower(): slug for slug in slugs}.values()
 
 
+def claimed_repos(run_dir):
+    """Repositories named in the run's own claims, as run-drive records them in state.json."""
+    state = read_json_optional(os.path.join(run_dir, "state.json"))
+    if state is None:
+        return []
+    try:
+        repos = [claim["repo"] for claim in state.get("claims", {}).values()]
+        if all(SLUG.fullmatch(repo) for repo in repos):
+            return repos
+    except AttributeError, KeyError, TypeError:
+        pass
+    raise Fail("invalid claims in state.json")
+
+
 def claim_marker(comment):
     if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
         return None
@@ -3455,7 +3469,12 @@ def release_claims(a, repos):
         return []
     qualified = f"{origin}:{name}"
     failures = []
-    for slug in tracker_repos(repos, [origin, *a.tracker_repo]):
+    try:
+        claimed = claimed_repos(a.run)
+    except Fail as e:
+        claimed = []
+        emit(f"warning: cannot read the repositories the run claimed in: {e}")
+    for slug in tracker_repos(repos, [origin, *a.tracker_repo, *claimed]):
         endpoint = f"repos/{slug}/issues"
         numbers = set()
         for label in sorted(CLAIM_STATUS):
@@ -4087,7 +4106,8 @@ def parser():
         "close",
         "Check closeout and release this run's issue claims",
         "Run evidence must be landed, in a draft, patched, or expressly retained. Reaps expired evidence "
-        "under the same safety checks as reap. Releases claims for the run checkout's GitHub origin and run folder name after those checks pass. "
+        "under the same safety checks as reap. Releases claims for the run checkout's GitHub origin and run folder name after those checks pass, "
+        "in the run repositories, the --tracker-repo trackers and the repositories the run's claims name. "
         "Request a blocked release by putting "
         '"Release on close: blocked" on its own line below the Claim line.\n\n'
         'Below "## Retained evidence" in CLOSEOUT.md, list one entry per line; use a UTC expiry date '

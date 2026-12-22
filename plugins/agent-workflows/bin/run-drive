@@ -2095,7 +2095,21 @@ def has_valid_review_line(clean_body: str) -> bool:
     return False
 
 
-def validate_pr_body(body_text: str, wt: str, base: str) -> None:
+def require_evidence_line_elsewhere(body: str, repo: str) -> None:
+    """The hosted check cannot read another repository's issue, so only an Evidence line counts there."""
+    if AC_EVIDENCE_LINE.search(body):
+        return
+    for closing in AC_EVIDENCE_CLOSING.finditer(body):
+        named = re.search(r"([\w.-]+/[\w.-]+)(?:#|/issues/)\d+$", closing[0])
+        if named and named[1].casefold() != repo.casefold():
+            raise Fail(
+                "PR body closes an issue in another repository, so it needs an "
+                '"Evidence: <command and result>" line: an evidence table is not enough',
+                "invalid-input",
+            )
+
+
+def validate_pr_body(body_text: str, wt: str, base: str, repo: str) -> None:
     """Refuse before push/open when the worktree's hosted ac-evidence check would fail body_text."""
     calls, enforce_all, accepts_refs, oldest_pin = ac_evidence_workflows(wt)
     if not calls:
@@ -2116,6 +2130,7 @@ def validate_pr_body(body_text: str, wt: str, base: str) -> None:
                 f".github/workflows/ or .github/actions/; {guidance} and close the issue after merge",
                 "invalid-input",
             )
+        require_evidence_line_elsewhere(clean, repo)
         if not (AC_EVIDENCE_LINE.search(clean) or AC_EVIDENCE_HEADING.search(clean)):
             raise Fail(
                 'PR body closes an issue but has no "Evidence: <command and result>" line and no '
@@ -2229,7 +2244,7 @@ def privacy_sweep(wt, base, head, message):
     return True
 
 
-def publication_body(a, wt, head):
+def publication_body(a, wt, head, repo):
     if a.body:
         if any((a.title, a.closes, a.refs, a.task, a.evidence)):
             raise Fail("choose a body file or title and issue fields", "invalid-input")
@@ -2271,6 +2286,7 @@ def publication_body(a, wt, head):
         a.review = "Review: codex"
     body = re.sub(r"<!--.*?(?:-->|\Z)", "", "\n".join(lines[1:]), flags=re.DOTALL)
     if AC_EVIDENCE_CLOSING.search(body):
+        require_evidence_line_elsewhere(body, repo)
         if not AC_EVIDENCE_LINE.search(body) and not AC_EVIDENCE_HEADING.search(body):
             raise Fail("closing a task needs Evidence: command and result", "invalid-input")
         if any(path.startswith(AC_EVIDENCE_WORKFLOW_DIRS) for path in paths):
@@ -2770,7 +2786,7 @@ def cmd_open(a, st, *, return_head=None):
     if publishing:
         if base != "main" or info["defaultBranchRef"]["name"] != "main":
             raise Fail("publish requires base main", "invalid-branch")
-        lines, main = publication_body(a, wt, head)
+        lines, main = publication_body(a, wt, head, info["nameWithOwner"])
     else:
         lines = Path(a.body).read_text().splitlines()
     title = re.sub(r"^#+\s*", "", lines[0]).strip() if lines else ""
@@ -2847,7 +2863,7 @@ def cmd_open(a, st, *, return_head=None):
         body[at:at] = [a.review, ""] if at < len(body) else ["", a.review]
         rendered_body = "\n".join(body).strip()
         if not getattr(a, "draft", False):
-            validate_pr_body(rendered_body, wt, base)
+            validate_pr_body(rendered_body, wt, base, info["nameWithOwner"])
     origins = opening_origins(wt, base, head, a.origin)
     prior = e.get("origins") if owns_entry and owned and e["pr"] == owned[0]["number"] else None
     if prior and origins and prior != origins:

@@ -116,10 +116,17 @@ jobs:
       enforce: true
       upload-sarif: false
 
+  # Sweeps only the lines a pull request adds. The shared job fails on any other event.
+  privacy-sweep:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@463f1ee55cb1cdbcdf7886999a6187634ded6312 # v1.53.0
+
   ci-success:
     name: ci-success
     if: ${{ always() }}
-    needs: [check, plugin-validation, actionlint, zizmor]
+    needs: [check, plugin-validation, actionlint, zizmor, privacy-sweep]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -130,8 +137,11 @@ jobs:
           PLUGIN_VALIDATION: ${{ needs.plugin-validation.result }}
           ACTIONLINT: ${{ needs.actionlint.result }}
           ZIZMOR: ${{ needs.zizmor.result }}
+          PRIVACY_SWEEP: ${{ needs.privacy-sweep.result }}
+          PRIVACY_SWEEP_EXPECTED: ${{ github.event_name == 'pull_request' && 'success' || 'skipped' }}
         run: |
-          printf 'check=%s plugin-validation=%s actionlint=%s zizmor=%s\n' \
-            "$CHECK" "$PLUGIN_VALIDATION" "$ACTIONLINT" "$ZIZMOR"
+          printf 'check=%s plugin-validation=%s actionlint=%s zizmor=%s privacy-sweep=%s\n' \
+            "$CHECK" "$PLUGIN_VALIDATION" "$ACTIONLINT" "$ZIZMOR" "$PRIVACY_SWEEP"
           test "$CHECK" = success && test "$PLUGIN_VALIDATION" = success &&
-            test "$ACTIONLINT" = success && test "$ZIZMOR" = success
+            test "$ACTIONLINT" = success && test "$ZIZMOR" = success &&
+            test "$PRIVACY_SWEEP" = "$PRIVACY_SWEEP_EXPECTED"
