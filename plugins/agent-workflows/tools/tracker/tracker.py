@@ -63,6 +63,7 @@ STATE_REASONS = {"completed": "completed", "not-planned": "not_planned", "duplic
 ID_MAP_PATH = ".github/tracker/id-map.json"  # written by a separate import tool (not part of this distribution) and committed
 LEGACY_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+(?:\.[0-9]+)*")
 REPO_SHAPE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+PR_SHAPE = re.compile(rf"(?:{REPO_SHAPE.pattern}#)?[1-9][0-9]*")
 MAX_TEXT = 60000  # GitHub's comment and body limit is 65,536 characters
 PAGES = 100  # the most pages of 100 read in one listing; a listing that fills them is an error, never the whole of it
 USAGE, REFUSED, GITHUB = 2, 3, 4
@@ -94,6 +95,13 @@ class Partial(Exception):
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Fail(USAGE, "bad command line; see tracker --help")
+
+
+def pull_request_ref(value):
+    """The reference --pr writes: a bare number gains "#"; OWNER/REPO#N is written as given."""
+    if not PR_SHAPE.fullmatch(value):
+        raise argparse.ArgumentTypeError("a pull request is N or OWNER/REPO#N")
+    return value if "#" in value else f"#{value}"
 
 
 def criteria_lines(body):
@@ -915,12 +923,12 @@ class Tracker:
         evidence = self._read_text(args.why, args.evidence_file, "evidence")
         if (evidence is None or not evidence.strip()) and args.pr:
             evidence = (
-                f"Closed by pull request #{args.pr}."  # the merged pull request is the evidence
+                f"Closed by pull request {args.pr}."  # the merged pull request is the evidence
             )
         if evidence is None or not evidence.strip():
             raise Fail(
                 USAGE,
-                "close needs evidence: --pr N, --why TEXT or --evidence-file PATH (the merged pull request "
+                "close needs evidence: --pr REF, --why TEXT or --evidence-file PATH (the merged pull request "
                 "or commit, and any acceptance criterion left unmet); nothing was sent",
             )
         issue = self._target(args.number)
@@ -928,7 +936,7 @@ class Tracker:
             return {"number": args.number, "state": "closed", "changed": False}
         lines = [f"Closed as {args.reason}."]
         if args.pr:
-            lines.append(f"Pull request: #{args.pr}")
+            lines.append(f"Pull request: {args.pr}")
         lines += ["", evidence.strip()]
         try:
             open_criteria = [
@@ -1134,7 +1142,9 @@ def build_parser():
     p = add("close", "close an issue with an evidence comment")
     p.add_argument("number", type=int)
     p.add_argument(
-        "--pr", type=int, help="the pull request that did the work, named in the comment"
+        "--pr",
+        type=pull_request_ref,
+        help="the pull request that did the work, N or OWNER/REPO#N, named in the comment",
     )
     p.add_argument("--reason", choices=sorted(STATE_REASONS), default="completed")
     p.add_argument(

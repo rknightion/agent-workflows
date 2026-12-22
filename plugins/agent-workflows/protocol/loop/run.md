@@ -54,6 +54,8 @@ on unchanged inputs call for runner triage.
   For pi, prepare a run-local `LANE.md` before dispatch. Each brief gives its `Rules:` path.
 - Lanes run format, diff check, privacy sweep, cheap lint and generators for touched packages, and the single
   narrowest test for what they changed. Full suites and broad compiles stay with hosted CI.
+  Run each check once. Repeat it only after you change something it covers, or after a failure.
+  No benchmarks unless the acceptance asks for them.
   Resume the finished lane for CI, review or rebase repairs. Never message a running lane: that starts a duplicate. After one failed
   repair the root diagnoses and re-plans before retrying.
 - Root alone pushes, merges and writes issues. No lane credentials or live changes. Move authorised deploys and

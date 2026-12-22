@@ -9,6 +9,7 @@ public tree's tests/ directory.
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -179,6 +180,15 @@ class AskGate(GateCase):
     def test_unattended_the_root_is_refused_and_told_to_park(self):
         self.leave()
         self.assertDenied(self.ask())
+
+    def test_a_session_told_to_leave_the_run_files_puts_the_question_in_its_reply(self):
+        self.leave()
+        reason = self.assertDenied(self.ask())
+        self.assertIn(
+            "If you neither started nor took over this run, do not touch its UNATTENDED, PARKED.md "
+            "or CLOSEOUT.md and put the question in your reply.",
+            reason,
+        )
 
     def test_back_again_the_prompt_works(self):
         self.leave()
@@ -394,6 +404,21 @@ class StopGate(GateCase):
         self.assertIsNone(self.stop(active=True))
         # A new turn starts a new chain.
         self.assertHeld(self.stop(active=False), 1)
+
+    def test_a_session_told_to_leave_the_run_files_can_end_its_turn(self):
+        self.leave()
+        out = self.stop()
+        self.assertHeld(out, 1)
+        self.assertIn(
+            "If you neither started nor took over this run, do not touch its UNATTENDED, PARKED.md "
+            "or CLOSEOUT.md and end your reply with the line `",
+            out["reason"],
+        )
+        suggested = re.search(r"`(WAITING: [^`]+)`", out["reason"])
+        if suggested is None:
+            self.fail("the stop message suggests no WAITING line")
+        self.assertEqual(suggested[1], "WAITING: not this run's root")
+        self.assertIsNone(self.stop(active=True, last=suggested[1]))
 
     def test_a_waiting_line_ends_the_turn(self):
         self.leave()

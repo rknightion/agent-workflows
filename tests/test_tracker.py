@@ -1285,6 +1285,24 @@ class Close(Base):
             (data["state"], self.gh.writes()[1]["body"]["state"]), ("closed", "closed")
         )
 
+    def test_close_names_a_pull_request_in_another_repository_as_given(self):
+        self.routes()
+        code, _, err = self.run_cmd("close", "5", "--pr", "acme/other-repo.x#12")
+        self.assertEqual(code, 0, err)
+        text = self.gh.writes()[0]["body"]["body"]
+        self.assertIn("Pull request: acme/other-repo.x#12\n", text)
+        self.assertIn("Closed by pull request acme/other-repo.x#12.", text)
+
+    def test_close_refuses_a_malformed_pull_request_before_any_call(self):
+        bad = ("", "0", "-1", "#12", "abc", "other#12", "acme/other#", "acme/other#0",
+               "a/b/c#1", "acme/other#12 x", "https://github.com/acme/other/pull/12")  # fmt: skip
+        for value in bad:
+            with self.subTest(value=value):
+                code, data, err = self.run_cmd("close", "5", f"--pr={value}", "--why", "done")
+                self.assertEqual((code, data), (2, None))
+                self.assertIn("bad command line", err)
+        self.assertEqual(self.gh.calls(), [])
+
     def test_close_refuses_empty_evidence_before_any_call(self):
         for argv in (["close", "5"], ["close", "5", "--why", "   "]):
             with self.subTest(argv=argv):

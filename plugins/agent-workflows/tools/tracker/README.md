@@ -49,7 +49,8 @@ writing verb reads the issue first and refuses (exit 3) a number that is a pull 
   write and refuses (exit 3) if it changed, writes the body and fails unless the answer reads back ticked. An already-ticked box writes nothing.
 - **close `<n> [--pr P] [--why TEXT | --evidence-file F] [--reason completed|not-planned|duplicate]`**: posts the
   evidence comment (the reason, the pull request when given, the evidence text and any acceptance criterion left
-  unticked) and then closes the issue with that state reason. `--pr P` alone is enough: the comment says the issue
+  unticked) and then closes the issue with that state reason. `P` is a number in this repository or `OWNER/REPO#N` for a pull
+  request elsewhere, written as given; any other value is refused (exit 2) before any call. `--pr P` alone is enough: the comment says the issue
   was closed by that pull request. With neither `--pr` nor evidence text it is refused (exit 2) before any call.
   It does not require or read a pull request. An issue already closed is left alone.
 - **legacy `<ID>`**: the issue a legacy Backlog id became, from the committed `.github/tracker/id-map.json`.

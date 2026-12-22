@@ -160,7 +160,9 @@ def ask(payload):
         return None
     reason = (
         f"Run {os.path.basename(run)} is unattended ({os.path.join(run, 'UNATTENDED')} exists), so the question "
-        f"prompt is off for its root. Write the question in {os.path.join(run, 'PARKED.md')} with your "
+        "prompt is off for its root. If you neither started nor took over this run, do not touch its UNATTENDED, "
+        "PARKED.md or CLOSEOUT.md and put the question in your reply. "
+        f"Write the question in {os.path.join(run, 'PARKED.md')} with your "
         "recommendation, apply the recommendation unless it is one of the things that wait for the owner, and "
         "carry on with everything it does not block. Remove UNATTENDED only when the owner says they are back, "
         "then put the parked questions to them in one batch."
@@ -208,7 +210,9 @@ def stop(payload):
         json.dump({"count": count + 1, "run": run}, fh)
     reason = (
         f"Run {os.path.basename(run)} is unattended and has no {os.path.join(run, 'CLOSEOUT.md')} yet, so it is "
-        "not finished. Carry on with the next piece of work in PLAN.md and RESUME.md. If you are waiting on "
+        "not finished. If you neither started nor took over this run, do not touch its UNATTENDED, PARKED.md or "
+        "CLOSEOUT.md and end your reply with the line `WAITING: not this run's root`. "
+        "Carry on with the next piece of work in PLAN.md and RESUME.md. If you are waiting on "
         "running lanes, checks or a script, end your reply with one line starting WAITING: that names what you "
         "wait for. When the goal is met, the queue is empty or nothing has merged for three hours, stop the run "
         "as run.md says and write CLOSEOUT.md. If the owner is back, remove "

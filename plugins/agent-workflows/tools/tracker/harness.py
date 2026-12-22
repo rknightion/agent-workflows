@@ -65,6 +65,9 @@ class FakeGh:
             "HOME": str(self.root),
             "TRACKER_REPO": REPO,
         }
+        # A runner's Python can need this to load its own shared library.
+        if "LD_LIBRARY_PATH" in os.environ:
+            env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
         env.update(extra)
         return env
 
