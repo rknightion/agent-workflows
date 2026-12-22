@@ -42,7 +42,7 @@ jobs:
           python3 --version
           python3 -c 'import os, sys; v = "%d.%d" % sys.version_info[:2]; sys.exit(0 if v == os.environ["EXPECTED"] else f"python3 is {v}, expected the matrix version")'
 
-      - uses: rknightion/.github/.github/actions/setup-uv@463f1ee55cb1cdbcdf7886999a6187634ded6312 # v1.53.0
+      - uses: rknightion/.github/.github/actions/setup-uv@372c8826a51ed14dd372725bb7fbe61ccb594250 # v1.54.0
 
       - name: Sync locked Python tools
         run: uv sync --locked --python "$(command -v python3)"
@@ -104,14 +104,14 @@ jobs:
   actionlint:
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/actionlint.yml@463f1ee55cb1cdbcdf7886999a6187634ded6312 # v1.53.0
+    uses: rknightion/.github/.github/workflows/actionlint.yml@372c8826a51ed14dd372725bb7fbe61ccb594250 # v1.54.0
 
   zizmor:
     permissions:
       contents: read
       actions: read
       security-events: write # Required by the reusable even with SARIF upload off.
-    uses: rknightion/.github/.github/workflows/zizmor.yml@463f1ee55cb1cdbcdf7886999a6187634ded6312 # v1.53.0
+    uses: rknightion/.github/.github/workflows/zizmor.yml@372c8826a51ed14dd372725bb7fbe61ccb594250 # v1.54.0
     with:
       enforce: true
       upload-sarif: false
@@ -121,7 +121,7 @@ jobs:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@463f1ee55cb1cdbcdf7886999a6187634ded6312 # v1.53.0
+    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@372c8826a51ed14dd372725bb7fbe61ccb594250 # v1.54.0
 
   ci-success:
     name: ci-success
