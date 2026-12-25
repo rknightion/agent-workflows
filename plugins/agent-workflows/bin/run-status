@@ -48,6 +48,7 @@ AUTHORITY = re.compile(rf"# Authority: \S+ ({RUN_NAME.pattern})")
 SECTION = re.compile(r"^(#{1,2})[ \t]+(\S.*?)(?:[ \t]+#+)?[ \t]*$")
 CLOSEOUT_SECTIONS = {"Landed": "landed", "Parked": "parked", "Decisions needed": "decisions"}
 READ_LIMIT = 9  # Leave room for interpreter start and process exit in the caller's 10 s budget.
+GIT_LIMIT = 2  # For the local origin lookup; the tests raise it in their copy.
 
 
 class StatusError(Exception):
@@ -93,7 +94,7 @@ def github_repo(remote):
 
 def origin(checkout):
     try:
-        result = command(["git", "-C", str(checkout), "remote", "get-url", "origin"], 2)
+        result = command(["git", "-C", str(checkout), "remote", "get-url", "origin"], GIT_LIMIT)
     except subprocess.TimeoutExpired:
         raise StatusError("git remote get-url timed out") from None
     except OSError, UnicodeError:
@@ -125,8 +126,11 @@ LAST_MERGED_Q = (
 )
 
 MAIN_Q = (
-    "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid "
-    "... on Commit{statusCheckRollup{state}}}}}}"
+    "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{"
+    "... on Commit{history(first:20){nodes{oid statusCheckRollup{state contexts(first:100){"
+    "pageInfo{hasNextPage} nodes{__typename "
+    "... on CheckRun{name status conclusion startedAt checkSuite{conclusion workflowRun{workflow{name}}}} "
+    "... on StatusContext{state}}}}}}}}}}}"
 )
 
 
@@ -209,19 +213,74 @@ def last_merged(repo, deadline):
         after = cursor
 
 
+def commit_state(rollup):
+    """GitHub's rollup state for one commit, except that a cancelled run is not a failure.
+
+    None means cancelled runs left the commit without a verdict. A check list this read cannot
+    see whole keeps GitHub's answer."""
+    state = rollup["state"]
+    if state not in ("FAILURE", "ERROR"):
+        return state
+    contexts = rollup["contexts"]
+    if contexts["pageInfo"]["hasNextPage"]:
+        return state
+    failed = running = False
+    cancelled, finished = [], {}
+    for node in contexts["nodes"]:
+        if node["__typename"] == "StatusContext":
+            failed |= node["state"] in ("FAILURE", "ERROR")
+            running |= node["state"] in ("PENDING", "EXPECTED")
+            continue
+        suite = node["checkSuite"]
+        workflow = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
+        key, started = (workflow, node["name"]), node["startedAt"] or ""
+        # A cancelled run's summary job fails because its legs were cancelled, so ask the suite too.
+        if "CANCELLED" in (node["conclusion"], suite["conclusion"]):
+            cancelled.append((key, started))
+        elif node["status"] != "COMPLETED":
+            running = True
+        elif node["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            finished[key] = max(started, finished.get(key, ""))
+        else:
+            failed = True
+    if failed:
+        return "FAILURE"
+    if running:
+        return "PENDING"
+    if not cancelled:
+        return state
+    return "SUCCESS" if all(finished.get(key, "") > at for key, at in cancelled) else None
+
+
+def main_verdict(commits):
+    """The head's state; when cancelled runs hide it, the newest older commit that has a verdict."""
+    head = commits[0]["statusCheckRollup"]
+    if head is None:
+        return None
+    state = commit_state(head)
+    if state is not None:
+        return state
+    for commit in commits[1:]:
+        rollup = commit["statusCheckRollup"]
+        state = commit_state(rollup) if rollup else None
+        if state in ("SUCCESS", "FAILURE", "ERROR"):
+            return state
+    return "NO_VERDICT"
+
+
 def main_state(repo, deadline):
     repository = graphql(MAIN_Q, repo, deadline)
     if not isinstance(repository, dict):
         return None
     try:
         ref = repository["defaultBranchRef"]
-        rollup = ref["target"]["statusCheckRollup"]
+        commits = ref["target"]["history"]["nodes"]
         return {
             "branch": ref["name"],
-            "head": ref["target"]["oid"],
-            "state": rollup["state"] if rollup else None,
+            "head": commits[0]["oid"],
+            "state": main_verdict(commits),
         }
-    except KeyError, TypeError:
+    except AttributeError, IndexError, KeyError, TypeError:
         return None
 
 

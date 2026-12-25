@@ -14,13 +14,17 @@ stderr (the status a Claude Code hook treats as a block).
 import argparse
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 PROJECT_READS = {"list", "view", "item-list", "field-list"}
-GUARDED_PATH = re.compile(r"(?:^|/)(?:projectsV2|projects)(?:/|\?|$)")
+GUARDED_PATH = re.compile(r"(?:^|/)(?:projectsV2|projects)(?:/|$)", re.IGNORECASE)
+GRAPHQL_PATH = re.compile(r"(?:^|/)graphql$", re.IGNORECASE)
+URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 PROJECT_MUTATION = re.compile(
     r"project(?:v2|card|column)|(?:create|update|delete|close|copy|link|unlink)project",
     re.IGNORECASE,
@@ -379,13 +383,15 @@ def _program(tokens):
     return None, []
 
 
-def _graphql_mutates(fields, has_input, inputs):
+def _graphql_mutates(fields, inputs):
     for key, value in fields:
         if key == "query":
             if value.startswith("@"):
+                if value == "@-":
+                    return True
                 try:
                     value = Path(value[1:]).read_text(encoding="utf-8")
-                except OSError:
+                except OSError, ValueError:
                     return True
             if re.search(r"\bmutation\b", value, re.IGNORECASE) and PROJECT_MUTATION.search(value):
                 return True
@@ -394,11 +400,24 @@ def _graphql_mutates(fields, has_input, inputs):
             return True  # a query on stdin cannot be read here
         try:
             text = Path(path).read_text(encoding="utf-8")
-        except OSError:
+        except OSError, ValueError:
             return True
         if re.search(r"\bmutation\b", text, re.IGNORECASE) and PROJECT_MUTATION.search(text):
             return True
     return False
+
+
+def _api_path(endpoint):
+    """Return the normalised path part of a gh api endpoint argument."""
+    try:
+        parsed = (
+            urlsplit(endpoint)
+            if URL_SCHEME.match(endpoint)
+            else urlsplit("/" + endpoint.lstrip("/"))
+        )
+    except ValueError:
+        return ""
+    return posixpath.normpath("/" + unquote(parsed.path).lstrip("/"))
 
 
 def _gh_api(args):
@@ -434,10 +453,13 @@ def _gh_api(args):
         else:
             path = path or arg
             index += 1
-    if path and re.search(r"(?:^|/)graphql/?$", path):
-        return _graphql_mutates(fields, bool(inputs), inputs)
+    if not path:
+        return False
+    api_path = _api_path(path)
+    if GRAPHQL_PATH.search(api_path):
+        return _graphql_mutates(fields, inputs)
     effective = method or ("POST" if has_fields else "GET")
-    return effective != "GET" and bool(path and GUARDED_PATH.search(path))
+    return effective != "GET" and bool(GUARDED_PATH.search(api_path))
 
 
 def _gh(args):

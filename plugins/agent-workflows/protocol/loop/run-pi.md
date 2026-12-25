@@ -1,7 +1,9 @@
 # Runs on pi
 
-- **Root.** Launch with `loop-pi`: `gpt-6.3-astra` at high. Guard refuses model/thinking overrides. Write `Root: pi` in
-  `AUTHORITY.md`.
+- **Root.** Launch with `loop-pi`: `gpt-6.3-astra` at high. Guard refuses model overrides on `subagent` calls and models
+  outside the family. The owner may change the root's effort via `/thinking` or `Shift+Tab` (shown on the panel root
+  line and preserved across compaction, `/resume`, and `loop-pi --resume`), while lanes keep the effort pinned in their
+  agent files. Write `Root: pi` in `AUTHORITY.md`.
 - **Launch.** pi has no `/loop` or run command: a launch prompt is plain text with no leading `/`, opening
   `Run protocol v5.5: read <plugin root>/protocol/loop/run.md and run-pi.md, then <goal> in codex/run-<YYYYMMDD>-<n>/.`
   Include exactly one run path so the idle nudge sees closeout. Error recovery uses `LOOP_PI_RUN_DIR`.

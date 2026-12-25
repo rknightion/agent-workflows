@@ -221,16 +221,6 @@ class SweepTests(unittest.TestCase):
         self.assertNotIn("gmail", repr(hit))
         self.assertIsInstance(hit.start, int)
 
-    def test_new_hits_ignores_what_a_baseline_already_holds(self):
-        baseline = "old 8.8.4.4 here"
-        self.assertEqual(textsafe.new_hits(baseline + " more", baseline), [])
-        self.assertEqual(
-            [h.kind for h in textsafe.new_hits(baseline + " 8.8.4.5", baseline)], ["address"]
-        )
-        self.assertEqual(
-            [h.kind for h in textsafe.new_hits(baseline + " 8.8.4.4", baseline)], ["address"]
-        )
-
 
 class PatternFileTests(unittest.TestCase):
     """The identifier patterns live in one file (the shipped generic list, or TRACKER_IDENTIFIER_PATTERNS); the code holds none."""
@@ -277,8 +267,6 @@ class PatternFileTests(unittest.TestCase):
         self.point_at(None)
         with self.assertRaises(textsafe.SweepUnavailable):
             textsafe.sweep("clean text")
-        with self.assertRaises(textsafe.SweepUnavailable):
-            textsafe.new_hits("clean text", "")
 
     def test_a_file_with_no_patterns_fails_closed(self):
         for content in ("", "\n\n", "# only a comment\n\n"):

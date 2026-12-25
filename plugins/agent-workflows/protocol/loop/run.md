@@ -78,8 +78,8 @@ See `run-drive --help`, `run-check --help` and [landing details](run-reference.m
    together on pushed refs. Use a draft never-merge PR only for PR-only checks. New features need no red
    proof unless protected. Prove behaviour at a real entry point beyond unit tests alone.
 3. Use the review table. Review at open. Ask Codex for behaviour and guarded changes.
-   **Never arm a PR touching `guarded-paths:` without a verdict for that exact head.** Record every eligible
-   skipped re-review with `run-drive carry-review` under the [carry rules](carry-review.md). Ask for every
+   **Never arm a PR touching `guarded-paths:` without a verdict for that exact head, or one `run-drive` carried
+   to an identical diff.** Record every eligible skipped re-review with `run-drive carry-review` under the [carry rules](carry-review.md). Ask for every
    other new head without approval. `run-drive` stops at six requests.
 4. Arm `gh pr merge <n> --auto --squash --match-head-commit <sha>` immediately with no hold and either
    `Review: none` or a clear verdict. GitHub waits for required checks. Never bypass checks or force push, which skips the gate or rewrites shared history.

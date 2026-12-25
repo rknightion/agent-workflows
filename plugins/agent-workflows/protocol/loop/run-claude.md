@@ -18,6 +18,9 @@ Appendix to `run.md`.
   unnamed, in the background, with a `description` of `<lane> <task>`. A return arrives as a task notification;
   once the agent has finished, send a repair to the same agent with `SendMessage`. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (50) is a backstop on
   Agent-tool spawns, read-only lanes included; a resume takes a slot unchecked. The run ceiling still governs.
+- **Lane skills.** Every role except `scout` starts with `repo-conventions`, plus `audit-tests` for `reviewer` and `write-tests`
+  for the others. They come from the project you started the root in, or from the installed plugins if it has none, never
+  from the lane's worktree. A repository's `AGENTS.md` still wins. A session keeps the plugin version it loaded until `/reload-plugins` or a restart.
 - **Third attempt.** Give a task to a fresh `senior-escalation` (a `senior` at high effort) only after two failed attempts,
   the second by a `senior`. Name both failures and the premise they shared in its brief. It gets one attempt: if that
   fails, split or park. A review round or a CI repair that is making progress is not a failed attempt.

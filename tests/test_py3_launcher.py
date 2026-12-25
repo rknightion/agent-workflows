@@ -207,6 +207,75 @@ class Launcher(unittest.TestCase):
                 self.assert_skipped(self.hook(UV_RESULT=str(path)))
                 self.assertFalse(self.marker.exists())
 
+    def test_path_virtual_env_python_is_skipped_for_next_interpreter(self):
+        repo = self.root / "project"
+        venv_bin = repo / ".venv/bin"
+        outside = self.root / "outside"
+        outside_bin = outside / "bin"
+        outside.mkdir()
+        (outside / "pyvenv.cfg").write_text("version = 3.15.0\n", encoding="utf-8")
+        self.python(self.bin / "python3.15", "path")
+        for label, stub_bin in (("venv", venv_bin), ("pyvenv_cfg", outside_bin)):
+            marker = self.root / f"marker-py-{label}"
+            self.stub(stub_bin / "python3.15", f'#!/bin/sh\n: > "{marker}"\n')
+            for mode, run, expected in (
+                ("hook", self.hook, f"path|{self.script} ask|payload\n"),
+                (
+                    "tool",
+                    lambda **env: self.run_launcher(str(self.script), **env),
+                    f"path|{self.script}|payload\n",
+                ),
+            ):
+                with self.subTest(env=label, mode=mode):
+                    marker.unlink(missing_ok=True)
+                    result = run(cwd=repo, PATH=f"{stub_bin}:{self.bin}")
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+
+    def test_path_virtual_env_uv_is_skipped_for_next_uv(self):
+        repo = self.root / "project"
+        venv_bin = repo / ".venv/bin"
+        outside = self.root / "outside"
+        outside_bin = outside / "bin"
+        outside.mkdir()
+        (outside / "pyvenv.cfg").write_text("version = 3.15.0\n", encoding="utf-8")
+        self.python(self.managed, "managed")
+        self.stub(self.bin / "uv", UV_STUB)
+        for label, stub_bin in (("venv", venv_bin), ("pyvenv_cfg", outside_bin)):
+            marker = self.root / f"marker-uv-{label}"
+            self.stub(stub_bin / "uv", f'#!/bin/sh\n: > "{marker}"\n')
+            for mode, run, expected in (
+                ("hook", self.hook, f"managed|{self.script} ask|payload\n"),
+                (
+                    "tool",
+                    lambda **env: self.run_launcher(str(self.script), **env),
+                    f"managed|{self.script}|payload\n",
+                ),
+            ):
+                with self.subTest(env=label, mode=mode):
+                    marker.unlink(missing_ok=True)
+                    result = run(cwd=repo, PATH=f"{stub_bin}:{self.bin}")
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+
+    def test_path_virtual_env_only_skips_hook(self):
+        repo = self.root / "project"
+        venv_bin = repo / ".venv/bin"
+        outside = self.root / "outside"
+        outside_bin = outside / "bin"
+        outside.mkdir()
+        (outside / "pyvenv.cfg").write_text("version = 3.15.0\n", encoding="utf-8")
+        for label, stub_bin in (("venv", venv_bin), ("pyvenv_cfg", outside_bin)):
+            marker = self.root / f"marker-only-{label}"
+            self.stub(stub_bin / "python3.15", f'#!/bin/sh\n: > "{marker}"\n')
+            with self.subTest(env=label):
+                marker.unlink(missing_ok=True)
+                result = self.hook(cwd=repo, PATH=str(stub_bin))
+                self.assertFalse(marker.exists())
+                self.assert_skipped(result)
+
     @unittest.skipUnless(shutil.which("uv"), "needs a real uv")
     def test_real_uv_never_runs_a_hostile_repository(self):
         repo = self.hostile_repository()
