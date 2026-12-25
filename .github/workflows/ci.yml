@@ -123,10 +123,17 @@ jobs:
       contents: read
     uses: rknightion/.github/.github/workflows/privacy-sweep.yml@257cc4ef4873e83d71b3f6b764a94ced14d95bc9 # v1.65.1
 
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: rknightion/.github/.github/workflows/dependency-review.yml@257cc4ef4873e83d71b3f6b764a94ced14d95bc9 # v1.65.1
+
   ci-success:
     name: ci-success
     if: ${{ always() }}
-    needs: [check, plugin-validation, actionlint, zizmor, privacy-sweep]
+    needs: [check, plugin-validation, actionlint, zizmor, privacy-sweep, dependency-review]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -138,10 +145,12 @@ jobs:
           ACTIONLINT: ${{ needs.actionlint.result }}
           ZIZMOR: ${{ needs.zizmor.result }}
           PRIVACY_SWEEP: ${{ needs.privacy-sweep.result }}
-          PRIVACY_SWEEP_EXPECTED: ${{ github.event_name == 'pull_request' && 'success' || 'skipped' }}
+          DEPENDENCY_REVIEW: ${{ needs.dependency-review.result }}
+          PR_ONLY_EXPECTED: ${{ github.event_name == 'pull_request' && 'success' || 'skipped' }}
         run: |
-          printf 'check=%s plugin-validation=%s actionlint=%s zizmor=%s privacy-sweep=%s\n' \
-            "$CHECK" "$PLUGIN_VALIDATION" "$ACTIONLINT" "$ZIZMOR" "$PRIVACY_SWEEP"
+          printf 'check=%s plugin-validation=%s actionlint=%s zizmor=%s privacy-sweep=%s dependency-review=%s\n' \
+            "$CHECK" "$PLUGIN_VALIDATION" "$ACTIONLINT" "$ZIZMOR" "$PRIVACY_SWEEP" "$DEPENDENCY_REVIEW"
           test "$CHECK" = success && test "$PLUGIN_VALIDATION" = success &&
             test "$ACTIONLINT" = success && test "$ZIZMOR" = success &&
-            test "$PRIVACY_SWEEP" = "$PRIVACY_SWEEP_EXPECTED"
+            test "$PRIVACY_SWEEP" = "$PR_ONLY_EXPECTED" &&
+            test "$DEPENDENCY_REVIEW" = "$PR_ONLY_EXPECTED"

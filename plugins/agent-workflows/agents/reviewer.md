@@ -5,6 +5,7 @@ model: claude-sonnet-5-6
 effort: high
 tools: Read, Grep, Glob, LSP, Bash, Monitor, TaskStop, WebFetch, WebSearch, ToolSearch, Skill, SendMessage, SubagentHandback, mcp__firecrawl__firecrawl_developer_search, mcp__firecrawl__firecrawl_scrape, mcp__firecrawl__firecrawl_map
 disallowedTools: Edit, Write, NotebookEdit
+skills: [repo-conventions, audit-tests]
 experimental:
   cacheTtl: 1h
 ---

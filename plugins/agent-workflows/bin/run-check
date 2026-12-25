@@ -2,21 +2,53 @@
 ''''unset py u found
 ok() {
   case "$1" in
-    /*) [ -x "$1" ] && "$1" -c 'import sys; sys.exit(sys.version_info < (3, 15))' 2>/dev/null ;;
+    /*) [ -f "$1" ] && [ -x "$1" ] && "$1" -c 'import sys; sys.exit(sys.version_info < (3, 15))' 2>/dev/null ;;
     *) return 1 ;;
   esac
 }
-safe() {
-  case "$1" in /*) ;; *) return 1 ;; esac
-  d=$PWD
+safepath() {
+  c=$1
+  n=0
   while :; do
-    case "$1" in "$d"/.venv/*) return 1 ;; esac
-    [ "$d" = / ] && break
-    d=${d%/*}
-    d=${d:-/}
+    case "$c" in /*) ;; *) return 1 ;; esac
+    case "$c" in */.venv/*) return 1 ;; esac
+    case "${VIRTUAL_ENV-}" in
+      /*)
+        ve=${VIRTUAL_ENV%/}
+        case "$c" in "$ve"/*) return 1 ;; esac ;;
+    esac
+    pd=${c%/*}
+    pd=${pd:-/}
+    [ -e "$pd/pyvenv.cfg" ] && return 1
+    [ -e "$pd/../pyvenv.cfg" ] && return 1
+    pd=$(CDPATH= cd -P -- "$pd" 2>/dev/null && pwd -P) || return 1
+    case "$pd/" in */.venv/*) return 1 ;; esac
+    [ -e "$pd/pyvenv.cfg" ] && return 1
+    [ -e "$pd/../pyvenv.cfg" ] && return 1
+    if [ -n "${VIRTUAL_ENV-}" ]; then
+      if ve=$(CDPATH= cd -P -- "$VIRTUAL_ENV" 2>/dev/null && pwd -P); then
+        ve=${ve%/}
+        case "$pd/" in "$ve"/*) return 1 ;; esac
+      fi
+    fi
+    [ -L "$c" ] || return 0
+    n=$((n + 1))
+    [ "$n" -le 40 ] || return 1
+    if [ -x /usr/bin/readlink ]; then
+      lnk=$(/usr/bin/readlink "$c" 2>/dev/null) || return 1
+    elif [ -x /bin/readlink ]; then
+      lnk=$(/bin/readlink "$c" 2>/dev/null) || return 1
+    else
+      return 1
+    fi
+    case "$lnk" in
+      /*) c=$lnk ;;
+      *) c=$pd/$lnk ;;
+    esac
   done
-  case "$1" in "${VIRTUAL_ENV:-/nonexistent}"/*) return 1 ;; esac
-  ok "$1"
+}
+safe() {
+  safepath "$1" && ok "$1"
 }
 inpath() {
   rest=$PATH:
@@ -29,15 +61,15 @@ inpath() {
   done
   return 1
 }
-inpath python3.15 ok && py=$found
+inpath python3.15 safe && py=$found
 if [ -z "${py-}" ]; then
   for p in /opt/homebrew/bin/python3.15 /home/linuxbrew/.linuxbrew/bin/python3.15; do
-    ok "$p" && { py=$p; break; }
+    safe "$p" && { py=$p; break; }
   done
 fi
-[ -n "${py-}" ] || { inpath python3 ok && py=$found; }
+[ -n "${py-}" ] || { inpath python3 safe && py=$found; }
 [ -n "${py-}" ] && exec "$py" "$0" "$@"
-inpath uv true && u=$found
+inpath uv safepath && u=$found
 case "${u-}" in
   /*)
     uvrun() { (cd / && VIRTUAL_ENV= CONDA_PREFIX= "$u" --directory / "$@" </dev/null); }
@@ -57,17 +89,23 @@ exit 2 # '''  # fmt: skip
 __doc__ = """run-check: check a pull request, worktrees or a run folder."""
 import argparse
 import csv
+import fcntl
 import fnmatch
 import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from bisect import bisect_right
 from collections import Counter
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from itertools import batched, pairwise
@@ -75,7 +113,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any, TypedDict
 
-CLEAR, ERROR, REFUSED, NOT_READY = 0, 2, 3, 4
+CLEAR, ERROR, REFUSED, NOT_READY, LIMITED = 0, 2, 3, 4, 5
 HANDBACK = {"return.md", "PR.md", "candidate.patch"}
 # Ignored directories reap may delete with a worktree: regenerable caches.
 REGEN = {"node_modules", ".terraform", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -110,14 +148,312 @@ class Fail(Exception):
         self.code, self.status = code, status
 
 
+class Limited(Exception):
+    """GitHub is limiting this login. Not a Fail: no reader may take it for an ordinary failed read."""
+
+    code = "rate-limited"
+
+    def __init__(self, until):
+        super().__init__(
+            f"GitHub is limiting this login until about {time.strftime('%H:%M:%S', time.gmtime(until))} UTC. "
+            "Run the same command again: it continues where it stopped. "
+            "Do not call gh directly, because it spends the same limit"
+        )
+        self.until = until
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Fail(message, "usage")
 
 
-def run(cmd, cwd=None, check=True, input_text=None):
+# GitHub limits. Every run on a host uses one GitHub login, so what one call learns about a limit is shared
+# through small files, and calls that create content take turns. run-drive uses these functions too.
+GH_WAIT_ENV = "RUN_GITHUB_WAIT"  # seconds from its start that a process may wait; 0 refuses at once
+GH_WAIT_S = (
+    7 * 60
+)  # with one more queued call this stays inside a harness's ten-minute foreground cap
+GH_QUEUE_S = 45  # a call that may not wait for a limit still takes its short turn to create
+GH_CREATE_GAP_S = 5
+GH_FORGET_S = 15 * 60  # after this long without a refusal the next one starts from the first delay
+GH_BACKOFF = {  # first and longest delay
+    "secondary": (60, 600),
+    "hourly": (15, 120),
+    "reader": (
+        600,
+        600,
+    ),  # run-drive's optional reader has no usable token: the user reads meanwhile
+}
+GH_SECONDARY = re.compile(r"secondary rate limit|was submitted too quickly|HTTP 429", re.IGNORECASE)
+GH_HOURLY = re.compile(r"API rate limit (already )?exceeded", re.IGNORECASE)
+GH_VALUE_FLAGS = frozenset(
+    [
+        "-X",
+        "--method",
+        "-f",
+        "--raw-field",
+        "-F",
+        "--field",
+        "-H",
+        "--header",
+        "-q",
+        "--jq",
+        "-t",
+        "--template",
+        "-p",
+        "--preview",
+        "--hostname",
+        "--input",
+        "--cache",
+    ]
+)
+GH_CREATES = re.compile(r"/(issues|pulls|comments|replies|reviews)$")
+# The commands these tools use, by the limit they spend. Any of them may be sent again after a refusal. For the
+# creating ones that holds because, without labels, reviewers or projects to add afterwards, the creating
+# request is the last one gh sends: a refusal means that nothing was created.
+GH_COMMANDS = {
+    "read": {
+        ("graphql",): ("pr view", "pr list", "pr checks", "issue view", "issue list"),
+        ("graphql", "rest"): ("pr diff",),
+        ("rest",): ("run view", "run list"),
+    },
+    "write": {
+        ("graphql",): ("pr merge", "pr edit", "pr close", "issue edit", "issue close"),
+        ("rest",): ("run rerun",),
+    },
+    "create": {("graphql",): ("pr create", "pr comment", "issue create", "issue comment")},
+}
+gh_clock = time.time
+gh_left = lambda: math.inf  # seconds until the caller's own deadline; run-drive sets it
+gh_started = time.monotonic()
+gh_deadline = None  # when this process stops waiting for limits (monotonic); set by its first call
+
+
+def gh_pause(seconds):
+    time.sleep(seconds)
+
+
+def gh_class(cmd):
+    """(limits, kind, repeatable) of one gh command. An unknown one is a write that is never repeated."""
+    args = cmd[1:]
+    if args[:1] != ["api"]:
+        name = " ".join(args[:2])
+        for kind, by_limit in GH_COMMANDS.items():
+            for limits, names in by_limit.items():
+                if name in names and (kind == "create" or "--comment" not in args):
+                    return limits, kind, True
+        return ("graphql",), "write", False
+    method, fields, endpoint, i = None, False, "", 1
+    while i < len(args):
+        flag, _, joined = args[i].partition("=")
+        if flag in GH_VALUE_FLAGS:
+            value = joined or (args[i + 1] if i + 1 < len(args) else "")
+            if flag in ("-X", "--method"):
+                method = value.upper()
+            fields = fields or flag in ("-f", "--raw-field", "-F", "--field", "--input")
+            i += 1 if joined else 2
+            continue
+        if not flag.startswith("-") and not endpoint:
+            endpoint = args[i]
+        i += 1
+    if endpoint == "graphql":
+        write = any(re.match(r"query=\s*mutation\b", arg) for arg in args)
+        return ("graphql",), "write" if write else "read", True
+    method = method or ("POST" if fields else "GET")
+    if method == "GET":
+        return ("rest",), "read", True
+    path = endpoint.split("?")[0].rstrip("/")
+    return ("rest",), "create" if method == "POST" and GH_CREATES.search(path) else "write", True
+
+
+def gh_refusal(result):
+    """'secondary', 'hourly' or None. Only a failed command's errors count: a pull request may quote these words."""
+    if result.returncode == 0:
+        return None
+    said = result.stderr or ""
+    if GH_SECONDARY.search(said):
+        return "secondary"
+    return "hourly" if GH_HOURLY.search(said) else None
+
+
+def gh_state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    path = Path(base) / "run-drive" / "github"
     try:
-        r = subprocess.run(
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return (
+        path if os.access(path, os.W_OK) else None
+    )  # None: nothing is shared, but waits and retries work
+
+
+gh_local = {}  # the cooldowns this process set, in case they cannot be shared
+
+
+def gh_cooldown(name):
+    """{"until", "delay"} of one cooldown, or {} when there is none or it cannot be read."""
+    found = [gh_local[name]] if name in gh_local else []
+    if folder := gh_state_dir():
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            kept = json.loads((folder / f"{name}.json").read_text())
+            found.append({"until": float(kept["until"]), "delay": float(kept["delay"])})
+    # A clock that moved back must not hold calls for longer than the longest delay.
+    latest = gh_clock() + GH_BACKOFF["secondary"][1]
+    return max((c for c in found if c["until"] <= latest), key=lambda c: c["until"], default={})
+
+
+@contextmanager
+def gh_lock(name, wait=5.0):
+    """Hold one named lock of the shared folder; yields its open file, or None when it cannot be had."""
+    folder, file = gh_state_dir(), None
+    try:
+        if folder:
+            file = (folder / f"{name}.lock").open("a+")
+            until = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        file.close()
+                        file = None
+                        break
+                    time.sleep(0.05)
+    except OSError:
+        file = None
+    try:
+        yield file
+    finally:
+        if file:
+            file.close()
+
+
+def gh_note(name, why, started):
+    """Record a refusal: a cooldown for every process, longer each time until a call succeeds."""
+    first, longest = GH_BACKOFF[why]
+    with gh_lock(name):
+        kept, at = gh_cooldown(name), gh_clock()
+        if kept and kept["until"] > started:
+            return  # another call already recorded this one
+        fresh = not kept or at - kept["until"] > GH_FORGET_S
+        delay = first if fresh else min(longest, max(first, kept["delay"] * 2))
+        value = gh_local[name] = {"until": at + delay, "delay": delay}
+        if folder := gh_state_dir():
+            with suppress(OSError):
+                fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{name}.")
+                with os.fdopen(fd, "w") as f:
+                    json.dump(value, f)
+                os.replace(tmp, folder / f"{name}.json")
+
+
+def gh_clear(names, started):
+    """A call that began after a cooldown ended and was answered shows that the limit is gone."""
+    for name in names:
+        if not gh_cooldown(name):
+            continue
+        with gh_lock(name):  # read again: another process may have just recorded a new refusal
+            if gh_cooldown(name).get("until", math.inf) <= started:
+                gh_local.pop(name, None)
+                if folder := gh_state_dir():
+                    with suppress(OSError):
+                        (folder / f"{name}.json").unlink()
+
+
+def gh_reads_from():
+    """When reads may start again: the end of the first active cooldown on them, or now."""
+    ends = (gh_cooldown(name).get("until", 0) for name in ("user-graphql", "user-rest"))
+    return min((end for end in ends if end > gh_clock()), default=gh_clock())
+
+
+def gh_budget():
+    """Seconds this process may still wait for limits."""
+    global gh_deadline
+    if gh_deadline is None:
+        try:
+            allowed = float(os.environ.get(GH_WAIT_ENV, GH_WAIT_S))
+        except ValueError:
+            allowed = GH_WAIT_S
+        gh_deadline = gh_started + allowed
+    return max(0.0, gh_deadline - time.monotonic())
+
+
+def gh_ready(names):
+    """Wait for the cooldowns of a call to end, or refuse when this process may not wait that long."""
+    said = None
+    while True:
+        until, delay = max((c.get("until", 0), c.get("delay", 0)) for c in map(gh_cooldown, names))
+        if until <= gh_clock():
+            return
+        left = gh_budget()
+        if left <= 0:
+            raise Limited(until)
+        # Each process adds its own delay, so that they do not all come back at once.
+        nap = min(until - gh_clock() + delay * random.uniform(0, 0.2), left)
+        if until != said:
+            print(f"GitHub limit: waiting {nap:.0f}s, then trying again", file=sys.stderr)
+            said = until
+        gh_pause(nap)
+
+
+def gh_names(limits, kind):
+    return [f"user-{limit}" for limit in limits] + (["user-create"] if kind == "create" else [])
+
+
+def gh_turn(execute, names):
+    """Run one creating call in this host's queue, a few seconds after the one before it."""
+    with gh_lock("create-turn", min(max(gh_budget(), GH_QUEUE_S), gh_left())) as turn:
+        if turn is None and gh_state_dir():
+            raise Limited(gh_clock() + GH_CREATE_GAP_S)
+        if turn:
+            turn.seek(0)
+            with suppress(ValueError):
+                gap = float(turn.read() or 0) + GH_CREATE_GAP_S - gh_clock()
+                if gap > gh_left():
+                    raise Limited(gh_clock() + gap)
+                if 0 < gap <= GH_CREATE_GAP_S:
+                    gh_pause(gap)
+        if any(gh_cooldown(n).get("until", 0) > gh_clock() for n in names):
+            return None  # refused while this call queued or paused: wait outside the queue
+        try:
+            return execute()
+        finally:
+            if turn:
+                with suppress(OSError):
+                    turn.truncate(0)
+                    turn.write(str(gh_clock()))
+                    turn.flush()
+
+
+def gh_call(cmd, execute):
+    """Run one gh command within GitHub's limits. execute() runs it once and returns the finished process.
+
+    A refusal means GitHub did nothing, so a repeatable call waits and runs again. Any other failure is
+    returned as it is."""
+    limits, kind, again = gh_class(cmd)
+    names = gh_names(limits, kind)
+    while True:
+        gh_ready(names)
+        started = gh_clock()
+        result = gh_turn(execute, names) if kind == "create" else execute()
+        if result is None:
+            continue
+        why = gh_refusal(result)
+        if why is None:
+            if result.returncode == 0:
+                gh_clear(names, started)
+            return result
+        limit = "graphql" if len(limits) > 1 and "GraphQL" in result.stderr else limits[-1]
+        name = "user-create" if why == "secondary" and kind == "create" else f"user-{limit}"
+        gh_note(name, why, started)
+        if not again:
+            raise Limited(gh_cooldown(name).get("until", gh_clock()))
+
+
+def run(cmd, cwd=None, check=True, input_text=None):
+    def execute():
+        return subprocess.run(
             cmd,
             cwd=cwd,
             capture_output=True,
@@ -127,6 +463,9 @@ def run(cmd, cwd=None, check=True, input_text=None):
             timeout=120,
             check=False,
         )
+
+    try:
+        r = gh_call(cmd, execute) if cmd[0] == "gh" else execute()
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Fail(f"{cmd[0]}: {e}")
     if check and r.returncode != 0:
@@ -540,12 +879,36 @@ def refusals(diff_text, guard_globs):
     return list(dict.fromkeys(hits))
 
 
+def current_rows(rows):
+    """Drop each cancelled row that a run of the same check replaces: one still going, or one started later.
+
+    A cancelled run with no such run stays: it is not finished, which is neither a pass nor a failure.
+    The two fields that decide this are dropped, so every reader of a row sees the shape it asked for."""
+
+    def replaced(row):
+        return row.get("bucket") == "cancel" and any(
+            other.get("bucket") != "cancel"
+            and (other.get("name"), other.get("workflow")) == (row.get("name"), row.get("workflow"))
+            and (
+                other.get("bucket") == "pending"
+                or (other.get("startedAt") or "") > (row.get("startedAt") or "")
+            )
+            for other in rows
+        )
+
+    return [
+        {k: v for k, v in row.items() if k not in ("startedAt", "workflow")}
+        for row in rows
+        if not replaced(row)
+    ]
+
+
 def pr_checks(repo, pr, required):
     """Check rows, whatever they say: land classifies them. gh exits 8 while checks are pending and 1
     when one failed (releases that apply those codes with --json too); either is a reading, not an
     error, when the rows came back as JSON."""
     r = run(
-        ["gh", "pr", "checks", str(pr), "--json", "name,state,bucket"]
+        ["gh", "pr", "checks", str(pr), "--json", "name,state,bucket,startedAt,workflow"]
         + (["--required"] if required else []),
         cwd=repo,
         check=False,
@@ -556,7 +919,7 @@ def pr_checks(repo, pr, required):
         except ValueError:
             rows = None
         if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
-            return rows
+            return current_rows(rows)
     if r.returncode != 0 and (
         "no required checks reported" in r.stderr or "no checks reported" in r.stderr
     ):
@@ -566,9 +929,10 @@ def pr_checks(repo, pr, required):
     raise Fail("gh pr checks returned invalid JSON")
 
 
-def gate_rows(repo, pr, named, *, all_rows=None):
+def gate_rows(repo, pr, named, *, all_rows=None, required=None):
     """The checks the landing gate waits on: the ruleset's required checks plus those LOOP.md ci-required names."""
-    required = pr_checks(repo, pr, True)
+    if required is None:
+        required = pr_checks(repo, pr, True)
     if not named:
         return required
     # Observers already have the full list with additional fields. Land always
@@ -2139,13 +2503,19 @@ def reap(a, *, expired=None):
             and pr["headRefOid"] == e["head"]
         ):
             remove_drain_files(a.run, e, a.lines)
-    seen = set()
+    seen, failed = set(), []
     for repo in repos:
         if common_dir(repo) not in seen:
             seen.add(common_dir(repo))
-            if expired:
-                reap_expired_refs(a, repo, prefix, owns, expired[0] - refs)
-            reap_red_proof_branches(a, repo, prefix, owns, refs, expired=expired)
+            try:
+                if expired:
+                    reap_expired_refs(a, repo, prefix, owns, expired[0] - refs)
+                reap_red_proof_branches(a, repo, prefix, owns, refs, expired=expired)
+            except Fail as e:  # one repository's trouble must not leave the others uncleaned
+                a.lines.append(f"cleanup of {repo} stopped: {e}")
+                failed.append(e)
+    if failed:
+        raise failed[0]
 
 
 DRAIN_FILES = ("publish.json", "return.json", "PR.md")
@@ -2295,6 +2665,45 @@ def reap_expired_refs(a, repo, prefix, owns, expired):
 
 
 RED_PROOF_SUFFIX = "-never-merge"
+PUSH_LIMIT_S = 600  # a pre-push hook may scan the whole history before git deletes anything
+
+
+def delete_remote_branch(repo, branch, tip):
+    """Delete a branch from origin while it is still at tip. Returns (deleted, why, timed out).
+
+    The push runs its hooks in full. When it passes its limit it is stopped with every process it started,
+    and origin says what happened: the delete may have landed before the push could report it."""
+    ref = f"refs/heads/{branch}"
+    lease = f"--force-with-lease={ref}:{tip}"
+    push = subprocess.Popen(
+        ["git", "-C", str(repo), "push", lease, "origin", "--delete", branch],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="surrogateescape",
+        start_new_session=True,  # so that the hook's own processes stop with it
+    )
+    try:
+        said = push.communicate(timeout=PUSH_LIMIT_S)[0].strip()
+        return push.returncode == 0, f"delete failed: {said[:200]}", False
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        with suppress(ProcessLookupError):
+            if push.returncode is None:
+                os.killpg(push.pid, signal.SIGKILL)
+        push.wait()
+        if push.stdout:
+            push.stdout.close()
+    late = f"the push and its hooks ran past {PUSH_LIMIT_S}s"
+    try:
+        now_at = git(repo, "ls-remote", "origin", ref).stdout.partition("\t")[0]
+    except Fail as e:
+        return False, f"unverified, {late} and origin cannot be read: {e}", True
+    if not now_at:
+        return True, "", True
+    return False, f"{late}; its tip {'is unchanged' if now_at == tip else 'moved'}", True
 
 
 def scratch_parent(branch):
@@ -2371,12 +2780,14 @@ def reap_red_proof_branches(a, repo, prefix, owns, retained, *, expired=None):
         if not a.apply:
             a.lines.append(f"would delete remote branch {branch} ({reason})")
             continue
-        lease = f"--force-with-lease=refs/heads/{branch}:{tip}"
-        r = git(repo, "push", lease, "origin", "--delete", branch, check=False)
-        if r.returncode:
-            a.lines.append(f"kept remote branch {branch}: delete failed: {r.stderr.strip()[:200]}")
-        else:
+        deleted, why, timed_out = delete_remote_branch(repo, branch, tip)
+        if deleted:
             a.lines.append(f"deleted remote branch {branch} ({reason})")
+        else:
+            a.lines.append(f"kept remote branch {branch}: {why}")
+        if timed_out:  # the next push would run the same slow hook
+            a.lines.append(f"left the other scratch branches of {repo} for the next reap")
+            return
 
 
 RESUME_CAP, LOG_CAP = 12000, 65536  # LOG_CAP is for copied CI logs, not LOG.md.
@@ -3392,12 +3803,16 @@ def public_session_uid():
     harness = env.get("AGENT_HARNESS")
     if harness is None:
         # A managed pi root sets its own UUID and may inherit Claude's. Partial pi
-        # markers must never fall through to Claude. A mixed Codex session needs
-        # an explicit harness, as neither thread has priority.
+        # markers must never fall through to Claude. A mixed Codex or agy session
+        # needs an explicit harness, as neither thread has priority.
         pi = any(key in env for key in ("LOOP_PI_SESSION_ID", "LOOP_PI_RUN_DIR", "PI_SESSION_ID"))
+        agy = "ANTIGRAVITY_CONVERSATION_ID" in env
         if "CODEX_THREAD_ID" in env:
-            if not pi and "CLAUDE_CODE_SESSION_ID" not in env:
+            if not pi and not agy and "CLAUDE_CODE_SESSION_ID" not in env:
                 harness = "codex"
+        elif agy:
+            if not pi and "CLAUDE_CODE_SESSION_ID" not in env:
+                harness = "agy"
         else:
             harness = "pi" if pi else "claude"
     keys = {
@@ -3405,6 +3820,7 @@ def public_session_uid():
         "claude-code": "CLAUDE_CODE_SESSION_ID",
         "pi": "LOOP_PI_SESSION_ID",
         "codex": "CODEX_THREAD_ID",
+        "agy": "ANTIGRAVITY_CONVERSATION_ID",
     }
     value = env.get(keys[harness]) if harness in keys else None
     if not value or not SESSION_UID.fullmatch(value):
@@ -3555,7 +3971,10 @@ def release_claims(a, repos):
                     ],
                     cwd=a.run,
                 )
-            except Fail as e:
+            except (
+                Fail,
+                Limited,
+            ) as e:  # the label shows the release; the comment only explains it
                 emit(
                     f"warning: partial release of {name}: label set to {target}, but could not post the comment: {e}"
                 )
@@ -4032,11 +4451,14 @@ def close(a):
         )
 
 
-EXIT_HELP = "Exit codes: 0 clear, 2 usage/tool error, 3 refused, 4 pull request not ready."
+EXIT_HELP = (
+    "Exit codes: 0 clear, 2 usage/tool error, 3 refused, 4 pull request not ready, 5 GitHub limit."
+)
 REFUSAL_HELP = (
     "Refusals: usage, tool-error, pr-not-open, head-mismatch, base-mismatch, checks-not-ready, "
     "needs-signed-off, local-gate-unverified, diff-too-large, folder-findings, close-blocked, retention-invalid, "
-    "invalid-state, claim-label-write, return-invalid, invalid-loop-md, recipe-refused."
+    "invalid-state, claim-label-write, return-invalid, invalid-loop-md, recipe-refused, "
+    "rate-limited."
 )
 RUN_HELP = "<checkout>/codex/run-<YYYYMMDD>-<n>; its checkout is included and its name is the default prefix"
 ROOT_HELP = "folder of linked lane worktrees for standalone cleanup; never widens a run or prefix"
@@ -4274,8 +4696,11 @@ def main(argv=None):
             "ci-budget": ci_budget,
             "lanes": lanes,
         }[a.verb](a)
-    except (Fail, OSError, UnicodeError) as caught:
-        e = caught if isinstance(caught, Fail) else Fail(str(caught))
+    except (Fail, Limited, OSError, UnicodeError) as caught:
+        if isinstance(caught, Limited):
+            e = Fail(str(caught), caught.code, LIMITED)
+        else:
+            e = caught if isinstance(caught, Fail) else Fail(str(caught))
         status, refusal = e.status, {"code": e.code, "text": str(e)}
     json_mode = a.json if a is not None else "--json" in argv
     stream = sys.stderr if json_mode or status == ERROR else sys.stdout

@@ -1,7 +1,6 @@
 """What the tracker may write to GitHub: escaping that stops notifications and cross-links, and the PII sweep."""
 
 import re
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -192,16 +191,3 @@ def sweep(text):
         if not _ALLOWED_ADDRESS.fullmatch(m.group(0))
     ]
     return sorted(hits, key=lambda hit: hit.start)
-
-
-def new_hits(text, baseline):
-    """Return the findings in text beyond those the baseline already holds, matched as a multiset."""
-    known = Counter((hit.kind, hit.text.lower()) for hit in sweep(baseline))
-    fresh = []
-    for hit in sweep(text):
-        key = (hit.kind, hit.text.lower())
-        if known[key] > 0:
-            known[key] -= 1
-        else:
-            fresh.append(hit)
-    return fresh

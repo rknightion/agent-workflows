@@ -307,6 +307,62 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.run_guard(stdin="{not json").returncode, 0)
         self.assertEqual(self.run_guard(stdin="{ gh project close 5; }").returncode, 2)
 
+    GRAPHQL_ENDPOINTS = (
+        "graphql?foo=1",
+        "/graphql?foo=1",
+        "graphql/?foo=1",
+        "//graphql?foo=1",
+        "graphql#section",
+        "https://api.github.com/graphql?foo=1",
+        "https://api.github.com/graphql/?foo=1#section",
+        "https://ghes.example.com/api/graphql?foo=1",
+        "graphql/.",
+        "a/../graphql?foo=1",
+        "graphql//",
+        "GraphQL",
+        "graph%71l",
+    )
+
+    def test_api_path_variants_block_project_mutations(self):
+        mutation = "mutation { addProjectV2ItemById(input: {}) { item { id } } }"
+        for endpoint in self.GRAPHQL_ENDPOINTS:
+            with self.subTest(endpoint=endpoint):
+                done = self.run_guard("--command", f"gh api '{endpoint}' -f query='{mutation}'")
+                self.assertEqual(done.returncode, 2, f"expected exit 2 for {endpoint!r}")
+                self.assertTrue(done.stderr)
+        rest = self.run_guard("--command", "gh api 'orgs/o/projects#section' -F name=x")
+        self.assertEqual(rest.returncode, 2)
+
+    def test_api_path_variants_allow_reads_and_issue_comments(self):
+        read = "query { viewer { login } }"
+        comment = "mutation { addComment(input: {}) { clientMutationId } }"
+        for endpoint in self.GRAPHQL_ENDPOINTS:
+            with self.subTest(endpoint=endpoint, kind="read"):
+                done = self.run_guard("--command", f"gh api '{endpoint}' -f query='{read}'")
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+            with self.subTest(endpoint=endpoint, kind="comment"):
+                done = self.run_guard("--command", f"gh api '{endpoint}' -f query='{comment}'")
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        rest = self.run_guard(
+            "--command",
+            "gh api -X POST 'repos/o/r/issues/5/comments?ref=/projects/1' -f body=hi",
+        )
+        self.assertEqual((rest.returncode, rest.stdout, rest.stderr), (0, "", ""))
+
+    def test_api_path_non_utf8_input_file_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = pathlib.Path(tmp) / "query.bin"
+            bad.write_bytes(b"\xff\xfe\x00")
+            for command in (
+                f"gh api graphql --input {bad}",
+                f"gh api graphql -F query=@{bad}",
+                f"gh api 'graphql?foo=1' --input {bad}",
+            ):
+                with self.subTest(command=command):
+                    done = self.run_guard("--command", command)
+                    self.assertEqual(done.returncode, 2, f"got {done.returncode} for {command!r}")
+                    self.assertTrue(done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

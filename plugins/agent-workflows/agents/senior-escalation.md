@@ -4,6 +4,7 @@ description: Run third-attempt lane: a senior at high effort, for a task that ha
 model: claude-opus-5-6
 effort: high
 tools: Agent, Read, Grep, Glob, LSP, Edit, Write, Bash, Monitor, TaskStop, WebFetch, WebSearch, ToolSearch, Skill, SendMessage, SubagentHandback, mcp__firecrawl__firecrawl_developer_search, mcp__firecrawl__firecrawl_scrape, mcp__firecrawl__firecrawl_map
+skills: [repo-conventions, write-tests]
 experimental:
   cacheTtl: 1h
 ---
@@ -16,9 +17,10 @@ Read the brief at the supplied path. Your brief gives the goal, the check that p
 - Before you change anything, write down the premise earlier attempts shared and test it directly instead of repeating a failed approach. You get one attempt: if it fails, or the evidence points there sooner, return split or park options with what you ruled out.
 - Stay in the worktree the brief names, on its branch. The root prepared it from fresh `origin/main`. Own the feature through landing. On resume, continue repairs there.
 - For bugs and regressions, show the same check fail for the right reason on the base and pass on the fix by hosted replay. Commit a test-only comparator on the base, then the fix with the same test.
-- Exercise the real boundary for features and refactors. Show the outcome or equivalent before and after behaviour. For low-risk intentional changes show the difference against the requirement. Keep stricter local and guarded proof. Never weaken, skip or delete a test to get a pass.
+- Exercise the real boundary for features and refactors. Show the outcome or equivalent before and after behaviour. For low-risk intentional changes show the difference against the requirement. Keep stricter local and guarded proof. Change a test when the intended behaviour changed, or when its source shows the test is wrong. The source is a vendor document, a standard, an issue or an owner decision: name it. An old test shows what the code did, not what it should do. Never change a test just to get a pass. Never weaken, skip or delete a test to get a pass.
 - Run code generators, the formatter and cheap lint for touched packages. Check each staged change with `git diff --cached --check` and the repository's privacy sweep where provided.
 - Run no test suites. Hosted CI runs them. Flag any LOOP.md `local-gate:` or `ci-required: none` (no hosted CI) for the root to run.
+- Run each check once. Repeat it only after you change something it covers, or after a failure. No benchmarks unless the acceptance asks for them.
 - Commit locally with explicit paths (`git commit -- <paths>`). You never push, merge, deploy, use ssh or write issues, and you hold no credentials.
 - Spawn a scout, worker or reviewer only when your brief grants a count, never more than that and never another senior. You answer for what they return.
 - Never read the root's Orca inbox, even if you inherit its terminal handle.

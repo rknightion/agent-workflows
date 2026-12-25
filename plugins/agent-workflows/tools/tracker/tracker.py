@@ -92,15 +92,102 @@ class Partial(Exception):
         self.result = result
 
 
+PR_HELP = "a pull request is N or OWNER/REPO#N"
+_OPTION_NAME = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_-]{0,63}|-[A-Za-z]")
+_ARG_NAME = (
+    r"(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:/--?[A-Za-z0-9][A-Za-z0-9_-]*)*|[A-Za-z][A-Za-z0-9_-]*)"
+)
+_ARG_STATIC_ERROR = re.compile(
+    rf"argument {_ARG_NAME}: (?:"
+    rf"{re.escape(PR_HELP)}"
+    r"|expected (?:one|at most one|at least one|[0-9]+) arguments?"
+    rf"|not allowed with argument {_ARG_NAME}"
+    r")"
+)
+_REQUIRED_ERROR = re.compile(
+    rf"the following arguments are required: {_ARG_NAME}(?:, {_ARG_NAME})*"
+    rf"|one of the arguments {_ARG_NAME}(?: {_ARG_NAME})* is required"
+)
+_INVALID_VALUE_ERROR = re.compile(
+    rf"(argument {_ARG_NAME}: invalid [A-Za-z0-9_]+ value): .*", re.DOTALL
+)
+_IGNORED_ARG_ERROR = re.compile(rf"(argument {_ARG_NAME}: ignored explicit argument) .*", re.DOTALL)
+_INVALID_CHOICE_ERROR = re.compile(
+    rf"(argument {_ARG_NAME}: invalid choice): .* \(choose from ('[a-z0-9-]+'(?:, '[a-z0-9-]+')*)\)",
+    re.DOTALL,
+)
+_AMBIGUOUS_OPTION_ERROR = re.compile(
+    r"ambiguous option: ([^\s=]+)(?:=.*)? (could match --?[A-Za-z0-9][A-Za-z0-9_-]*(?:, --?[A-Za-z0-9][A-Za-z0-9_-]*)*)",
+    re.DOTALL,
+)
+
+
+def _pre_delimiter_extras(extras, argv):
+    """Drop extras from at or after the first '--' delimiter in argv, failing closed."""
+    if "--" in extras:
+        extras = extras[: extras.index("--")]
+    if "--" not in argv:
+        return extras
+    post = argv[argv.index("--") + 1 :]
+    pos = len(post) - 1
+    end = len(extras)
+    while end > 0 and pos >= 0:
+        if extras[end - 1] == post[pos]:
+            end -= 1
+        pos -= 1
+    return extras[:end]
+
+
+def _unknown_options(extras, argv):
+    """Extract only safe option names from unrecognized argv tokens before '--', cutting at '='."""
+    names = []
+    for token in _pre_delimiter_extras(extras, argv):
+        if token.startswith("-"):
+            name = token.partition("=")[0]
+            if _OPTION_NAME.fullmatch(name):
+                names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def _sanitize_argparse_error(message):
+    """Keep only option names and static diagnostics from an argparse error, never echoing values."""
+    if _ARG_STATIC_ERROR.fullmatch(message):
+        return message
+    if _REQUIRED_ERROR.fullmatch(message):
+        return f"{message}; see tracker --help"
+    if match := _INVALID_VALUE_ERROR.fullmatch(message):
+        return f"{match.group(1)}; see tracker --help"
+    if match := _IGNORED_ARG_ERROR.fullmatch(message):
+        return f"{match.group(1)}; see tracker --help"
+    if match := _INVALID_CHOICE_ERROR.fullmatch(message):
+        choices = match.group(2).replace("'", "")
+        return f"{match.group(1)} (choose from {choices}); see tracker --help"
+    if match := _AMBIGUOUS_OPTION_ERROR.fullmatch(message):
+        option, rest = match.groups()
+        if _OPTION_NAME.fullmatch(option):
+            return f"ambiguous option: {option} {rest}; see tracker --help"
+    return "bad command line; see tracker --help"
+
+
 class Parser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        parsed, extras = self.parse_known_args(raw, namespace)
+        if extras:
+            options = _unknown_options(extras, raw)
+            if options:
+                raise Fail(USAGE, f"unrecognized option: {', '.join(options)}; see tracker --help")
+            raise Fail(USAGE, "unexpected arguments; see tracker --help")
+        return parsed
+
     def error(self, message):
-        raise Fail(USAGE, "bad command line; see tracker --help")
+        raise Fail(USAGE, _sanitize_argparse_error(message))
 
 
 def pull_request_ref(value):
     """The reference --pr writes: a bare number gains "#"; OWNER/REPO#N is written as given."""
     if not PR_SHAPE.fullmatch(value):
-        raise argparse.ArgumentTypeError("a pull request is N or OWNER/REPO#N")
+        raise argparse.ArgumentTypeError(PR_HELP)
     return value if "#" in value else f"#{value}"
 
 

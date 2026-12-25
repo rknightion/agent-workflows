@@ -1300,7 +1300,9 @@ class Close(Base):
             with self.subTest(value=value):
                 code, data, err = self.run_cmd("close", "5", f"--pr={value}", "--why", "done")
                 self.assertEqual((code, data), (2, None))
-                self.assertIn("bad command line", err)
+                self.assertIn("a pull request is N or OWNER/REPO#N", err)
+                if value:
+                    self.assertNotIn(value, err)
         self.assertEqual(self.gh.calls(), [])
 
     def test_close_refuses_empty_evidence_before_any_call(self):
@@ -1423,6 +1425,84 @@ class Retired(Base):
         self.assertEqual((code, data), (0, {"retired": "priority-check"}))
         self.assertEqual(len(err.strip().splitlines()), 1)
         self.assertIn("no longer does anything", err)
+        self.assertEqual(self.gh.calls(), [])
+
+
+class UsageErrors(Base):
+    """Usage errors name the offending option or static message without echoing argument values."""
+
+    def test_unknown_option_names_flag_without_echoing_value(self):
+        cases = (
+            (["queue", "--bogus=abc123"], "--bogus", ("abc123",)),
+            (["queue", "--bogus", "abc123"], "--bogus", ("abc123",)),
+            (["queue", "--bogus=abc123 --injected"], "--bogus", ("abc123", "--injected")),
+            (["queue", "-S", "abc123"], "-S", ("abc123",)),
+        )
+        for argv, expected, forbidden in cases:
+            with self.subTest(argv=argv):
+                code, data, err = self.run_cmd(*argv)
+                self.assertEqual((code, data), (2, None))
+                self.assertIn(expected, err)
+                for secret in forbidden:
+                    self.assertNotIn(secret, err)
+        self.assertEqual(self.gh.calls(), [])
+
+    def test_argument_errors_name_option_or_message_without_echoing_values(self):
+        cases = (
+            (
+                ["close", "5", "--pr=abc123", "--why", "done"],
+                "a pull request is N or OWNER/REPO#N",
+                ("abc123",),
+            ),
+            (
+                ["close", "5", "--pr", "abc123", "--why", "done"],
+                "a pull request is N or OWNER/REPO#N",
+                ("abc123",),
+            ),
+            (["queue", "--limit=abc123"], "--limit", ("abc123",)),
+            (["close", "5", "--reason=abc123", "--why", "done"], "--reason", ("abc123",)),
+            (
+                ["close", "5", "--reason", "abc123' (choose from 'leaked')", "--why", "done"],
+                "--reason",
+                ("abc123", "leaked"),
+            ),
+            (["queue", "--all-repos=abc123"], "--all-repos", ("abc123",)),
+            (["create", "--b=abc123"], "--b", ("abc123",)),
+            (["create"], "--title", ()),
+            (["queue", "abc123"], "", ("abc123",)),
+            (["create", "--title", "t", "--", "--abc123"], "", ("abc123",)),
+        )
+        for argv, expected, forbidden in cases:
+            with self.subTest(argv=argv):
+                code, data, err = self.run_cmd(*argv)
+                self.assertEqual((code, data), (2, None))
+                if expected:
+                    self.assertIn(expected, err)
+                for secret in forbidden:
+                    self.assertNotIn(secret, err)
+        self.assertEqual(self.gh.calls(), [])
+
+    def test_delimiter_boundary_never_echoes_post_delimiter_values(self):
+        cases = (
+            (["view", "5", "--", "--ghp_PRIVATE123"], "", ("--ghp_PRIVATE123", "PRIVATE123")),
+            (["view", "--", "5", "--ghp_PRIVATE123"], "", ("--ghp_PRIVATE123", "PRIVATE123")),
+            (
+                ["status", "5", "--bogus=abc123", "--", "--ghp_PRIVATE123", "--also-secret"],
+                "--bogus",
+                ("abc123", "--ghp_PRIVATE123", "PRIVATE123", "--also-secret"),
+            ),
+            (["view", "5", "--", "--", "--ghp_PRIVATE123"], "", ("--ghp_PRIVATE123", "PRIVATE123")),
+            (["--", "view", "5", "--ghp_PRIVATE123"], "", ("--ghp_PRIVATE123", "PRIVATE123")),
+            (["view", "5", "--edges", "--", "--edges"], "", ("--edges",)),
+        )
+        for argv, expected, forbidden in cases:
+            with self.subTest(argv=argv):
+                code, data, err = self.run_cmd(*argv)
+                self.assertEqual((code, data), (2, None))
+                if expected:
+                    self.assertIn(expected, err)
+                for secret in forbidden:
+                    self.assertNotIn(secret, err)
         self.assertEqual(self.gh.calls(), [])
 
 

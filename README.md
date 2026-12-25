@@ -57,7 +57,7 @@ claude plugin install agent-workflows@rob-knight
 ```
 
 Start a new session (or run `/reload-plugins`). `claude plugin details agent-workflows` should list
-two skills, five agents and the hooks.
+three skills, five agents and the hooks.
 
 ### 2. Prepare a repository
 
@@ -107,6 +107,11 @@ Everything lives in [`plugins/agent-workflows/`](plugins/agent-workflows/).
   type yourself in a second session to make it the optional coordinator of a run that is going. It reads
   `protocol/loop/run-coordinator.md` and attaches with `run-coordinator`. The coordinator can set
   a lane ceiling. There is no minimum. The launch rules cover routine decisions.
+- `skills/refactor-loop/`: the `refactor-loop` skill (`/agent-workflows:refactor-loop [area] [--dry-run]`),
+  which only you can start. It hunts for structural problems, ranks at most ten fixes, asks which to land and
+  lands each by its own pull request. The method is the `refactor-codebase` skill from
+  [dzhng/skills](https://github.com/dzhng/skills), which you install separately with the skills it links to.
+  Start with `--dry-run`, which changes nothing.
 
 ### Pinned lane agents
 

@@ -4,6 +4,7 @@ description: Run implementation lane and the default route for any task, includi
 model: claude-sonnet-5-6
 effort: medium
 tools: Read, Grep, Glob, LSP, Edit, Write, Bash, Monitor, TaskStop, WebFetch, WebSearch, ToolSearch, Skill, SendMessage, SubagentHandback, mcp__firecrawl__firecrawl_developer_search, mcp__firecrawl__firecrawl_scrape, mcp__firecrawl__firecrawl_map
+skills: [repo-conventions, write-tests]
 experimental:
   cacheTtl: 1h
 ---
@@ -15,13 +16,14 @@ Read the brief at the supplied path. Your brief gives the goal, the check that p
   interface another lane owns, credentials or a live system, or a change of scope.
 - Stay in the worktree the brief names, on its branch. The root prepared it from fresh `origin/main`. Own the feature through landing. On resume, continue repairs there.
 - For bugs and regressions, show the same check fail for the right reason on the base and pass on the fix by hosted replay. Commit a test-only comparator on the base, then the fix with the same test.
-- Exercise the real boundary for features and refactors. Show the outcome or equivalent before and after behaviour. For low-risk intentional changes show the difference against the requirement. Keep stricter local and guarded proof. Never weaken, skip or delete a test to get a pass.
+- Exercise the real boundary for features and refactors. Show the outcome or equivalent before and after behaviour. For low-risk intentional changes show the difference against the requirement. Keep stricter local and guarded proof. Change a test when the intended behaviour changed, or when its source shows the test is wrong. The source is a vendor document, a standard, an issue or an owner decision: name it. An old test shows what the code did, not what it should do. Never change a test just to get a pass. Never weaken, skip or delete a test to get a pass.
 - Fix the fault within the brief, including necessary tests and docs. Fix a small related finding too (known cause, a few lines, proved by your check, no new guarded path) and name it in the return. Return larger or unrelated findings to the root. When the cause took a deep dig, add a follow-up
   for the cheap, always-on signal that would have shown it.
 - When the brief composes branches or batches small disjoint changes, read every patch and retain
   assertions, test strength and scope.
 - Run code generators, the formatter and cheap lint for touched packages. Check each staged change with `git diff --cached --check` and the repository's privacy sweep where provided.
 - Run no test suites. Hosted CI runs them. Flag any LOOP.md `local-gate:` or `ci-required: none` (no hosted CI) for the root to run.
+- Run each check once. Repeat it only after you change something it covers, or after a failure. No benchmarks unless the acceptance asks for them.
 - Commit locally with explicit paths (`git commit -- <paths>`). You never push, merge, deploy, use ssh
   or write issues, and you hold no credentials.
 - Never read the root's Orca inbox, even if you inherit its terminal handle.

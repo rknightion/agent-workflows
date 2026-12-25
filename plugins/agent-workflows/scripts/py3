@@ -28,8 +28,17 @@ if [ "${1-}" = "--hook" ]; then
 	fi
 fi
 
+usable() {
+	case "$1" in
+	*/.venv/*) return 1 ;;
+	/*) ;;
+	*) return 1 ;;
+	esac
+	[ -f "$1" ] && [ -x "$1" ] && [ ! -e "${1%/bin/*}/pyvenv.cfg" ]
+}
+
 # PATH is walked by hand so that "." or an empty element can never run a file from the caller's
-# directory. Absolute directories only, and no subprocess.
+# directory. Absolute directories only, outside virtual environments, and no subprocess.
 on_path() {
 	rest=${PATH-}:
 	while [ -n "$rest" ]; do
@@ -37,7 +46,7 @@ on_path() {
 		rest=${rest#*:}
 		case "$dir" in
 		/*)
-			if [ -f "$dir/$1" ] && [ -x "$dir/$1" ]; then
+			if usable "$dir/$1"; then
 				found=$dir/$1
 				return 0
 			fi
@@ -59,15 +68,6 @@ done
 uv_find() {
 	(cd / && VIRTUAL_ENV= CONDA_PREFIX= "$uv" --directory / python find --no-project --no-config --no-python-downloads 3.15) \
 		</dev/null 2>/dev/null
-}
-
-usable() {
-	case "$1" in
-	*/.venv/*) return 1 ;;
-	/*) ;;
-	*) return 1 ;;
-	esac
-	[ -x "$1" ] && [ ! -e "${1%/bin/*}/pyvenv.cfg" ]
 }
 
 if on_path uv; then
