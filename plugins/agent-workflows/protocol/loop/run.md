@@ -29,7 +29,8 @@ and is not a second ask.
 
 When resuming a run, keep the protocol marker in `AUTHORITY.md` unchanged.
 For a new run, create `codex/run-<YYYYMMDD>-<n>/AUTHORITY.md` with first lines `# Authority: <repo> run-<YYYYMMDD>-<n>`,
-`protocol: v5.5`, `Root: <harness>`, exact answers and limits. Keep standing rules only. Mark a default as such.
+`protocol: v5.5`, `Root: <harness>`, exact answers and limits. Create it with a file or patch tool, never shell text: the run catalogue
+records no launch from a heredoc. Keep standing rules only. Mark a default as such.
 Record seams, checks and runnable depth in `PLAN.md`. Use the [run files and claims](run-reference.md#start).
 
 Aim for enough independent `ready` issues to fill the cap with a spare wave in scope. Count issues
@@ -97,13 +98,21 @@ See `run-drive --help`, `run-check --help` and [landing details](run-reference.m
 
 Rewrite one numbered `RESUME.md` about every 10 minutes with standing rules, open PRs and next steps.
 Keep append-only published, armed, closed and carry-log [ledgers](run-reference.md#records) beside it.
-At about 250k context tokens write the handover and hand over through Orca to one fresh root before compaction.
+Before your harness compacts, write the handover and hand over through Orca to one fresh root: at about 320k
+context tokens on Claude Code, 400k on Codex, 450k on agy and 250k on any other root.
 On pi, stay in the session and let it compact ([pi](run-pi.md)).
 
 ## Questions
 
-Proceed on reversible recommendations, log them and note in closeout. Park irreversible or destructive steps,
-credentials, and deploys or releases outside the scope of the named work in `PARKED.md` with recommendations and keep going. `UNATTENDED` blocks prompts.
+Proceed on reversible recommendations, log them and note in closeout. While the owner is present (no `UNATTENDED`),
+ask about irreversible or destructive steps, credentials, and deploys or releases outside the scope of the named work
+now, in one batch. When `UNATTENDED` exists, park them in `PARKED.md` with recommendations; it blocks prompts.
+Keep going on whatever the answer does not block.
+
+On each wake read `~/.local/state/agents/presence` on your own host. No file changes nothing.
+A line `away <UTC time>` under 24 hours old, with no message from the owner since, means they are not there:
+park in `PARKED.md` rather than prompt, `UNATTENDED` or not, apart from the one batch an away message asks for.
+It is advisory and grants no approval or authority.
 
 ## Stop
 

@@ -97,7 +97,7 @@ class GateCase(unittest.TestCase):
     def close(self):
         (self.run_dir / "CLOSEOUT.md").write_text("# Closeout: repo " + RUN + "\nprotocol: v5\n")
 
-    def invoke(self, command, payload, env=None, raw=None):
+    def invoke(self, command, payload, env=None, raw=None, *, expect_quiet=False):
         result = subprocess.run(
             command,
             shell=True,
@@ -114,6 +114,8 @@ class GateCase(unittest.TestCase):
             },
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        if expect_quiet:
+            self.assertEqual(result.stderr, "", "WAITING tried to open the transcript")
         return json.loads(result.stdout) if result.stdout.strip() else None
 
     def base(self, **extra):
@@ -375,12 +377,12 @@ class StopGate(GateCase):
         (command,) = registered("Stop")
         return command
 
-    def stop(self, active=False, last="Lanes are running.", **extra):
+    def stop(self, active=False, last="Lanes are running.", *, expect_quiet=False, **extra):
         payload = self.base(
             hook_event_name="Stop", stop_hook_active=active, last_assistant_message=last
         )
         payload.update(extra)
-        return self.invoke(self.command(), payload)
+        return self.invoke(self.command(), payload, expect_quiet=expect_quiet)
 
     def assertHeld(self, out, n):
         self.assertIsNotNone(out, "the turn was let end")
@@ -395,15 +397,41 @@ class StopGate(GateCase):
     def test_attended_the_turn_ends(self):
         self.assertIsNone(self.stop())
 
-    def test_unattended_with_no_closeout_the_root_is_sent_back_at_most_three_times(self):
+    def reach_cap(self):
         self.leave()
         self.assertHeld(self.stop(), 1)
         self.assertHeld(self.stop(active=True), 2)
         self.assertHeld(self.stop(active=True), 3)
+
+    def test_unattended_with_no_closeout_the_root_is_sent_back_at_most_three_times(self):
+        self.reach_cap()
+        parked = self.run_dir / "PARKED.md"
+        self.assertFalse(parked.exists())
         self.assertIsNone(self.stop(active=True))
+        self.assertTrue(parked.is_file(), "the fourth stop did not park an owner note")
+        note = parked.read_text()
+        self.assertRegex(note, r"\A## .*stop limit.*\d{4}-\d{2}-\d{2}.*\n\Z")
         self.assertIsNone(self.stop(active=True))
-        # A new turn starts a new chain.
-        self.assertHeld(self.stop(active=False), 1)
+        self.assertEqual(parked.read_text(), note)
+        # A new turn starts a new chain, but does not park another note for the same run.
+        self.reach_cap()
+        self.assertIsNone(self.stop(active=True))
+        self.assertEqual(parked.read_text(), note)
+
+    def test_waiting_at_the_cap_does_not_park(self):
+        self.reach_cap()
+        self.assertIsNone(self.stop(active=True, last="WAITING: lanes"))
+        self.assertFalse((self.run_dir / "PARKED.md").exists())
+
+    def test_the_cap_allows_a_stop_when_parking_fails(self):
+        self.reach_cap()
+        parked = self.run_dir / "PARKED.md"
+        parked.mkdir()
+        self.assertIsNone(self.stop(active=True))
+        self.assertTrue(parked.is_dir())
+        parked.rmdir()
+        os.mkfifo(parked)
+        self.assertIsNone(self.stop(active=True))
 
     def test_a_session_told_to_leave_the_run_files_can_end_its_turn(self):
         self.leave()
@@ -427,6 +455,11 @@ class StopGate(GateCase):
         )
         self.assertIsNone(self.stop(last="**WAITING:** the gate run"))
         self.assertHeld(self.stop(last="WAITING: for nothing\nmore text after it"), 1)
+
+    def test_waiting_does_not_open_the_transcript(self):
+        self.leave()
+        self.transcript.unlink()
+        self.assertIsNone(self.stop(last="WAITING: lanes", expect_quiet=True))
 
     def test_a_closeout_ends_the_run(self):
         self.leave()

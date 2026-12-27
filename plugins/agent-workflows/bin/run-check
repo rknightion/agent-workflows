@@ -4372,17 +4372,30 @@ def close(a):
         blocking.extend(
             f"retained branch missing: {repo} {b}" for b in named_refs if b not in keep_refs
         )
-        prs = {b: pr_for(repo, b, owns) for b in local}
-        for p in gh_json(
+        bulk_prs = gh_json(
             repo, "pr", "list", "--state", "all", "--limit", "500", "--json", CLEANUP_PR_FIELDS
-        ):
+        )
+        truncated = len(bulk_prs) >= 500
+        latest_by_branch = {}
+        for p in bulk_prs:
             b = p.get("headRefName", "")
-            if not b or not owns(p):
+            if not b:
                 continue
-            if p["state"] == "MERGED":
+            if not p.get("isCrossRepository") and (
+                b not in latest_by_branch or p["number"] > latest_by_branch[b]["number"]
+            ):
+                latest_by_branch[b] = p
+            if owns(p) and p["state"] == "MERGED":
                 landed.append((p["number"], p.get("url") or f"#{p['number']}"))
-            if not prs.get(b) or p["number"] > prs[b]["number"]:
-                prs[b] = p
+        prs = {b: latest for b, latest in latest_by_branch.items() if owns(latest)}
+        for b in local:
+            if truncated:
+                pr = pr_for(repo, b, owns)
+                prs[b] = pr
+                if pr and pr["state"] == "MERGED":
+                    landed.append((pr["number"], pr.get("url") or f"#{pr['number']}"))
+            else:
+                prs.setdefault(b, None)
         merged_branches = {b for b, p in prs.items() if p and p["state"] == "MERGED"}
         for b, pr in sorted(prs.items()):
             if pr and pr["state"] == "OPEN" and scratch_parent(b) in merged_branches:

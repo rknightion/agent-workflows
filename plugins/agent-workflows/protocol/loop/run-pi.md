@@ -19,7 +19,9 @@
   No spaces in ids. Tier is `routine` or `guarded`. Read-only diagnosis: `Landing: returns diagnosis` with
   `worktree: true`. Return a local commit SHA, or a patch outside the tree on request only. A refusal starting `Not launched: the
   brief or checkout needs correcting` is no permission block: fix it, relaunch the lane. The tree survives return. Root
-  resumes same lane for repairs with `subagent {action:"resume", id:"<latest runId>", message:"Read <repair path>"}`. Keep
+  resumes same lane for repairs with `subagent_resume({id:"<latest runId>", message:"Read <repair path>"})`
+  (with `codemode` active on the root, `subagent_resume`, `subagent_status`, `subagent_steer`, `subagent_stop`,
+  `subagent_reply` and `subagent_agents` are called through `codemode` as `tools.subagent_*(...)`, while `subagent` stays direct). Keep
   the latest id and the result before cleanup. At closeout run `/loop-closeout` in the owning session; check its dirty
   trees and unmerged branches. pi enforces a hard cap of 50 live async lanes (`concurrency: 50`), a runaway backstop only;
   follow the run's ceiling (`run.md`). No dummy lanes.

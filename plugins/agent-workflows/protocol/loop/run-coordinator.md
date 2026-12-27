@@ -40,6 +40,8 @@ Only the owner touches its branch. Root lands it, owns it by default and can ret
 background `wait-until --timeout 30m --what alarm -- false` on wake (124 wakes, no `ScheduleWakeup`).
 On alarm `check --run <id>` only your Run from `run-coordinator wake-runs`. Compare hashes and read changes.
 `inbox --terminal run:<id>` recovers read mail.
+On each wake also read the presence file as `run.md` (Questions) says: while the owner is away, hold questions
+for them rather than prompt. It approves nothing.
 Lease 60m. `renew` before changes. On refusal `reclaim` if free or stop. Surface `precheck` and `status` refusals.
 
 Check `run-check folder`, PR adoption, claims and dupes. `run-coordinator lanes` reads `lanes.json`.

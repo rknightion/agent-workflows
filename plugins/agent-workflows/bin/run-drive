@@ -210,7 +210,7 @@ CLAIM_ORIGIN = re.compile(
 )
 CODES = (
     "usage, missing-run, invalid-state, lock-held, unknown-lane, invalid-branch, lane-conflict, "
-    "head-mismatch, not-owner, not-ready, invalid-input, tool-error, python-floor, rate-limited"
+    "head-mismatch, not-owner, not-ready, invalid-input, privacy-finding, tool-error, python-floor, rate-limited"
 )
 AC_EVIDENCE_REFS_MIN_VERSION = (1, 49, 0)
 AC_EVIDENCE_MAX_WORKFLOW_BYTES = 1 << 20
@@ -2604,6 +2604,66 @@ def cmd_launch(a, st):
     }, []
 
 
+PRIVACY_FINDING_LINE = re.compile(r"^finding:\s+(.+?):(\d+):(\d+):\s+(.+)$")
+PRIVACY_MAX_FINDINGS = 8
+
+
+def _parse_privacy_findings(stdout, *, source, source_path=None):
+    parsed = []
+    redacted_paths = set()
+    resolved_source = os.path.realpath(source_path) if source_path is not None else None
+    for raw in stdout.splitlines():
+        m = PRIVACY_FINDING_LINE.fullmatch(raw.strip())
+        if not m:
+            continue
+        path, line, col, rule = m.groups()
+        if rule.endswith(" (file name)"):
+            # File-name findings print the matched path itself; redact that path across every finding.
+            redacted_paths.add(path)
+        parsed.append((path, line, col, rule))
+    findings = []
+    for path, line, col, rule in parsed:
+        if path in redacted_paths:
+            path = "<redacted file name>"
+        elif source_path is not None and (
+            path == str(source_path) or os.path.realpath(path) == resolved_source
+        ):
+            path = source
+        findings.append(f"{path}:{line}:{col}: {rule}")
+    return findings
+
+
+def _run_privacy_scanner(cmd, wt, folder, *, source, source_path=None):
+    r = run(cmd, cwd=wt, check=False)
+    if r.returncode == 0:
+        return
+    if r.returncode == 1:
+        findings = _parse_privacy_findings(r.stdout, source=source, source_path=source_path)
+        if findings:
+            shown = []
+            for item in findings[:PRIVACY_MAX_FINDINGS]:
+                if len(item) > 160:
+                    item = item[:157] + "..."
+                if shown and len("; ".join([*shown, item])) > 380:
+                    break
+                shown.append(item)
+            extra = len(findings) - len(shown)
+            detail = "; ".join(shown) + (f" (+{extra} more)" if extra else "")
+            raise Fail(
+                f"privacy sweep found {len(findings)} finding(s) in {source}: {detail}",
+                "privacy-finding",
+            )
+    raw = (r.stderr or r.stdout).strip()
+    cleaned = " ".join(
+        raw.replace(folder, "<scanner-dir>").replace(sys.executable, "python").splitlines()
+    )
+    if not cleaned:
+        cleaned = "no scanner output"
+    elif len(cleaned) > 300:
+        cleaned = "... " + cleaned[-300:]
+    raise Fail(f"privacy scanner error in {source} (exit {r.returncode}): {cleaned}", "tool-error")
+
+
 def privacy_sweep(wt, base, head, message):
     """Use the vended scanner and policy from main, even when this PR changes them."""
     git = ["git", "-C", wt]
@@ -2624,12 +2684,18 @@ def privacy_sweep(wt, base, head, message):
             local.write_text(run([*git, "show", f"{base}:.github/privacy/{name}"]).stdout)
             if name in ("patterns.txt", "allow.txt", "exempt.txt"):
                 scanner.extend(["--" + local.stem, str(local)])
-        run([*scanner, "--base", base, "--head", head], cwd=wt)
+        _run_privacy_scanner([*scanner, "--base", base, "--head", head], wt, folder, source="diff")
         text = Path(folder) / "description.md"
         text.write_text(
             message + "\n" + run([*git, "log", "--format=%B", f"{base}..{head}"]).stdout
         )
-        run([*scanner, "--files", str(text)], cwd=wt)
+        _run_privacy_scanner(
+            [*scanner, "--files", str(text)],
+            wt,
+            folder,
+            source="PR text/commit messages",
+            source_path=text,
+        )
     return True
 
 
