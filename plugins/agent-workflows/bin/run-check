@@ -1596,12 +1596,13 @@ def lanes(a):
                     not isinstance(st_ceiling, _UnsetType)
                     and st_ceiling == control_ceiling
                     and control_updated_at is not None
-                    and control_updated_at > st_at
                 ):
+                    # Replay the edit first when it shares the snapshot's timestamp.
                     ceiling_edit = StateEvent(
-                        at=control_updated_at, order=0, source="status", ceiling=st_ceiling
+                        at=control_updated_at, order=-1, source="status", ceiling=st_ceiling
                     )
-                    st_ceiling = _UNSET
+                    if control_updated_at > st_at:
+                        st_ceiling = _UNSET
                 status_event = StateEvent(
                     at=st_at,
                     order=0,

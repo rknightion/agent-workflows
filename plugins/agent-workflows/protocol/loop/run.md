@@ -19,6 +19,10 @@ Priority and phases order dispatch only. Land each change as it clears rather th
 ## Start
 
 Start read-only audits of the named work or `label:ready` in the same turn, before asking a blocking question.
+Where the owner keeps a separate private security tracker (your agent home's `reference/issues.md`), also list its open
+issues for this repository. Put the `ready` ones that fit the run's scope in `PLAN.md` and name the rest to the owner.
+Discover and dispatch them with their own `run-drive next --repo <tracker> --label repo:<name>` call.
+Record that tracker in `AUTHORITY.md`.
 Ask one batch, recommendation first, for deploys or releases outside the scope of the named work, destructive or
 irreversible steps and initial lane cap (15 default, offer 6, 10, 15, 20, 25), including goal files for other
 harnesses. A deploy inside that scope needs no approval. Include every foreseeable decision. May documented practice from named comparable products settle product questions? If authorised,
@@ -45,7 +49,9 @@ on unchanged inputs call for runner triage.
 
 - Publish returns first. Each pass, fill free slots (ceiling minus building lanes) from one live query for
   `ready` and `in-progress` issues without a live lane. Recheck state and claim at dispatch. Fix small
-  findings in the work that met them and file the rest as they arise. No lane floor. Dispatch only work
+  findings in the work that met them and file the rest as they arise. File a security finding by hand in the private
+  security tracker with its `repo:<name>` label. Briefs tell lanes to report one outside `followups`, because
+  `run-drive followups` files to the run's tracker, which may be public. No lane floor. Dispatch only work
   leading to a merge. Leave slots empty when nothing is ready.
   Use the launch cap unless `run-coordinator ceiling` sets one. See [refill](run-reference.md#refill).
 - One lane owns a feature through PR and repairs. One design pass and one review, then build or park.
