@@ -17,14 +17,18 @@ run's root while it is unattended when all of these hold:
 
 `ask` refuses the question prompt for that root and tells it to park the question in PARKED.md.
 `stop` sends that root back to work when it ends a turn, at most three times in a row, unless its
-reply ends with a `WAITING:` line. The count lives in `<state>/run-stop/<session>.json` (state is
-`$AGENT_LOOPS_STATE_DIR`, else `~/.local/state/agent-loops`) and restarts with every turn the hook did not
-cause. Anything unexpected, a fault or a count that cannot be kept, lets the call or the stop through.
+reply ends with a `WAITING:` line. At the limit it lets the turn end and parks one note for the owner.
+The count lives in `<state>/run-stop/<session>.json` (state is `$AGENT_LOOPS_STATE_DIR`, else
+`~/.local/state/agent-loops`) and restarts with every turn the hook did not cause. Anything unexpected,
+a fault or a count that cannot be kept, lets the call or the stop through.
 """
 
+import datetime as dt
+import fcntl
 import json
 import os
 import re
+import stat
 import sys
 
 RUN_DIR = re.compile(r"^run-\d{8}-\d+$")
@@ -185,9 +189,30 @@ def waiting(message):
     return bool(lines) and WAITING.match(lines[-1]) is not None
 
 
+def park_stop_limit(run):
+    """Put one dated heading in PARKED.md, where run-status looks for parked items."""
+    heading = "## Unattended stop limit reached; review and resume the run"
+    with open(
+        os.path.join(run, "PARKED.md"),
+        "a+",
+        encoding="utf-8",
+        opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW),
+    ) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        if any(line.startswith(f"{heading} (") for line in fh):
+            return
+        separator = "\n" if fh.seek(0, os.SEEK_END) else ""
+        fh.write(f"{separator}{heading} ({dt.datetime.now(dt.UTC).date()})\n")
+
+
 def stop(payload):
+    if not isinstance(payload, dict) or waiting(payload.get("last_assistant_message")):
+        return None
     run = unattended_root(payload)
-    if not run or waiting(payload.get("last_assistant_message")):
+    if not run:
         return None
     session = re.sub(r"[^\w.-]", "_", str(payload.get("session_id") or "")).lstrip(".")
     if not session:
@@ -203,6 +228,7 @@ def stop(payload):
         except OSError, ValueError, AttributeError, TypeError:
             count = 0
     if count >= MAX_CONTINUATIONS:
+        park_stop_limit(run)
         return None
     # Count before blocking: a count that cannot be written raises, and the stop goes through.
     os.makedirs(directory, exist_ok=True)

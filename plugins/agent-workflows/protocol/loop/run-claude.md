@@ -9,7 +9,7 @@ Appendix to `run.md`.
   the run folder. For a wholly unattended session append `--disallowedTools AskUserQuestion`.
 - **Unattended.** Pair a progress update with the next action in the same turn. End a turn only for
   completion, a real blocker or an armed wait with its event and deadline. Keep the hook and retry limit.
-- **Hand over** near 250k tokens. Write the next `RESUME.md` revision with live lane IDs and outstanding
+- **Hand over** near 320k tokens (auto-compaction starts at about 367k). Write the next `RESUME.md` revision with live lane IDs and outstanding
   waits. Yield ownership before the fresh Claude session reads it, checks the run state and takes over.
   Hand over through Orca; if none is available, leave the checkpoint and report the blocker. Do not start the
   fresh session yourself: a second root duplicates the run.

@@ -22,13 +22,14 @@ Appendix to `run.md`.
   `collaboration.followup_task`.
 - **Decisions.** Dispatch the read-only audits first. Check `UNATTENDED` before asking. While it
   exists, park decisions in `PARKED.md` with recommendations and continue independent work.
-- **Waits.** Start one `run-drive drain` with `exec_command` and a short `yield_time_ms`. Keep its
-  session ID and collect the result with `write_stdin` and empty input. Fall back to `run-drive wait`
-  as in the reference. Use `wait-until` for other checks. For lane returns use
-  `collaboration.wait_agent` with `timeout_ms`.
-  Announce the event and deadline before waiting. Keep the turn open during bounded waits.
-  On timeout check state. Nothing wakes you after the turn ends.
+- **Waits.** Start one `run-drive drain` with `exec_command` and keep its session ID. Collect drain
+  with one long wait: a code-mode cell looping empty `write_stdin` with `yield_time_ms` about
+  `1140000` (under the 20 min watch limit). An intermediate tool yield is not a deadline, so only
+  reconcile state after the process exits (124) or errors. Fall back to `run-drive wait` as in the
+  reference. Use `wait-until` for other checks. For lane returns use `collaboration.wait_agent` with
+  `timeout_ms`. Announce the event and deadline before waiting. Keep the turn open during bounded
+  waits; nothing wakes you after the turn ends.
 - **Continuity.** Before compaction update `RESUME.md` with agent IDs, waits and next actions.
-  On resuming, check live files, agents, processes and PRs before repeating any write. Near 250k
-  tokens finish or account for live lanes and waits and yield ownership before a fresh session
+  On resuming, check live files, agents, processes and PRs before repeating any write. Near 400k
+  tokens (auto-compaction starts at about 450k) finish or account for live lanes and waits and yield ownership before a fresh session
   takes over. If no handover is available, leave the checkpoint and report the blocker.
