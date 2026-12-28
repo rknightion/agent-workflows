@@ -110,6 +110,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from contextlib import contextmanager, suppress
 from copy import deepcopy
@@ -152,13 +153,45 @@ MAIN_Q = (
     "... on CheckRun{name status conclusion startedAt checkSuite{conclusion workflowRun{workflow{name}}}} "
     "... on StatusContext{context state}}}}}}}}}"
 )
+# What a merge queue knows of a pull request. The queue runs its CI on a commit of its own, so those checks are
+# never among the pull request's.
+QUEUE_CI = (
+    "{oid statusCheckRollup{contexts(first:100){nodes{__typename "
+    "... on CheckRun{name status conclusion checkSuite{conclusion}} ... on StatusContext{context state}}}}}"
+)
+QUEUE_F = (
+    "isInMergeQueue isMergeQueueEnabled mergeQueueEntry{state position headCommit" + QUEUE_CI + "} "
+    "queueEvents:timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT])"
+    "{nodes{__typename ... on AddedToMergeQueueEvent{id} "
+    "... on RemovedFromMergeQueueEvent{id createdAt reason beforeCommit" + QUEUE_CI + "}}} "
+)
+QUEUE_Q = (
+    "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name)"
+    "{pullRequest(number:$pr){id state headRefOid autoMergeRequest{enabledAt} " + QUEUE_F + "}}}"
+)
+DEQUEUE_Q = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}"
+# What names the source commit of a merge. Only a landed merge commit does so itself, as its second parent.
+LANDING_F = (
+    "mergeCommit{oid parents(first:3){nodes{oid}}} "
+    "landing:timelineItems(last:4,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,MERGED_EVENT])"
+    "{nodes{__typename ... on AddedToMergeQueueEvent{createdAt} "
+    "... on RemovedFromMergeQueueEvent{reason} ... on MergedEvent{commit{oid}}}} "
+)
+LANDING_Q = (
+    "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name)"
+    "{pullRequest(number:$pr){" + LANDING_F + "}}}"
+)
+# A push this close to the merge (or to the entry into the queue) may or may not be in it.
+LANDING_SLACK = dt.timedelta(seconds=15)
 # One request for many pull requests: everything a pass looks at, less what only some of them need (the text of
 # review threads and the reactions to a comment), because GitHub prices a query by the lists it nests.
 SEEN_Q = (
     "p%(pr)d:pullRequest(number:%(pr)d){"
     "number state isDraft headRefOid headRefName isCrossRepository baseRefName baseRefOid changedFiles additions "
-    "deletions mergeStateStatus createdAt mergedAt url autoMergeRequest{enabledAt mergeMethod} mergeCommit{oid} "
-    "comments(last:100){pageInfo{hasPreviousPage} nodes{databaseId body createdAt updatedAt author{__typename login}}} "
+    "deletions mergeStateStatus createdAt mergedAt url autoMergeRequest{enabledAt mergeMethod} "
+    + LANDING_F
+    + QUEUE_F
+    + "comments(last:100){pageInfo{hasPreviousPage} nodes{databaseId body createdAt updatedAt author{__typename login}}} "
     "reviews(last:100){pageInfo{hasPreviousPage} nodes{body submittedAt commit{oid} author{__typename login}}} "
     "reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved}} "
     "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename "
@@ -416,6 +449,7 @@ class WaitSnapshot:
     refused: str | None = None
     threads: tuple[str, ...] = ()
     merged_at: str | None = None
+    queue_drop: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> WaitSnapshot:
@@ -437,6 +471,7 @@ class WaitSnapshot:
             refused=raw.get("refused"),
             threads=tuple(raw.get("threads") or ()),
             merged_at=normalize_ts(raw.get("merged_at") or raw.get("mergedAt")),
+            queue_drop=raw.get("queue_drop"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -455,6 +490,8 @@ class WaitSnapshot:
             refused=self.refused,
             threads=list(self.threads),
         )
+        if self.queue_drop:
+            out["queue_drop"] = self.queue_drop
         return out
 
 
@@ -547,7 +584,11 @@ class SweepObservation:
     head: str
     is_draft: bool = False
     base_ref: str | None = None
-    auto_merge_live: bool = False
+    auto_merge_live: bool = (
+        False  # GitHub will merge it: auto-merge is on or it is in the merge queue
+    )
+    queued: str | None = None  # its place in the merge queue
+    queue_drop: str | None = None  # why the merge queue put it out
     merged_at: str | None = None
     url: str | None = None
     now_at: dt.datetime = field(default_factory=lambda: dt.datetime.now(dt.UTC))
@@ -1481,6 +1522,7 @@ def retry_codex(e, head, comments, reviews, refused, now_at, notes):
 _seen: dict[tuple[str, int], dict[str, Any]] = {}  # what this pass's one request said of each PR
 _landed: dict[tuple[str, int], str] = {}  # drain: what each armed PR looked like when land last ran
 _main_sha: dict[str, str] = {}
+_queues: dict[tuple[str, int], bool] = {}  # whether each PR's base has a queue, once GitHub said
 
 
 def observe(entries):
@@ -1489,6 +1531,7 @@ def observe(entries):
     The readers below use the result for a minute. Whatever is missing they read for themselves."""
     _seen.clear()
     _main_sha.clear()
+    _queues.clear()
     repos: dict[str, set[int]] = {}
     for e in entries:
         repos.setdefault(e["repo"], set()).add(int(e["pr"]))
@@ -1509,7 +1552,11 @@ def observe_some(repo, numbers):
     args = ("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
     data = gh_one(*args, reader=owner)["data"]["repository"]
     for n in numbers:
-        _seen[repo.casefold(), n] = {"at": at} | seen_parts(data[f"p{n}"])
+        parts = seen_parts(data[f"p{n}"])
+        facts = queue_facts(data[f"p{n}"])
+        _queues[repo.casefold(), n] = bool(facts)
+        parts["view"] |= facts
+        _seen[repo.casefold(), n] = {"at": at} | parts
     _main_health[repo.casefold()] = at, main_health_of(repo, data["defaultBranchRef"])
     _main_sha[repo.casefold()] = data["defaultBranchRef"]["target"]["oid"]
 
@@ -1522,7 +1569,14 @@ def seen_parts(pull):
         author = node["author"] or {}
         return {"login": author.get("login", "") + "[bot]" * (author.get("__typename") == "Bot")}
 
-    parts = {"view": {k: v for k, v in pull.items() if not isinstance(v, dict) or "nodes" not in v}}
+    parts = {
+        "view": {
+            k: v
+            for k, v in pull.items()
+            if "Queue" not in k and (not isinstance(v, dict) or "nodes" not in v)
+        }
+        | {"landing": pull.get("landing")}
+    }
     comments, reviews, found = pull["comments"], pull["reviews"], pull["reviewThreads"]
     if not (comments["pageInfo"]["hasPreviousPage"] or reviews["pageInfo"]["hasPreviousPage"]):
         parts["history"] = (
@@ -1624,6 +1678,13 @@ def forget(cmd):
             del _seen[key]
 
 
+STUCK_STATE_MIN = 10
+CLEAR_RECEIPT = re.compile(
+    r"codex-review-receipt:v1.*?Didn.t find any major issues.*?Reviewed commit:\**\s*`([0-9a-f]{10,40})`",
+    re.DOTALL,
+)
+
+
 def codex_history(e):
     if (kept := known(e, "history")) is not None:
         comments, reviews = ([c for c in rows if login(c) == CODEX_BOT] for rows in kept)
@@ -1639,6 +1700,31 @@ def codex_history(e):
         if login(r) == CODEX_BOT
     ]
     return comments, reviews
+
+
+def stuck_state_receipt(e, head, comments, reviews):
+    """Codex's clear receipt for head when its state comment stopped updating, or None.
+
+    After a repository moves to another owner, Codex still reviews but can no longer edit the state
+    comments it wrote before (m7kni/airsweeper, 2026-12-28). The receipt then names the head and the
+    state never does. Accept it only when the state had time to catch up and nothing contradicts it.
+    """
+    states = [c for c in comments if "codex-review-state:v1" in (c.get("body") or "")]
+    if not states or any(r.get("commit_id") == head for r in reviews):
+        return None
+    for c in reversed(comments):
+        m = CLEAR_RECEIPT.search(c.get("body") or "")
+        if not m or not head.startswith(m[1]):
+            continue
+        at = when(c.get("created_at"))
+        if (
+            now() - at >= dt.timedelta(minutes=STUCK_STATE_MIN)
+            and all(when(s.get("updated_at") or s.get("created_at")) < at for s in states)
+            and all(when(a["at"]) <= at for a in asks(e, "codex", head))
+        ):
+            return c
+        return None
+    return None
 
 
 def codex_verdict_from(e, head, comments, reviews, *, receipt=None):
@@ -1666,6 +1752,10 @@ def codex_verdict_from(e, head, comments, reviews, *, receipt=None):
             for c in comments
         ):
             verdict = "clear"
+    elif stuck := stuck_state_receipt(e, head, comments, reviews):
+        verdict = "clear"
+        if receipt is not None:
+            receipt["at"] = normalize_ts(stuck.get("created_at"))
     a = (asks(e, "codex", head) or [None])[-1]
     answered, refused = False, None
     if a:
@@ -1798,7 +1888,208 @@ def view(e, with_body=False):
         "state,isDraft,headRefOid,headRefName,isCrossRepository,baseRefName,baseRefOid,changedFiles,additions,deletions,autoMergeRequest,mergeCommit,mergedAt,mergeStateStatus,createdAt,url"
         + (",body,title" if with_body else "")
     )
-    return gh_one("pr", "view", str(e["pr"]), "-R", e["repo"], "--json", fields)
+    v = gh_one("pr", "view", str(e["pr"]), "-R", e["repo"], "--json", fields)
+    # gh pr view cannot ask for the queue. A base without one costs this second read once a pass.
+    has = has_queue(e)
+    if v.get("state") != "OPEN" or has is False:
+        return v
+    try:
+        return v | queue_facts(read_queue(e))
+    except Fail:
+        # Without a rule for a queue the command goes on as it did before queues. A push does not: see has_queue.
+        if has or any(
+            r.get("type") == "merge_queue" for r in branch_rules(e["repo"], v.get("baseRefName"))
+        ):
+            raise
+        return v
+
+
+def has_queue(e):
+    """Whether the base has a merge queue, or None while GitHub has not said so."""
+    return _queues.get((e["repo"].casefold(), int(e["pr"])))
+
+
+def need_queue_state(e, refused):
+    """Refuse where the next step is a push and GitHub has not said whether the base has a merge queue."""
+    if has_queue(e) is None:
+        raise Fail(
+            f"cannot tell whether #{e['pr']} is in a merge queue: {refused}, run it again",
+            "not-ready",
+        )
+
+
+def read_queue(e):
+    """GitHub's word, now, on whether it will merge this pull request by itself."""
+    owner, name = e["repo"].split("/", 1)
+    args = ["-f", f"query={QUEUE_Q}", "-f", f"owner={owner}", "-f", f"name={name}"]
+    data = gh_one("api", "graphql", *args, "-F", f"pr={e['pr']}", reader=owner)["data"]
+    pull = (data.get("repository") or {}).get("pullRequest")
+    if pull is None:
+        raise Fail(f"cannot read the merge queue state of #{e['pr']}")
+    _queues[e["repo"].casefold(), int(e["pr"])] = bool(queue_facts(pull))
+    return pull
+
+
+def queue_facts(pull):
+    """{"queue": {"in", "entry", "event"}} where the base has a merge queue, and nothing at all elsewhere."""
+    if not (pull.get("isMergeQueueEnabled") or pull.get("isInMergeQueue")):
+        return {}
+    event = (pull["queueEvents"]["nodes"] or [None])[-1]
+    return {
+        "queue": {"in": pull["isInMergeQueue"], "entry": pull["mergeQueueEntry"], "event": event}
+    }
+
+
+def queued(v):
+    return bool((v.get("queue") or {}).get("in"))
+
+
+def live_auto(v):
+    """Whether GitHub will merge this by itself. A queued pull request can have no autoMergeRequest."""
+    return v.get("autoMergeRequest") is not None or queued(v)
+
+
+def queue_failing(commit):
+    """The failed checks of the queue's own CI run, which `gh pr checks` never shows."""
+    nodes = (((commit or {}).get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes", [])
+    states = [
+        (n["context"], n["state"])
+        if n["__typename"] == "StatusContext"
+        else (n["name"], check_state(n))
+        for n in nodes
+    ]
+    return sorted({name for name, state in states if CHECK_BUCKETS.get(state) == "fail"})
+
+
+def queue_text(v):
+    """Where the pull request is in the queue, with its queue CI, or None when it is not in one."""
+    if not queued(v):
+        return None
+    entry = v["queue"]["entry"] or {}
+    text = f"queued (position {entry.get('position')}, {entry.get('state')})"
+    failing = queue_failing(entry.get("headCommit"))
+    return text + (f"; queue CI failing: {', '.join(failing)}" if failing else "")
+
+
+def queue_drop(e, v):
+    """Why the queue put this pull request out, until the root repairs it or arms it again; else None.
+
+    A removal by hand is no drop, exactly as auto-merge switched off by hand is none."""
+    event = (v.get("queue") or {}).get("event") or {}
+    if (
+        live_auto(v)
+        or v["state"] != "OPEN"
+        or event.get("__typename") != "RemovedFromMergeQueueEvent"
+        or event["id"] == e.get("queue_event")
+        or event.get("reason") in ("manual", "merged")
+    ):
+        return None
+    failing = queue_failing(event.get("beforeCommit"))
+    return (
+        f"dropped from the merge queue at {event['createdAt']}: {event.get('reason') or 'no reason given'}"
+        + (f"; queue CI failing: {', '.join(failing)}" if failing else "")
+        + f"; repair it, or try this head again with run-drive arm --lane {e['lane']}"
+    )
+
+
+def settle_queue(e, v):
+    """The queue's last event on this pull request has been dealt with, so it holds nothing."""
+    if event := (v.get("queue") or {}).get("event"):
+        e["queue_event"] = event["id"]
+
+
+def read_landing(e):
+    """LANDING_F of one merged pull request that this pass's batch did not hold."""
+    owner, name = e["repo"].split("/", 1)
+    args = ["-f", f"query={LANDING_Q}", "-f", f"owner={owner}", "-f", f"name={name}"]
+    data = gh_one("api", "graphql", *args, "-F", f"pr={e['pr']}", reader=owner)["data"]
+    return data["repository"]["pullRequest"]
+
+
+def branch_heads(repo, branch, start, end):
+    """Every head the branch had from start to end, by GitHub's own log of its pushes, oldest first."""
+    ref = urllib.parse.quote(f"refs/heads/{branch}", safe="")
+    # As the user: a reader identity that may not read this log would be switched off for every other read.
+    rows = gh_one("api", f"repos/{repo}/activity?ref={ref}&per_page={PULLS_PAGE}")[::-1]
+    if not rows:
+        return []
+    heads = [rows[0]["before"]]
+    whole = len(rows) < PULLS_PAGE and set(heads[0]) == {"0"}  # it starts with the branch itself
+    if not whole and when(rows[0]["timestamp"]) >= start:
+        raise Fail("what GitHub shows of its branch's push log starts too late")
+    for row in rows:
+        at = when(row["timestamp"])
+        if at > end:
+            break
+        heads = [row["after"]] if at < start else [*heads, row["after"]]
+    return [h for h in dict.fromkeys(heads) if set(h) != {"0"}]  # zeros: no branch before or after
+
+
+def landed_source(e, v):
+    """The source commit that GitHub merged. Fail says why it cannot be told.
+
+    The pull request's own headRefOid does not prove it: after a push that a merge queue lost, GitHub shows the
+    pushed head on the merged pull request (rust-lang/cargo#17953). A squash or a rebase names no source, so then
+    the branch must have had one head only while GitHub could have taken it."""
+    pull = v if v.get("landing") else read_landing(e)
+    landed = (pull["mergeCommit"] or {}).get("oid")
+    if not landed:
+        raise Fail("GitHub names no landed commit")
+    if landed == v["headRefOid"]:
+        return landed  # the branch itself was pushed to the base
+    parents = [p["oid"] for p in pull["mergeCommit"]["parents"]["nodes"]]
+    if len(parents) == 2:
+        return parents[1]
+    if len(parents) != 1:
+        raise Fail(f"the landed commit has {len(parents)} parents")
+    if v.get("isCrossRepository"):
+        raise Fail("the branch is in a fork")
+    merged = queued_at = None
+    by_queue = False
+    for event in pull["landing"]["nodes"]:
+        if event["__typename"] == "MergedEvent":
+            merged = (event["commit"] or {}).get("oid")
+        elif event["__typename"] == "AddedToMergeQueueEvent":
+            queued_at = event["createdAt"]
+        elif event["reason"] == "merged":
+            by_queue = True
+        else:
+            queued_at = None
+    if merged != landed:
+        raise Fail("GitHub records no merge of its own with this commit")
+    if by_queue and not queued_at:
+        raise Fail("GitHub does not say when it entered the merge queue")
+    merged_at = when(v["mergedAt"])
+    start = when(queued_at) if queued_at else merged_at
+    heads = branch_heads(
+        e["repo"], v["headRefName"], start - LANDING_SLACK, merged_at + LANDING_SLACK
+    )
+    if len(heads) != 1:
+        raise Fail(
+            f"its branch had these heads when GitHub could take one: {', '.join(heads) or 'none'}"
+        )
+    if heads[0] != v["headRefOid"]:
+        raise Fail(f"its branch was at {heads[0]}, but the pull request shows another head")
+    return heads[0]
+
+
+def landed_head_need(e, v):
+    """What the root must know of a merge that is not proved to be of the recorded head, else None."""
+    landed = (v.get("mergeCommit") or {}).get("oid") or "an unnamed commit"
+    try:
+        source = landed_source(e, v)
+    except (Fail, KeyError, TypeError, AttributeError, ValueError) as err:
+        why = str(err) if isinstance(err, Fail) else "GitHub's answer is not in the expected form"
+        return (
+            f"merged as {landed}, source head unverified: {why}. Recorded {e['head']}, the pull request shows "
+            f"{v['headRefOid']}: compare what landed with the recorded head. Its worktree is kept"
+        )
+    if source == e["head"]:
+        return None
+    return (
+        f"merged at source head {source}, not the recorded {e['head']}, and landed as {landed}: "
+        "check what is missing or was not reviewed. Its worktree is kept"
+    )
 
 
 def issue_ref(value, default_repo):
@@ -2387,9 +2678,43 @@ def cmd_followups(a, st):
 
 
 def disable_auto(e, notes):
+    """Make sure that GitHub does not merge this pull request by itself, or fail."""
     run(["gh", "pr", "merge", str(e["pr"]), "-R", e["repo"], "--disable-auto"])
+    # For a queued pull request gh did nothing and still exited 0.
+    left = has_queue(e) is not False and leave_queue(e)
     e.update(auto_merge=None, auto_merge_live=False)
-    notes.append("auto-merge disabled")
+    notes.append("taken out of the merge queue" if left else "auto-merge disabled")
+
+
+def leave_queue(e):
+    """Return only once GitHub shows the pull request out of the queue with auto-merge off: whether it was queued."""
+    was, tried, error, until = False, False, "", monotonic() + QUEUE_OUT_S
+    while True:
+        pull = read_queue(e)
+        if not has_queue(e):
+            return was
+        if pull["state"] != GitHubPRState.OPEN:
+            raise Fail(f"#{e['pr']} is {pull['state']}, not open", "not-ready")
+        inside = pull["isInMergeQueue"]
+        if not inside and pull["autoMergeRequest"] is None:
+            settle_queue(e, queue_facts(pull))
+            return was
+        left = until - monotonic()
+        if left <= 0:
+            raise Fail(
+                f"cannot confirm that #{e['pr']} left the merge queue or that its auto-merge is off, "
+                f"so its head must not move: {error or 'GitHub still shows it'}",
+                "not-ready",
+            )
+        if tried:
+            pause(min(left, HEAD_LAG_POLL_S))
+        if inside:
+            was = True
+            command = ["api", "graphql", "-f", f"query={DEQUEUE_Q}", "-f", f"id={pull['id']}"]
+        else:
+            command = ["pr", "merge", str(e["pr"]), "-R", e["repo"], "--disable-auto"]
+        r = run(["gh", *command], check=False)
+        error, tried = (r.stderr or r.stdout).strip()[:300] if r.returncode else "", True
 
 
 def ac_evidence_workflows(wt: str) -> tuple[bool, bool, bool, str | None]:
@@ -2963,6 +3288,7 @@ def cmd_compact(a, st):
                     or ("pending" if e["reviewers"] else "none"),
                     "armed": e.get("auto_merge_live", False),
                 }
+                | ({"queued": line["queue"]} if "queue" in line else {})
             )
         except Fail as err:
             needs.append({"lane": lane, "pr": e["pr"], "what": str(err)})
@@ -3491,12 +3817,12 @@ def cmd_open(a, st, *, return_head=None):
     )
     if reason and (not lifecycle(e, a.run).get("hold_reason") or getattr(a, "no_auto", False)):
         lifecycle(e, a.run, hold_reason=reason, held_at=iso(now()), released_at=None)
-    if (e["reviewers"] and not prior_reviewers or is_draft or hold is not None or proof) and v.get(
-        "autoMergeRequest"
-    ) is not None:
+    if (
+        e["reviewers"] and not prior_reviewers or is_draft or hold is not None or proof
+    ) and live_auto(v):
         disable_auto(e, notes)
     else:
-        e["auto_merge_live"] = v.get("autoMergeRequest") is not None
+        e["auto_merge_live"] = live_auto(v)
     said = []
     if e["reviewers"] and not is_draft:
         st.save()
@@ -4240,6 +4566,8 @@ def evaluate_sweep_gate(
 
     for name in obs.checks_failing:
         add_need(f"check failing: {name}")
+    if obs.queue_drop:
+        add_need(obs.queue_drop)
 
     ev = evaluate_verdict(
         pr,
@@ -4302,12 +4630,16 @@ def evaluate_sweep_gate(
     if not obs.mutate:
         return SweepTransition(
             action=SweepAction.AUTO_MERGE_ON if obs.auto_merge_live else SweepAction.OBSERVED,
-            action_text="auto-merge on" if obs.auto_merge_live else "observed (no GitHub writes)",
+            action_text=(obs.queued or "auto-merge on")
+            if obs.auto_merge_live
+            else "observed (no GitHub writes)",
             next_status=PRStatus.OPEN,
             needs=tuple(new_needs),
             notes=tuple(notes),
             verdict=ev,
         )
+    # The queue lands the head it took, even after a later push, and does not say which head that was. So a queued
+    # pull request without our record is taken out and armed again, as auto-merge from elsewhere is.
     kept = obs.auto_merge_live and pr.auto_merge is not None and pr.auto_merge.head == obs.head
     disarm_out_of_band = obs.auto_merge_live and not kept
     if not obs.worktree_available:
@@ -4360,7 +4692,7 @@ def evaluate_land_result(
         if kept:
             return SweepTransition(
                 action=SweepAction.AUTO_MERGE_ON,
-                action_text="auto-merge on",
+                action_text=obs.queued or "auto-merge on",
                 next_status=PRStatus.OPEN,
                 notes=tuple(notes),
             )
@@ -4391,14 +4723,19 @@ def evaluate_land_result(
 _branch_rules = {}
 
 
+def branch_rules(repo, base):
+    """The active ruleset rules on a pull request's base."""
+    endpoint = f"repos/{repo}/rules/branches/{base}?per_page=100"
+    if endpoint not in _branch_rules:
+        _branch_rules[endpoint] = gh_items(endpoint)
+    return _branch_rules[endpoint]
+
+
 def github_required_checks(repo, base="main", *, need=None):
     """Status check contexts enforced on base by active GitHub rulesets or classic branch protection."""
     contexts: set[str] = set()
     try:
-        endpoint = f"repos/{repo}/rules/branches/{base}?per_page=100"
-        if endpoint not in _branch_rules:
-            _branch_rules[endpoint] = gh_items(endpoint)
-        for rule in _branch_rules[endpoint]:
+        for rule in branch_rules(repo, base):
             if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
                 continue
             params = rule.get("parameters") or {}
@@ -4522,6 +4859,7 @@ def sweep_one(
     draining=False,
     st=None,
     waive_findings=None,
+    requeue=False,
 ):
     def need(what):
         report(what)
@@ -4530,7 +4868,10 @@ def sweep_one(
     previous = e.get("delivery", {})
     e["delivery"] = {"review_head": previous.get("review_head")}
     notes, v = [], view(e)
-    head, auto = v["headRefOid"], v.get("autoMergeRequest") is not None
+    head, auto = v["headRefOid"], live_auto(v)
+    if requeue:
+        settle_queue(e, v)
+    dropped, place = queue_drop(e, v), queue_text(v)
     now_at = now()
     line = {
         "lane": e["lane"],
@@ -4540,6 +4881,8 @@ def sweep_one(
         "head": head,
         "notes": notes,
     }
+    if place:
+        line["queue"] = place
     e.update(observed_head=head, observed_at=iso(now_at), auto_merge_live=auto)
     if not auto and v["state"] == GitHubPRState.OPEN:
         e["auto_merge"] = None
@@ -4559,8 +4902,18 @@ def sweep_one(
             ),
         )
         assert pre.terminal is not None
+        newly_merged = e["status"] != PRStatus.MERGED
         e["status"] = str(pre.terminal.next_status)
         if pre.terminal.action == SweepAction.MERGED:
+            if newly_merged:
+                e["merged_head_pending"] = True
+            head_need = None
+            if mutate and e.get("merged_head_pending"):
+                # Once for each merge. status and compact leave it to the next sweep or drain.
+                if head_need := landed_head_need(e, v):
+                    need(head_need)
+                    e.pop("cleanup_pending", None)
+                e.pop("merged_head_pending")
             if previous.get("head") == head:
                 e["delivery"] = previous
             seen = e.setdefault("merged_seen", iso(now_at))
@@ -4571,7 +4924,8 @@ def sweep_one(
             else:
                 e.setdefault("mergedAt", seen)
             if (
-                run_dir
+                head_need is None  # the only copy of what did not land may be in the worktree
+                and run_dir
                 and re.fullmatch(r"run-\d{8}-\d+", Path(run_dir).name)
                 and on_run(e["branch"], Path(run_dir).name)
                 and not e["branch"].endswith("-never-merge")
@@ -4656,6 +5010,8 @@ def sweep_one(
         is_draft=False,
         base_ref=v.get("baseRefName"),
         auto_merge_live=auto,
+        queued=place,
+        queue_drop=dropped,
         url=v.get("url"),
         now_at=now_at,
         mutate=mutate,
@@ -4776,6 +5132,7 @@ def sweep_one(
             verdict=got_dict.get("codex"),
             refused=gate.verdict.refused,
             threads=sorted(t["id"] for t in unresolved),
+            **({"queue_drop": dropped} if dropped else {}),
         ),
     )
     notes.extend(gate.notes)
@@ -4795,7 +5152,8 @@ def sweep_one(
         need("merge conflict on main, resume the lane")
         line["action"] = "conflict"
         return line
-    if draining and v.get("mergeStateStatus") == "BEHIND":
+    # The queue itself brings a queued pull request up to date with main.
+    if draining and v.get("mergeStateStatus") == "BEHIND" and not place:
         line["sync"] = True
         return line
     kept = gate.keep_existing_auto_merge
@@ -4806,10 +5164,14 @@ def sweep_one(
         flags.extend(["--local-checked", local])
     key = (e["repo"].casefold(), int(e["pr"]))
     main_sha = _main_sha.get(key[0])
-    looks = json.dumps([v, main_sha, rows, raw_verdict, review_threads, flags], sort_keys=True)
+    # A move up the queue changes nothing that land looks at.
+    seen_view = {k: x for k, x in v.items() if k != "queue"}
+    looks = json.dumps(
+        [seen_view, main_sha, rows, raw_verdict, review_threads, flags], sort_keys=True
+    )
     if draining and kept and main_sha and _landed.get(key) == looks:
         # land already passed exactly this, and auto-merge has been on since.
-        line["action"] = "auto-merge on"
+        line["action"] = place or "auto-merge on"
         return line
     _landed.pop(key, None)
     gate = run_check()
@@ -4881,9 +5243,7 @@ def sweep_one(
             if latest.get("headRefOid") != evidence.get("head"):
                 evidence.update(head=latest.get("headRefOid"), checks=None, verdict=None)
             recovery_recheck_ok = recovery_matches(e, latest, repair_main, default_branch)
-            recheck_auto = (
-                latest["state"] == GitHubPRState.OPEN and latest.get("autoMergeRequest") is not None
-            )
+            recheck_auto = latest["state"] == GitHubPRState.OPEN and live_auto(latest)
     except Fail, OSError, ValueError:
         if kept:
             disable_auto(e, notes)
@@ -4921,6 +5281,7 @@ def sweep_one(
             if (
                 not re.search(r"auto.?merge|enablePullRequestAutoMerge", message, re.IGNORECASE)
                 or early
+                or has_queue(e)  # a merge goes through the queue or not at all
             ):
                 raise Fail(f"cannot enable auto-merge: {message[:300]}")
             current = view(e)
@@ -4954,6 +5315,27 @@ def sweep_one(
                 signed_off=signed, explicit=allow_refusals, waived=raw_verdict == Verdict.FINDINGS
             )
         e["auto_merge_live"] = True
+        if has_queue(e):
+            # gh also exits 0, without comparing the head, when somebody else queued the pull request first.
+            foreign = "already queued" in result.stderr
+            if foreign:
+                e["auto_merge"] = None  # not ours: a later sweep must take it out, never keep it
+            if st:
+                st.save()  # a failed read below must not lose what was armed
+            current = view(e)
+            if current["state"] == GitHubPRState.OPEN and (
+                foreign or current["headRefOid"] != head
+            ):
+                if live_auto(current):
+                    disable_auto(e, notes)
+                raise Fail(
+                    f"#{e['pr']} was queued by somebody else or moved from {head} while it was armed: "
+                    "it is out of the queue, sweep again",
+                    "head-mismatch",
+                )
+            if place := queue_text(current):
+                line.update(queue=place, action=f"{place} at {head}")
+                return line
     elif land.action == SweepAction.AUTO_MERGE_ON:
         _landed[key] = looks
     line["action"] = land.action_text
@@ -5028,13 +5410,17 @@ def refresh(a, st, mutate):
     local = dict(s.split("=", 1) for s in getattr(a, "local_checked", None) or [])
     lines, needs = [], []
     adopt(a, st, needs)
-    observe(e for e in st.data["prs"].values() if st.owns(e) and e["status"] == "open")
+    observe(
+        e
+        for e in st.data["prs"].values()
+        if st.owns(e) and (e["status"] == "open" or (mutate and e.get("merged_head_pending")))
+    )
     for lane in sorted((signed.keys() | local.keys()) - st.data["prs"].keys()):
         needs.append({"lane": lane, "what": "no such lane: its sign-off was not used"})
     for lane, e in sorted(st.data["prs"].items()):
         if (
             not st.owns(e)
-            or (e["status"] == "merged" and not (mutate and e.get("cleanup_pending")))
+            or (e["status"] == "merged" and not (mutate and merge_unfinished(e)))
             or (e["status"] == "closed" and never_merges(e))
         ):
             continue
@@ -5171,6 +5557,7 @@ def cmd_arm(a, st):
         run_dir=os.path.dirname(st.path),
         st=st,
         waive_findings=bool(a.signed_off),
+        requeue=True,
     )
     line["notes"].insert(0, "hold cleared" if held is not None else "no hold was recorded")
     return line, needs
@@ -5194,10 +5581,11 @@ def cmd_repair_start(a, st):
     _, should_disarm = transition_repair_start(
         PRRecord.from_dict(e),
         github_state=GitHubPRState(v["state"]),
-        auto_merge_live=v.get("autoMergeRequest") is not None,
+        auto_merge_live=live_auto(v),
     )
     if should_disarm:
         disable_auto(e, notes)
+    need_queue_state(e, "do not push")
     e.update(auto_merge=None, auto_merge_live=False, repair_pending=True)
     return {
         "lane": a.lane,
@@ -5366,7 +5754,7 @@ def cmd_repair_single(a, st):
     v = view(e)
     gh_state = GitHubPRState(v["state"])
     live_head = v["headRefOid"]
-    auto_live = v.get("autoMergeRequest") is not None
+    auto_live = live_auto(v)
     needs_push = bool(not a.no_push and local_head is not None and local_head != live_head)
     target_head = local_head if (not a.no_push and local_head is not None) else live_head
 
@@ -5416,7 +5804,7 @@ def cmd_repair_single(a, st):
                     or current["headRefOid"] != live_head
                 ):
                     raise Fail("review retry needs the same ready head", "head-mismatch")
-                if current.get("autoMergeRequest") is not None:
+                if live_auto(current):
                     disable_auto(e, notes)
                 needs = needs_of(e, request_review(e, live_head, notes, a.run))
                 st.save()
@@ -5457,6 +5845,7 @@ def cmd_repair_single(a, st):
     pushed = False
     if needs_push:
         assert local_head is not None
+        need_queue_state(e, "not pushed")
         if strict:
             remote = run(
                 ["git", "-C", wt, "ls-remote", "origin", f"refs/heads/{e['branch']}"]
@@ -5465,7 +5854,7 @@ def cmd_repair_single(a, st):
             if (
                 remote[:1] != [live_head]
                 or current["headRefOid"] != live_head
-                or current.get("autoMergeRequest") is not None
+                or live_auto(current)
                 or current["state"] != "OPEN"
                 or current.get("baseRefName") != "main"
             ):
@@ -5490,7 +5879,7 @@ def cmd_repair_single(a, st):
                 f"#{e['pr']} head is {v['headRefOid']}, not the pushed {local_head}; nobody asked",
                 "head-mismatch",
             )
-        if v.get("autoMergeRequest") is not None:
+        if live_auto(v):
             disable_auto(e, notes)
 
     if a.verb != "sync-pr":  # a base sync is not the repair that repair-start is waiting for
@@ -5498,6 +5887,7 @@ def cmd_repair_single(a, st):
     if wt and os.path.isdir(wt):
         e["worktree"] = wt
     if head_changed:
+        settle_queue(e, v)
         if a.verb != "sync-pr":
             e["repaired_head"] = updated.head
         if should_ask:
@@ -5554,7 +5944,7 @@ def cmd_repair(a, st):
         PRRecord.from_dict(e),
         github_state=GitHubPRState(v["state"]),
         live_head=v["headRefOid"],
-        auto_merge_live=v.get("autoMergeRequest") is not None,
+        auto_merge_live=live_auto(v),
         kind=kind,
         force=a.ask,
     )
@@ -5563,6 +5953,7 @@ def cmd_repair(a, st):
     e.pop("repair_pending", None)
     e["reviewers"] = list(updated.reviewers)
     if not retry:
+        settle_queue(e, v)
         e.pop("signed_off", None)
         e.update(head=updated.head, repairs=updated.repairs, repaired_head=updated.head)
         if updated.reviewers:
@@ -5597,15 +5988,18 @@ def cmd_carry_review(a, st):
             raise Fail(f"#{e['pr']} is not open", "not-ready")
         if v["headRefOid"] != a.head:
             raise Fail(f"live head is {v['headRefOid']}, not {a.head}", "head-mismatch")
-        if v.get("autoMergeRequest") is not None:
+        if live_auto(v):
             raise Fail("disarm auto-merge before carrying a review", "not-ready")
+        return v
 
     check_head()
     if asks(e, "codex", a.head):
         raise Fail("a fresh Codex review is already requested for this head", "not-ready")
     if codex_read(e, a.reviewed)[0] != "clear":
         raise Fail("no earlier clear Codex verdict on the named commit", "not-ready")
-    check_head()
+    v = check_head()
+    if a.head != e["head"]:
+        settle_queue(e, v)
     mark = apply_carry(e, a.reviewed, a.head, a.kind, a.reason)
     carry_ledger(a.run, e, a.reviewed, a.head, a.kind, a.reason)
     return {
@@ -5624,6 +6018,7 @@ WAIT_TIMED_OUT = 124
 WAIT_CAP_S = 60 * 60
 HEAD_LAG_S = 60  # repair: how long GitHub may still show the pre-push head
 HEAD_LAG_POLL_S = 5
+QUEUE_OUT_S = 30  # how long GitHub may still show a removed pull request in the queue
 monotonic = time.monotonic  # tests replace both, so no test really waits
 
 
@@ -5760,6 +6155,8 @@ def snapshot(e):
         return snap
     checks = read_checks(e)
     snap.update(check_snapshot(checks, gate_rows_of(e, v["headRefOid"], checks)))
+    if dropped := queue_drop(e, v):
+        snap["queue_drop"] = dropped
     if e["reviewers"]:
         verdict, _, refused = codex_read(e, v["headRefOid"])
         snap.update(
@@ -5814,6 +6211,8 @@ def diff_wait_snapshots(old: WaitSnapshot, new: WaitSnapshot) -> tuple[str, ...]
         out.append("check failing: " + ", ".join(sorted(set(new.failing) - set(old.failing))))
     if old.verdict != new.verdict:
         out.append(f"codex verdict {new.verdict or 'withdrawn'}")
+    if new.queue_drop and old.queue_drop != new.queue_drop:
+        out.append(new.queue_drop)
     if new.refused and old.refused != new.refused:
         out.append(f"codex request refused: {new.refused}")
     fresh = set(new.threads) - set(old.threads)
@@ -6359,11 +6758,16 @@ def drain_cancelled(st, e, row):
     return True
 
 
+def merge_unfinished(e):
+    """A recorded merge whose source head is not compared yet, or whose worktree is not cleaned up."""
+    return bool(e.get("cleanup_pending") or e.get("merged_head_pending"))
+
+
 def drain_reads(st, lane):
     """Whether drain_lane will read this lane's pull request now, and not leave it to the root."""
     e = st.data["prs"][lane]
     return not (
-        e["status"] != "open"
+        (e["status"] != "open" and not e.get("merged_head_pending"))
         or not st.owns(e)
         or st.data.get("owners", {}).get(lane, {}).get("owner") == "coordinator"
         or HoldRecord.from_dict(e.get("hold")) is not None
@@ -6378,7 +6782,7 @@ def drain_lane(run_dir, st, folder, lane):
         return None
     hold = HoldRecord.from_dict(e.get("hold")) if e else None
     if e and (
-        (e["status"] != "open" and not e.get("cleanup_pending"))
+        (e["status"] != "open" and not merge_unfinished(e))
         or not st.owns(e)
         or any(e.get(k) for k in ("repair_pending", "adopted", "comparator"))
         or (hold is not None and not e.get("drain_publishing"))
@@ -6526,9 +6930,7 @@ def drain_loop(a, folder, interval, deadline):
             # Process new returns before revisiting open PRs. Completed manifests are inert.
             prs = st.data["prs"]
             queued = {p.parent.name for p in folder.glob("*/publish.json")} - prs.keys()
-            watching = [
-                k for k, e in prs.items() if e["status"] == "open" or e.get("cleanup_pending")
-            ]
+            watching = [k for k, e in prs.items() if e["status"] == "open" or merge_unfinished(e)]
             waiting = False
             trouble = None
             limits = []  # when each GitHub limit met in this pass ends
@@ -6574,6 +6976,8 @@ def drain_loop(a, folder, interval, deadline):
                 if line.get("state") and line.get("head"):
                     observed[lane] = line
                 if line.get("needs"):
+                    if line.get("state") == "MERGED":
+                        merged.append(line)  # told once, so another lane's trouble must not hide it
                     trouble = trouble or line
                     continue
                 if line.get("choice"):
@@ -7104,7 +7508,10 @@ def cli():
     )
     rp.add_argument("--kind", choices=REPAIR_KINDS, default="review", help=KIND_HELP)
     for name, help_text in (
-        ("repair-start", "disarm and hold a PR before pushing a repair"),
+        (
+            "repair-start",
+            "disarm a PR, take it out of a merge queue and hold it before pushing a repair",
+        ),
         (
             "repair-pushed",
             "record a pushed repair, then carry, hold or ask Codex once (carry-review.md)",
@@ -7127,6 +7534,7 @@ def cli():
         "Clear the lane's hold, then arm with gh pr merge --auto --squash --match-head-commit <head> if the exact "
         "head is clear (review, required checks may still be pending, no findings, run-check land). "
         "If it is not clear the hold is still cleared and a later sweep arms it when it is. "
+        "It also puts a head that a merge queue dropped back in the queue. "
         "When a finished focused proof is held because its logs cannot be confirmed, read both logs, then "
         "use --signed-off WHY to accept them. A pending run or a wrong conclusion still holds.",
     )

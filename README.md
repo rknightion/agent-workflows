@@ -117,7 +117,7 @@ Everything lives in [`plugins/agent-workflows/`](plugins/agent-workflows/).
 
 `agents/` ships five lane roles, each with its model and effort pinned. A brief gives the goal, the
 check that proves it, what is in and out of scope, and what to send back; the lane decides what the
-goal implies and returns a fenced `lane-return` v3 block followed by prose:
+goal implies and returns a fenced `lane-return` v3 block followed by prose.
 
 | Agent | Model / effort | Use |
 |---|---|---|
@@ -126,6 +126,17 @@ goal implies and returns a fenced `lane-return` v3 block followed by prose:
 | `agent-workflows:senior-escalation` | Opus 5.6 / high | the third attempt at a task that failed twice, the second time with a senior |
 | `agent-workflows:reviewer` | Sonnet 5.6 / high | read-only review, PASS or FAIL with findings |
 | `agent-workflows:scout` | Sonnet 5.6 / medium | read-only mapping, sweeps and log reduction |
+
+The agents also preload optional skills that this plugin does not ship: `repo-conventions` with
+`write-tests` for `worker`, `senior` and `senior-escalation`, and with `audit-tests` for `reviewer`
+(`scout` preloads none). Claude Code skips a preloaded skill that is missing and notes it in the debug
+log. To have them, copy each skill's folder into your project's `.claude/skills/` or your own
+`~/.claude/skills/`:
+
+- `repo-conventions` is published by [rknightion/.github](https://github.com/rknightion/.github) in
+  `vended/skills/repo-conventions/`. It holds the conventions of that owner's repositories.
+- `write-tests` and `audit-tests` come from [dzhng/skills](https://github.com/dzhng/skills), in
+  `skills/implement/write-tests/` and `skills/review/audit-tests/`.
 
 ### Hooks and scripts
 

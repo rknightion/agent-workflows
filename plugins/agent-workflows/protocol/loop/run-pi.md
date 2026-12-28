@@ -25,6 +25,10 @@
   the latest id and the result before cleanup. At closeout run `/loop-closeout` in the owning session; check its dirty
   trees and unmerged branches. pi enforces a hard cap of 50 live async lanes (`concurrency: 50`), a runaway backstop only;
   follow the run's ceiling (`run.md`). No dummy lanes.
+- **Remote audit.** For a prepared run with a publication ledger and no push log, set `run` to the prepared
+  run directory. In the owning pi session, run `loop-pi-audit closeout --published "$run/published.jsonl"`.
+  Leave `LOOP_PI_RUN_DIR` pointing at pi's snapshots. Report unexplained changes separately.
+  `run-check close` remains the closeout gate.
 - **Waits.** Start `run-drive drain` in `watch_start` with `deadline_s` beyond its timeout; read the JSON from the
   receipt's `tail`, else `run-drive wait` (max 60m). Other checks: `wait-until` (`run-reference.md#waits`). `watch_process` runs one
   foreground command, killed at `deadline_s` (max 14400s); CI waits use `watch_start`. Keep each `bash` call under ten

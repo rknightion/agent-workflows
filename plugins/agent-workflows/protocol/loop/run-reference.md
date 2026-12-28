@@ -114,7 +114,9 @@ worktree and removes unchanged drain inputs; check reported exceptions.
 
 - Resume with the current PR head, failing job or thread and log excerpt. Preserve local changes;
   compare the local tip with that head.
-- Disable auto-merge before pushing again. Re-sync from main only for a conflict, a merged PR on the same
+- Disarm with `repair-start` before pushing by hand. A merge queue lands the head it took and loses a later push:
+  sweep and drain then report the merged head, or that it is unverified.
+  Repair a PR the queue dropped, or `arm` it to retry that head. Re-sync from main only for a conflict, a merged PR on the same
   files, a shared generated file or migration sequence, a `LOOP.md` hotspot or a ruleset needing up-to-date
   branches. A sweep carry hint only suggests eligibility. Check its kind and scope yourself. Required checks still apply on the exact new head.
 - Run proof and fix lanes for a Codex finding in parallel. Batch CI and review fixes into one repair push.
