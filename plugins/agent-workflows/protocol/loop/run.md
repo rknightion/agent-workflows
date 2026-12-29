@@ -98,7 +98,7 @@ See `run-drive --help`, `run-check --help` and [landing details](run-reference.m
    After each landing run `run-check reap --run <run folder> --apply`. For multi-criterion issues use
    `Refs #N` until a read-only explorer maps every criterion to merged code and job IDs. Turn blocking gaps into lanes.
    Close with an evidence comment once the main intent is met (about 80%, only non-blocking work left) and file
-   follow-ups for the rest, as `reference/issues.md` says. Otherwise release to `ready` naming gaps.
+   follow-ups for the rest. Otherwise release to `ready` naming gaps.
 
 ## Checkpoints
 

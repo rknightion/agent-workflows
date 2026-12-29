@@ -3045,21 +3045,24 @@ def recipe(a):
     # a cross-check against the launch decision, not a way for a file to grant access.
     text = authority.read_text(encoding="utf-8")
     lines = text.splitlines()
-    if (
-        lint_run_doc_header(authority.name, "Authority", text, folder.name)
-        or [line for line in lines if ROOT_LINE.match(line)] != ["Root: Claude Code"]
-        or not re.fullmatch(r"/[A-Za-z0-9/_.-]+", str(checkout))
-        or not (checkout / "justfile").is_file()
-        or not re.fullmatch(
-            r"just [A-Za-z_][A-Za-z0-9_-]*(?: [A-Za-z0-9_][A-Za-z0-9_.-]*)*", a.command
-        )
-        or f"Live recipe: {checkout} | {a.command}" not in lines
+
+    def refuse(reason):
+        raise Fail(reason, "recipe-refused", REFUSED)
+
+    if lint_run_doc_header(authority.name, "Authority", text, folder.name):
+        refuse("AUTHORITY.md must have the matching run title and a supported protocol")
+    if [line for line in lines if ROOT_LINE.match(line)] != ["Root: Claude Code"]:
+        refuse("AUTHORITY.md must name Claude Code as its only root")
+    if not re.fullmatch(r"/[A-Za-z0-9/_.-]+", str(checkout)):
+        refuse("checkout path contains unsupported characters")
+    if not (checkout / "justfile").is_file() and not (checkout / "Justfile").is_file():
+        refuse("checkout must contain a justfile or Justfile")
+    if not re.fullmatch(
+        r"just [A-Za-z_][A-Za-z0-9_-]*(?: [A-Za-z0-9_][A-Za-z0-9_.-]*)*", a.command
     ):
-        raise Fail(
-            "need the exact approved checkout and plain just recipe in a Claude run",
-            "recipe-refused",
-            REFUSED,
-        )
+        refuse("command must be a plain just recipe")
+    if f"Live recipe: {checkout} | {a.command}" not in lines:
+        refuse("AUTHORITY.md has no exact Live recipe approval")
 
     rule = (
         f"For {folder.name} only, the live operation in this invocation is limited to "
@@ -3802,18 +3805,28 @@ SESSION_UID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-
 def public_session_uid():
     env = os.environ
     harness = env.get("AGENT_HARNESS")
+    required = "public issues require a canonical harness session UUID"
     if harness is None:
-        # A managed pi root sets its own UUID and may inherit Claude's. Partial pi
-        # markers must never fall through to Claude. A mixed Codex or agy session
-        # needs an explicit harness, as neither thread has priority.
-        pi = any(key in env for key in ("LOOP_PI_SESSION_ID", "LOOP_PI_RUN_DIR", "PI_SESSION_ID"))
-        agy = "ANTIGRAVITY_CONVERSATION_ID" in env
-        if "CODEX_THREAD_ID" in env:
-            if not pi and not agy and "CLAUDE_CODE_SESSION_ID" not in env:
-                harness = "codex"
-        elif agy:
-            if not pi and "CLAUDE_CODE_SESSION_ID" not in env:
-                harness = "agy"
+        # A managed pi root may inherit Claude's UUID, but partial pi markers must
+        # never fall through to Claude. Codex and agy need an explicit harness when mixed.
+        pi = [
+            key for key in ("LOOP_PI_SESSION_ID", "LOOP_PI_RUN_DIR", "PI_SESSION_ID") if key in env
+        ]
+        if "CODEX_THREAD_ID" in env or "ANTIGRAVITY_CONVERSATION_ID" in env:
+            markers = [
+                key
+                for key in (
+                    "CODEX_THREAD_ID",
+                    "ANTIGRAVITY_CONVERSATION_ID",
+                    "CLAUDE_CODE_SESSION_ID",
+                )
+                if key in env
+            ] + pi
+            if len(markers) > 1:
+                raise Fail(
+                    f"{required}: conflicting session variables: {', '.join(markers)}; set AGENT_HARNESS"
+                )
+            harness = "codex" if "CODEX_THREAD_ID" in env else "agy"
         else:
             harness = "pi" if pi else "claude"
     keys = {
@@ -3823,9 +3836,13 @@ def public_session_uid():
         "codex": "CODEX_THREAD_ID",
         "agy": "ANTIGRAVITY_CONVERSATION_ID",
     }
-    value = env.get(keys[harness]) if harness in keys else None
-    if not value or not SESSION_UID.fullmatch(value):
-        raise Fail("public issues require a canonical harness session UUID")
+    if harness not in keys:
+        raise Fail(f"{required}: AGENT_HARNESS is malformed")
+    key = keys[harness]
+    if (value := env.get(key)) is None:
+        raise Fail(f"{required}: {key} is missing")
+    if not SESSION_UID.fullmatch(value):
+        raise Fail(f"{required}: {key} is malformed")
     return value
 
 
@@ -3865,6 +3882,24 @@ def claim_visibility(cwd, repo, expected=None):
     return visibility
 
 
+def has_receipted_public_claim(run_dir, endpoint, numbers):
+    # History is run-wide. Only an audit on this repository can tie a session to it.
+    try:
+        sessions = public_session_history(run_dir)
+    except Fail:
+        return False
+    if not sessions:
+        return False
+    for n in sorted(numbers):
+        try:
+            claim = latest_claim(gh_pages(run_dir, f"{endpoint}/{n}/comments?per_page=100"))
+        except Fail, AttributeError, KeyError, TypeError:
+            continue
+        if claim and claim[1] in sessions:
+            return True
+    return False
+
+
 def release_claims(a, repos):
     def emit(line):
         if a.json:
@@ -3878,19 +3913,20 @@ def release_claims(a, repos):
         emit(
             "warning: claims not released; expected a run folder name of the form run-<YYYYMMDD>-<n>"
         )
-        return []
+        return [], []
     if not (origin := claim_origin(path)):
         emit(
             "warning: claims not released; cannot establish a single GitHub origin for the run's checkout"
         )
-        return []
+        return [], []
     qualified = f"{origin}:{name}"
-    failures = []
+    skipped, failures = [], []
     try:
         claimed = claimed_repos(a.run)
     except Fail as e:
         claimed = []
         emit(f"warning: cannot read the repositories the run claimed in: {e}")
+    recorded = {repo.casefold() for repo in claimed}
     for slug in tracker_repos(repos, [origin, *a.tracker_repo, *claimed]):
         endpoint = f"repos/{slug}/issues"
         numbers = set()
@@ -3910,7 +3946,11 @@ def release_claims(a, repos):
                 else [qualified]
             )
         except Fail as e:
-            emit(f"warning: claims not released on {slug}: {e}")
+            finding = f"claims not released on {slug.casefold()}: {e}"
+            if slug.casefold() in recorded or has_receipted_public_claim(a.run, endpoint, numbers):
+                skipped.append(finding)
+            else:
+                emit(f"warning: {finding}")
             continue
         for n in sorted(numbers):
             name, issue = f"{slug}#{n}", f"{endpoint}/{n}"
@@ -3979,7 +4019,7 @@ def release_claims(a, repos):
                 emit(
                     f"warning: partial release of {name}: label set to {target}, but could not post the comment: {e}"
                 )
-    return failures
+    return skipped, failures
 
 
 CENSUS_LEDGERS = ("published", "armed", "closed", "carry-log")
@@ -4447,7 +4487,10 @@ def close(a):
                 blocking.append(f"unlanded with nothing kept: {b} ({why}, no patch at {patch})")
     blocking += ledger_findings(ledger, sorted(set(landed)))
     blocking += run_folder_findings(run_dir)
-    failed_writes = release_claims(a, repos) if not blocking else []
+    failed_writes = []
+    if not blocking:
+        skipped, failed_writes = release_claims(a, repos)
+        blocking.extend(skipped)
     a.lines.append(f"retained evidence: {retained_bytes} bytes (logical size)")
     a.lines.extend(f"  {entry}" for entry in retained)
     for title, items in (

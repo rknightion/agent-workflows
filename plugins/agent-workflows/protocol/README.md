@@ -38,10 +38,15 @@ tracker *args:
 
 The tool needs Python 3.15 or later; `scripts/py3` finds it and says how to get it if it is missing.
 
-The queue is the repository's open issues labelled `ready`; `blocked`, `needs-owner` and `p1` to `p3` are the
-other working labels, and the tool creates a missing one before it adds it. `close` posts an evidence comment
-(`--pr`, `--why` or `--evidence-file`; at least one is required) and closes the issue. `<plugin root>/tools/tracker/README.md` lists every
-command and the optional guard that refuses raw `gh` writes to a GitHub Project.
+Before your first run, [create the workflow labels](../../../README.md#github-workflow-labels) in
+the issue repository. The queue is its open issues labelled `ready`. Tracker can add existing
+labels without a label standard. It creates only missing managed labels from a valid local label
+standard, which the plugin does not ship. Without that standard, it refuses a write that needs to
+add a missing label.
+
+`close` posts an evidence comment (`--pr`, `--why` or `--evidence-file`; at least one is required)
+and closes the issue. The [tracker reference](../tools/tracker/README.md) lists every command and
+the optional guard that refuses raw `gh` writes to a GitHub Project.
 
 ## Placeholders
 
