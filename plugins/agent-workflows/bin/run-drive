@@ -183,8 +183,8 @@ LANDING_Q = (
 )
 # A push this close to the merge (or to the entry into the queue) may or may not be in it.
 LANDING_SLACK = dt.timedelta(seconds=15)
-# One request for many pull requests: everything a pass looks at, less what only some of them need (the text of
-# review threads and the reactions to a comment), because GitHub prices a query by the lists it nests.
+# One request for many pull requests: everything a pass looks at, less the text of review threads, which only
+# pull requests with an open thread need, because GitHub prices a query by the lists it nests.
 SEEN_Q = (
     "p%(pr)d:pullRequest(number:%(pr)d){"
     "number state isDraft headRefOid headRefName isCrossRepository baseRefName baseRefOid changedFiles additions "
@@ -1397,7 +1397,10 @@ def existing_request(e, head):
         ]
         if not seen:
             return None
-        comments = gh_items(f"repos/{e['repo']}/issues/{e['pr']}/comments?per_page=100")
+        if (kept := known(e, "history")) is not None:
+            comments = kept[0]
+        else:
+            comments = gh_items(f"repos/{e['repo']}/issues/{e['pr']}/comments?per_page=100")
     except Fail, ValueError, AttributeError, TypeError:
         return None
     since = min(seen)
@@ -1559,6 +1562,16 @@ def observe_some(repo, numbers):
         _seen[repo.casefold(), n] = {"at": at} | parts
     _main_health[repo.casefold()] = at, main_health_of(repo, data["defaultBranchRef"])
     _main_sha[repo.casefold()] = data["defaultBranchRef"]["target"]["oid"]
+
+
+def reobserve(entries, observed_keys):
+    """Re-batch remaining entries observed earlier in this pass after a clear or expiry."""
+    rebatch = [e for e in entries if (e["repo"].casefold(), int(e["pr"])) in observed_keys]
+    observed_keys.clear()
+    try:
+        observe(rebatch)
+    finally:
+        observed_keys.update(_seen)
 
 
 def seen_parts(pull):
@@ -1771,9 +1784,6 @@ def codex_verdict_from(e, head, comments, reviews, *, receipt=None):
                 ):
                     refused = re.sub(r"\s+", " ", body)[:200]
         answered = answered or any(when(r.get("submitted_at")) >= t for r in reviews)
-        if not answered and a.get("comment_id"):
-            reacts = gh_items(f"repos/{e['repo']}/issues/comments/{a['comment_id']}/reactions")
-            answered = any(login(r) == CODEX_BOT for r in reacts)
     return verdict, answered, refused
 
 
@@ -2592,7 +2602,7 @@ def read_followups(path):
             or not isinstance(rec.get("followups", []), list)
         ):
             raise ValueError()
-        if "lane" in rec and (not isinstance(rec["lane"], str) or not rec["lane"]):
+        if "lane" in rec and not isinstance(rec["lane"], str):
             raise ValueError()
         for item in rec.get("followups", []):
             if (
@@ -3215,7 +3225,10 @@ def cmd_clean(a, st, *, automatic=False):
         raise Fail("give the job and observed failure", "invalid-input")
     # Two calls, so that a GitHub limit on one of them can be waited out without repeating the other.
     target, body = [str(e["pr"]), "-R", e["repo"]], "Evidence: " + a.evidence
-    said = gh_items(f"repos/{e['repo']}/issues/{e['pr']}/comments?per_page=100")
+    if (kept := known(e, "history")) is not None:
+        said = kept[0]
+    else:
+        said = gh_items(f"repos/{e['repo']}/issues/{e['pr']}/comments?per_page=100")
     if not any((c.get("body") or "").split() == body.split() for c in said):
         run(["gh", "pr", "comment", *target, "--body", body])
     run(["gh", "pr", "close", *target])
@@ -3267,6 +3280,7 @@ def tidy_landing(st, e, notes):
 
 
 def cmd_compact(a, st):
+    observe(e for e in st.data["prs"].values() if e.get("status") == "open" and st.owns(e))
     rows = []
     needs = []
     for lane, e in sorted(st.data["prs"].items()):
@@ -3485,6 +3499,18 @@ def proof_selector(log, title, sha, expected):
     return None
 
 
+_proof_runs: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
+
+def _proof_run_valid(info, conclusion):
+    return (
+        info.get("event") == "workflow_dispatch"
+        and info.get("path")
+        in (".github/workflows/red-proof.yml", ".github/workflows/red-proof-web.yml")
+        and info.get("conclusion") == conclusion
+    )
+
+
 def proof_ready(e, run_dir, need, read_by_root=None):
     """read_by_root: the root's reason for accepting logs that cannot be confirmed here. The runs must still have
     finished with the expected conclusions."""
@@ -3499,20 +3525,38 @@ def proof_ready(e, run_dir, need, read_by_root=None):
         "tested", e["head"]
     )  # sync-pr moves the head without changing what was proved
     read_by_root = read_by_root or proof.get("read_by_root")
+    fetched = []
+    for rid, sha, conclusion in ((red, base, "failure"), (green, fixed, "success")):
+        key = (e["repo"].casefold(), str(rid), sha, conclusion)
+        info = _proof_runs.get(key)
+        from_cache = info is not None
+        if info is None:
+            info = gh_one("api", f"repos/{e['repo']}/actions/runs/{rid}")
+            if info.get("status") != "completed":
+                return False
+            if not _proof_run_valid(info, conclusion):
+                need(f"proof run {rid}: expected focused {conclusion}, inspect the run")
+                return False
+            _proof_runs[key] = info
+        fetched.append((rid, sha, conclusion, key, info, from_cache))
+    # Both runs appear complete: revalidate any cached entry once before accepting
+    # so a rerun whose conclusion changed cannot release the proof hold.
     selectors = []
     completed = []
-    for rid, sha, conclusion in ((red, base, "failure"), (green, fixed, "success")):
-        info = gh_one("api", f"repos/{e['repo']}/actions/runs/{rid}")
-        if info.get("status") != "completed":
-            return False
-        if (
-            info.get("event") != "workflow_dispatch"
-            or info.get("path")
-            not in (".github/workflows/red-proof.yml", ".github/workflows/red-proof-web.yml")
-            or info.get("conclusion") != conclusion
-        ):
-            need(f"proof run {rid}: expected focused {conclusion}, inspect the run")
-            return False
+    keys = []
+    for rid, sha, conclusion, key, info, from_cache in fetched:
+        if from_cache:
+            fresh = gh_one("api", f"repos/{e['repo']}/actions/runs/{rid}")
+            if fresh.get("status") != "completed":
+                _proof_runs.pop(key, None)
+                return False
+            if not _proof_run_valid(fresh, conclusion):
+                _proof_runs.pop(key, None)
+                need(f"proof run {rid}: expected focused {conclusion}, inspect the run")
+                return False
+            _proof_runs[key] = fresh
+            info = fresh
+        keys.append(key)
         completed.append(normalize_ts(info.get("updated_at")) or iso(now()))
         selectors.append((info["path"], info["run_attempt"], info["display_title"], sha))
     match = None
@@ -3529,6 +3573,8 @@ def proof_ready(e, run_dir, need, read_by_root=None):
             log = named
         selector = proof_selector(log, title, sha, expected if rid == red else None)
         if not selector or (match and match != (path, selector)):
+            for key in keys:
+                _proof_runs.pop(key, None)
             why = "checkout, matching selector and expected result"
             if unnamed:
                 why += " (gh named no steps in this log and they do not match the run's step list, so setup and tests cannot be told apart)"
@@ -4719,16 +4765,25 @@ def evaluate_land_result(
     )
 
 
-# Successful branch-rule reads are shared across PRs in one pass only.
-_branch_rules = {}
+BRANCH_RULES_TTL_S = 300
+# Successful branch-rule reads: endpoint -> (monotonic timestamp, response).
+# refresh() clears this every call; drain_loop reuses entries up to BRANCH_RULES_TTL_S.
+_branch_rules: dict[str, tuple[float, Any]] = {}
+
+
+def cached_branch_rule(endpoint, fetch):
+    kept = _branch_rules.get(endpoint)
+    now_mono = monotonic()
+    if kept is None or now_mono - kept[0] >= BRANCH_RULES_TTL_S:
+        kept = now_mono, fetch()
+        _branch_rules[endpoint] = kept
+    return kept[1]
 
 
 def branch_rules(repo, base):
     """The active ruleset rules on a pull request's base."""
     endpoint = f"repos/{repo}/rules/branches/{base}?per_page=100"
-    if endpoint not in _branch_rules:
-        _branch_rules[endpoint] = gh_items(endpoint)
-    return _branch_rules[endpoint]
+    return cached_branch_rule(endpoint, lambda: gh_items(endpoint))
 
 
 def github_required_checks(repo, base="main", *, need=None):
@@ -4748,9 +4803,7 @@ def github_required_checks(repo, base="main", *, need=None):
     if need is None or not need.issubset(contexts):
         try:
             endpoint = f"repos/{repo}/branches/{base}/protection/required_status_checks"
-            if endpoint not in _branch_rules:
-                _branch_rules[endpoint] = gh_one("api", endpoint)
-            prot = _branch_rules[endpoint]
+            prot = cached_branch_rule(endpoint, lambda: gh_one("api", endpoint))
             if isinstance(prot, dict):
                 for ctx in prot.get("contexts") or ():
                     if isinstance(ctx, str) and ctx:
@@ -5410,20 +5463,31 @@ def refresh(a, st, mutate):
     local = dict(s.split("=", 1) for s in getattr(a, "local_checked", None) or [])
     lines, needs = [], []
     adopt(a, st, needs)
-    observe(
-        e
-        for e in st.data["prs"].values()
-        if st.owns(e) and (e["status"] == "open" or (mutate and e.get("merged_head_pending")))
-    )
+    items = sorted(st.data["prs"].items())
+
+    def wants_observe(e):
+        return st.owns(e) and (e["status"] == "open" or (mutate and e.get("merged_head_pending")))
+
+    observe(e for _, e in items if wants_observe(e))
+    observed_keys = set(_seen)
     for lane in sorted((signed.keys() | local.keys()) - st.data["prs"].keys()):
         needs.append({"lane": lane, "what": "no such lane: its sign-off was not used"})
-    for lane, e in sorted(st.data["prs"].items()):
+    for idx, (lane, e) in enumerate(items):
         if (
             not st.owns(e)
             or (e["status"] == "merged" and not (mutate and merge_unfinished(e)))
             or (e["status"] == "closed" and never_merges(e))
         ):
             continue
+        if (
+            wants_observe(e)
+            and (e["repo"].casefold(), int(e["pr"])) in observed_keys
+            and known(e, "view") is None
+        ):
+            reobserve(
+                (other for _, other in items[idx:] if wants_observe(other)),
+                observed_keys,
+            )
         need = lambda what, lane=lane, e=e: needs.append(
             {"lane": lane, "pr": e["pr"], "what": what}
         )
@@ -6925,7 +6989,6 @@ def drain_loop(a, folder, interval, deadline):
                 )
             # A sync or repair since the last pass may have changed the named checks.
             _named.clear()
-            _branch_rules.clear()
             _main_health.clear()
             # Process new returns before revisiting open PRs. Completed manifests are inert.
             prs = st.data["prs"]
@@ -6936,13 +6999,29 @@ def drain_loop(a, folder, interval, deadline):
             limits = []  # when each GitHub limit met in this pass ends
             choices = []
             lanes = sorted(queued) + sorted(watching)
+            watching_set = {k for k in watching if drain_reads(st, k)}
+            observed_keys: set[tuple[str, int]] = set()
             try:
-                observe(prs[k] for k in watching if drain_reads(st, k))
+                observe(prs[k] for k in watching if k in watching_set)
             except Limited as err:
                 limits.append(err.until)
+            finally:
+                observed_keys.update(_seen)
             busy = {k: v for k, v in busy.items() if k in lanes}
-            for lane in lanes:
+            for idx, lane in enumerate(lanes):
                 read_deadline = min(deadline, monotonic() + 120)
+                if lane in watching_set:
+                    e = prs[lane]
+                    if (e["repo"].casefold(), int(e["pr"])) in observed_keys and known(
+                        e, "view"
+                    ) is None:
+                        try:
+                            reobserve(
+                                (prs[k] for k in lanes[idx:] if k in watching_set),
+                                observed_keys,
+                            )
+                        except Limited as err:
+                            limits.append(err.until)
                 try:
                     with lane_operation(a.run, lane), DriveState(a.run) as st:
                         line = drain_lane(a.run, st, folder / lane, lane)

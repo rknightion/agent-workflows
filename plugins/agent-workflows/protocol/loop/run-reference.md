@@ -18,7 +18,7 @@ Each pass, read `run-coordinator ceiling --run <run folder>`; if unset, use the 
 The coordinator writes any override to `status.json`. A lower limit drains by attrition (never kill lanes: work is lost).
 Raising it takes effect next refill. The runaway backstop is 50 for Claude and pi. The agy root enforces its ceiling.
 
-A small finding (`reference/issues.md`) returned unfixed goes to its lane before its PR arms, or to the
+A small finding returned unfixed goes to its lane before its PR arms, or to the
 next lane on those files. A small protocol
 or tool fault gets its own small PR in that repository.
 File other findings as returns arrive (catch up hourly or at refill, whichever is first):
@@ -51,7 +51,7 @@ When three or more lanes will work in one area, first have a `scout` write half 
 that matter, what calls them and the tests that cover them. Link it in those briefs only. A lane that finds or makes
 a line untrue deletes it. Nobody maintains the note, and it goes with the run folder.
 Name the skill files for the run's kind of work in the shared `Rules:` file, else the brief.
-When a lane rewrites tests, its brief links `reference/test-rewrite.md`.
+When a lane rewrites tests, its brief links the owner's test-rewrite guidance, if available.
 Return a fenced `lane-return` v3 block with `complete`, `candidate`, `partial`, `blocked` or `failed` and
 `followups` (`title`, `finding`, `unmet`, `priority`, `refs`).
 

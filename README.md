@@ -84,6 +84,9 @@ three skills, five agents and the hooks.
    your workstation) and `guarded-paths` lists the paths `run-check land` refuses until the root signs
    the diff off after a fresh-context review.
 
+3. If you track work in GitHub issues, set up the [workflow labels](#github-workflow-labels) in the
+   repository that holds the issues before your first run.
+
 ### 3. Start a run
 
 1. From the repository, start `claude --model claude-opus-5-6 --effort medium`. Run
@@ -184,8 +187,33 @@ PATH, so the skill, the root and the lanes run these programs by name:
 - Something to do: what you name when you start a run, or open GitHub issues labelled `ready`.
 - Recommended: `just`, because the protocol's gate examples are `just` recipes (any gate command
   works).
-- For the tracker tool, only if you use it: `gh` signed in.
 - For mail between the root and an optional coordinator, install the Orca CLI (`orca`).
+
+### GitHub workflow labels
+
+`run-drive launch` requires the seven status labels in the issue repository, which may be different
+from the code repository. Filing follow-up issues also uses `follow-up` and one of `p1`, `p2` or `p3`.
+
+Replace `OWNER/REPO` with the issue repository. Run these commands with a `gh` login that can
+manage its labels. If any labels already exist, skip their commands; leave their settings as they are.
+
+```sh
+repo=OWNER/REPO
+gh label create needs-triage -R "$repo" -c d4c5f9 -d 'Incomplete, an idea, or needs a design'
+gh label create ready -R "$repo" -c 0e8a16 -d 'Complete and unblocked: can be picked up'
+gh label create queued -R "$repo" -c c2e0c6 -d 'Committed to by an agent, not started'
+gh label create in-progress -R "$repo" -c 1d76db -d 'An agent is working on it now'
+gh label create blocked -R "$repo" -c b60205 -d 'Waits on something named in a comment'
+gh label create blocked-upstream -R "$repo" -c e99695 \
+  -d 'Waits on a vendor, upstream project or third party, linked in a comment'
+gh label create needs-owner -R "$repo" -c d93f0b -d 'Needs a decision only the owner can make'
+gh label create follow-up -R "$repo" -c bfd4f2 -d 'Filed by an agent from a finding or unlanded work'
+gh label create p1 -R "$repo" -c d73a4a -d 'Fix first'
+gh label create p2 -R "$repo" -c fbca04 -d 'Fix soon'
+gh label create p3 -R "$repo" -c c5def5 -d 'Fix when convenient'
+```
+
+After setup, label the open issues you want the run to pick up `ready`.
 
 ## What the hooks write outside the repository
 
