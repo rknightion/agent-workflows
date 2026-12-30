@@ -3248,6 +3248,8 @@ def validate_lane_return(text: str) -> tuple[dict[str, Any] | None, list[str]]:
         found.append(f"status must be one of {', '.join(LANE_RETURN_STATUSES)}")
 
     for key in ("lane", "task", "base", "worktree", "patch", "patch_sha256", "check", "tail"):
+        if key in ("patch", "patch_sha256") and rec.get(key) is None:
+            continue
         if key in rec and not isinstance(rec[key], str):
             found.append(f"{key} must be a string")
     if "sha" in rec and rec["sha"] is not None:
