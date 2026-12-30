@@ -42,7 +42,7 @@ jobs:
           python3 --version
           python3 -c 'import os, sys; v = "%d.%d" % sys.version_info[:2]; sys.exit(0 if v == os.environ["EXPECTED"] else f"python3 is {v}, expected the matrix version")'
 
-      - uses: rknightion/.github/.github/actions/setup-uv@1b48bd732168330d665a6344efaa370ef6e7aceb # v1.70.0
+      - uses: rknightion/.github/.github/actions/setup-uv@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
 
       - name: Sync locked Python tools
         run: uv sync --locked --python "$(command -v python3)"
@@ -104,14 +104,14 @@ jobs:
   actionlint:
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/actionlint.yml@1b48bd732168330d665a6344efaa370ef6e7aceb # v1.70.0
+    uses: rknightion/.github/.github/workflows/actionlint.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
 
   zizmor:
     permissions:
       contents: read
       actions: read
       security-events: write # Required by the reusable even with SARIF upload off.
-    uses: rknightion/.github/.github/workflows/zizmor.yml@1b48bd732168330d665a6344efaa370ef6e7aceb # v1.70.0
+    uses: rknightion/.github/.github/workflows/zizmor.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
     with:
       enforce: true
       upload-sarif: false
@@ -121,14 +121,14 @@ jobs:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@1b48bd732168330d665a6344efaa370ef6e7aceb # v1.70.0
+    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
 
   dependency-review:
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
       pull-requests: write
-    uses: rknightion/.github/.github/workflows/dependency-review.yml@1b48bd732168330d665a6344efaa370ef6e7aceb # v1.70.0
+    uses: rknightion/.github/.github/workflows/dependency-review.yml@1540ec6a98b6b366780abea2ff407b6bd034b3bd # v1.70.1
 
   ci-success:
     name: ci-success
