@@ -1,6 +1,6 @@
 # Runs
 
-Protocol v5.5. Start only on owner request. One root in any capable harness owns the run. It must
+Protocol v5.6. Start only on owner request. One root in any capable harness owns the run. It must
 read and write run files, use the shared run tools, dispatch isolated lanes on prepared worktrees,
 collect returns, resume repairs, enforce one remote writer, wait with deadlines and hand over safely.
 
@@ -33,7 +33,7 @@ and is not a second ask.
 
 When resuming a run, keep the protocol marker in `AUTHORITY.md` unchanged.
 For a new run, create `codex/run-<YYYYMMDD>-<n>/AUTHORITY.md` with first lines `# Authority: <repo> run-<YYYYMMDD>-<n>`,
-`protocol: v5.5`, `Root: <harness>`, exact answers and limits. Create it with a file or patch tool, never shell text: the run catalogue
+`protocol: v5.6`, `Root: <harness>`, exact answers and limits. Create it with a file or patch tool, never shell text: the run catalogue
 records no launch from a heredoc. Keep standing rules only. Mark a default as such.
 Record seams, checks and runnable depth in `PLAN.md`. Use the [run files and claims](run-reference.md#start).
 
@@ -42,8 +42,8 @@ sharing a migration sequence or generated output as one runnable lane until the 
 Start with what is ready and prepare the next wave while builders work.
 
 Before wave 1 confirm latest main is green. Pause Renovate automerge or land its changes through the run
-while it owns the queue. Over `ci-budget:`? Prioritise a proven speed-up. Two failures of a required job
-on unchanged inputs call for runner triage.
+while it owns the queue. Going over `ci-budget:` is information only: it never fails a lane, holds a landing
+or starts tuning work inside a run. Two failures of a required job on unchanged inputs call for runner triage.
 
 ## Working
 
@@ -59,8 +59,9 @@ on unchanged inputs call for runner triage.
   Keep that branch and worktree through repairs until merge.
   Write [briefs](run-reference.md#lanes) to files and pass only paths.
   For pi, prepare a run-local `LANE.md` before dispatch. Each brief gives its `Rules:` path.
-- Lanes run format, diff check, privacy sweep, cheap lint and generators for touched packages, and the single
-  narrowest test for what they changed. Full suites and broad compiles stay with hosted CI.
+- Lanes run format, diff check, privacy sweep, cheap lint and generators for touched packages.
+  Run the narrowest test for the change, never a full suite, unless `LOOP.md` says hosted only.
+  Full suites and broad compiles stay with hosted CI.
   Run each check once. Repeat it only after you change something it covers, or after a failure.
   No benchmarks unless the acceptance asks for them.
   Resume the finished lane for CI, review or rebase repairs. Never message a running lane: that starts a duplicate. After one failed
@@ -84,29 +85,41 @@ See `run-drive --help`, `run-check --help` and [landing details](run-reference.m
    hosted selector and expected base failure from the lane. Dispatch [red and green](run-reference.md#proof)
    together on pushed refs. Use a draft never-merge PR only for PR-only checks. New features need no red
    proof unless protected. Prove behaviour at a real entry point beyond unit tests alone.
-3. Use the review table. Review at open. Ask Codex for behaviour and guarded changes.
-   **Never arm a PR touching `guarded-paths:` without a verdict for that exact head, or one `run-drive` carried
-   to an identical diff.** Record every eligible skipped re-review with `run-drive carry-review` under the [carry rules](carry-review.md). Ask for every
-   other new head without approval. `run-drive` stops at six requests.
+3. Use the review table (`run-drive` defaults to `Review: auto` and
+   classifies the diff). Review at open. **Never arm a PR touching `guarded-paths:` without a verdict for that exact
+   head, or one `run-drive` carried to an identical diff or an unguarded small update since a clear verdict.**
+   `run-drive` auto-carries eligible updates after a clear verdict; record any manual carry with `run-drive carry-review`
+   under the [carry rules](carry-review.md), and never carry after findings. Ask for every other new head without
+   approval. `run-drive` stops at six requests.
 4. Arm `gh pr merge <n> --auto --squash --match-head-commit <sha>` immediately with no hold and either
-   `Review: none` or a clear verdict. GitHub waits for required checks. Never bypass checks or force push, which skips the gate or rewrites shared history.
+   `Review: none` or a clear verdict (`run-drive publish` arms by default once review allows and takes `--signed-off`).
+   Hold only with `--hold REASON` (`proof`, `stack`, `deploy`, `live-check` or `owner`, stating what clears it).
+   GitHub waits for required checks. Never bypass checks or force push, which skips the gate or rewrites shared history.
+   On red `main` (required checks only; optional checks and dispatched proof runs never hold landings),
+   mark one owned repair PR with `--main-repair`: only that repair lands while `main` is red (still
+   passing its own required checks and any required verdict), while ordinary PRs stay held and proof
+   comparisons still run.
 5. Routine retries, re-anchors, lint, format, generator fixes and base-only syncs with an exact merge tree
    need no new approval. Repair rounds have no cap. At six Codex requests on one PR cut scope or park.
    [Repair limits](run-reference.md#repairs) still protect tests, behaviour and guards.
 6. Name scratch branches `<lane branch>-<kind>-never-merge` with a one-word kind, including
    `<lane branch>-baseline-never-merge` for a pinned base. Title their drafts `[never merge]`.
-   After each landing run `run-check reap --run <run folder> --apply`. For multi-criterion issues use
+   After each landing confirm it was tidied and deal with exceptions at once. Run
+   `run-check reap --run <run folder> --apply` (adding `--repo <checkout>` for other repositories) once per refill
+   for changed repositories and once as a complete sweep before close. For multi-criterion issues use
    `Refs #N` until a read-only explorer maps every criterion to merged code and job IDs. Turn blocking gaps into lanes.
    Close with an evidence comment once the main intent is met (about 80%, only non-blocking work left) and file
    follow-ups for the rest. Otherwise release to `ready` naming gaps.
 
 ## Checkpoints
 
+`run-drive` keeps a short `CHECKPOINT.md` with open PRs, live lanes, holds and next steps.
 Rewrite one numbered `RESUME.md` about every 10 minutes with standing rules, open PRs and next steps.
 Keep append-only published, armed, closed and carry-log [ledgers](run-reference.md#records) beside it.
-Before your harness compacts, write the handover and hand over through Orca to one fresh root: at about 320k
-context tokens on Claude Code, 400k on Codex, 450k on agy and 250k on any other root.
-On pi, stay in the session and let it compact ([pi](run-pi.md)).
+Stay in the session and compact in place rather than handing over for context size.
+After compaction, read `AUTHORITY.md`, `CHECKPOINT.md`, `RESUME.md` and `state.json`, and check live
+state before repeating a write. Only when this root is stuck or the owner asks, hand over through Orca
+to one fresh root.
 
 ## Questions
 
@@ -124,6 +137,6 @@ It is advisory and grants no approval or authority.
 
 Say why you stopped (goal met, empty queue or 3h without merge). Follow [closeout](run-reference.md#stop).
 Finish live invocations and retire their approvals before writing the closeout.
-Write `CLOSEOUT.md` with first lines `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5`.
-For an existing v5 run, copy the v5 marker from `AUTHORITY.md` as the second line instead.
+Write `CLOSEOUT.md` with first lines `# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.6`.
+For an existing v5 or v5.5 run, copy its marker from `AUTHORITY.md` as the second line instead.
 Check final main once, release claims, restore Renovate and verify `run-check close --run <run folder>`.

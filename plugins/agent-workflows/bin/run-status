@@ -498,7 +498,7 @@ def read_parked(path):
 
 def run_protocol(text):
     line = text.partition("\n")[2].partition("\n")[0].strip()
-    return {"protocol: v5": "v5", "protocol: v5.5": "v5.5"}.get(line)
+    return {"protocol: v5": "v5", "protocol: v5.5": "v5.5", "protocol: v5.6": "v5.6"}.get(line)
 
 
 def read_closeout(path, protocol):

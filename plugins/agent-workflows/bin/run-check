@@ -115,27 +115,51 @@ from typing import Any, TypedDict
 
 CLEAR, ERROR, REFUSED, NOT_READY, LIMITED = 0, 2, 3, 4, 5
 HANDBACK = {"return.md", "PR.md", "candidate.patch"}
-# Ignored directories reap may delete with a worktree: regenerable caches.
-REGEN = {"node_modules", ".terraform", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+# Ignored directories reap may delete with a worktree: regenerable caches and environments.
+REGEN = {
+    "node_modules",
+    ".terraform",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+}
 
 TEST_FILE = re.compile(
-    r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$"
-    r"|\.(test|spec)\.[cm]?[jt]sx?$"
+    r"(^|/)([Tt]ests?|__tests__|spec)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$"
+    r"|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)[^/]*Tests?\.swift$"
 )
 SKIP_MARKERS = [
     (
         (".py",),
         re.compile(
-            r"pytest\.mark\.(skip|skipif|xfail)\b|pytest\.(skip|xfail)\(|unittest\.skip|\.skipTest\("
+            r"pytest\.mark\.(skip|skipif|xfail)\b|pytest\.(skip|xfail)\(|unittest\.skip|unittest\.expectedFailure\b|\.skipTest\("
         ),
     ),
-    ((".go",), re.compile(r"\b[tb]\.Skip(f|Now)?\(")),
+    ((".go",), re.compile(r"\b(?:[tb]|T\(\))\.Skip(?:f|Now)?\(")),
     (
         (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"),
         re.compile(r"\b(it|test|describe)\.skip\b|\bx(it|test|describe)\s*\("),
     ),
     ((".rs",), re.compile(r"#\[ignore\b")),
 ]
+PY_BROAD_EXCEPT = re.compile(
+    r"^([ \t]*)except(?:\s*|\s+(?:[^:#]*\b(?:Base)?Exception\b[^:#]*)):(.*)$"
+)
+PY_BROAD_SUPPRESS = re.compile(r"\b(?:contextlib\.)?suppress\s*\([^)]*\b(?:Base)?Exception\b")
+JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+JS_EMPTY_CATCH = re.compile(
+    r"(?<!\.)\bcatch\b(?:\s*\([^)]*\))?\s*\{(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*\}"
+)
+JS_EMPTY_PROMISE_CATCH = re.compile(
+    r"\.catch\s*\(\s*(?:(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|function\s*\([^)]*\))\s*\{(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*\}\s*\)"
+)
+GO_EMPTY_ERR = re.compile(r"\bif\b[^\n{]*\berr\s*!=\s*nil\s*\{(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*\}")
+RS_EMPTY_ERR = re.compile(
+    r"\bErr\s*\([^)]*\)\s*=>\s*(?:\{(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*\}|\(\s*\))"
+)
+PROOF_DIFF_LINE_CAP = 120
 SNAPSHOT = re.compile(r"snapshot|golden|baseline|\.snap$", re.IGNORECASE)
 ALLOWLIST = re.compile(r"allow[-_.]?list|whitelist|safe[-_]?list", re.IGNORECASE)
 
@@ -393,6 +417,14 @@ def gh_ready(names):
         nap = min(until - gh_clock() + delay * random.uniform(0, 0.2), left)
         if until != said:
             print(f"GitHub limit: waiting {nap:.0f}s, then trying again", file=sys.stderr)
+            if _friction_ctx is not None:
+                _log_tool_friction(
+                    _friction_ctx[0],
+                    tool=_friction_ctx[1],
+                    verb=_friction_ctx[2],
+                    cause="rate-limit-wait",
+                    duration_s=round(nap),
+                )
             said = until
         gh_pause(nap)
 
@@ -509,6 +541,18 @@ def loop_keys(repo):
     return loop_key_lines(shown.stdout if shown.returncode == 0 else "")
 
 
+def _is_same_indent_seq_item(line: str, indent: str) -> bool:
+    if not line.startswith(indent):
+        return False
+    rest = line[len(indent) :]
+    return rest == "-" or rest.startswith(("- ", "-\t"))
+
+
+def _is_yaml_comment(line: str) -> bool:
+    stripped = line.lstrip(" \t")
+    return stripped.startswith("#") and not stripped.startswith("##")
+
+
 def loop_key_lines(text):
     keys = {}
     lines = text.splitlines()
@@ -521,19 +565,47 @@ def loop_key_lines(text):
             if not val:
                 block = []
                 j = i + 1
+                same_indent_seq = False
                 while j < len(lines):
                     nxt = lines[j]
-                    if not nxt.strip():
+                    if not nxt.strip() or _is_yaml_comment(nxt):
                         k = j + 1
-                        while k < len(lines) and not lines[k].strip():
+                        while k < len(lines) and (
+                            not lines[k].strip() or _is_yaml_comment(lines[k])
+                        ):
                             k += 1
-                        if k < len(lines) and len(lines[k]) - len(lines[k].lstrip(" \t")) > len(
+                        if k < len(lines):
+                            cand = lines[k]
+                            cand_lead = len(cand) - len(cand.lstrip(" \t"))
+                            if cand_lead > len(indent):
+                                if _is_yaml_comment(nxt):
+                                    block.append(nxt.strip())
+                                j += 1
+                                continue
+                            if (
+                                same_indent_seq
+                                or (
+                                    not block and not any(not lines[t].strip() for t in range(j, k))
+                                )
+                            ) and _is_same_indent_seq_item(cand, indent):
+                                same_indent_seq = True
+                                if _is_yaml_comment(nxt):
+                                    block.append(nxt.strip())
+                                j += 1
+                                continue
+                        if _is_yaml_comment(nxt) and len(nxt) - len(nxt.lstrip(" \t")) > len(
                             indent
                         ):
-                            j = k
+                            block.append(nxt.strip())
+                            j += 1
                             continue
                         break
-                    if len(nxt) - len(nxt.lstrip(" \t")) > len(indent):
+                    lead = len(nxt) - len(nxt.lstrip(" \t"))
+                    if lead > len(indent):
+                        block.append(nxt.strip())
+                        j += 1
+                    elif (not block or same_indent_seq) and _is_same_indent_seq_item(nxt, indent):
+                        same_indent_seq = True
                         block.append(nxt.strip())
                         j += 1
                     else:
@@ -743,15 +815,155 @@ def parse_mutation_gate(raw: str | None) -> tuple[dict[str, Any] | None, list[st
     }, []
 
 
+def _parse_guarded_item(text: str, *, allow_inline_comment: bool) -> tuple[str | None, str | None]:
+    item = text.strip()
+    if not item:
+        return None, "guarded-paths: empty pattern"
+    if item[0] in ('"', "'"):
+        q = item[0]
+        if allow_inline_comment:
+            m = re.fullmatch(rf"{q}([^{q}]*){q}(?:[ \t]+#.*)?", item)
+        else:
+            m = re.fullmatch(rf"{q}([^{q}]*){q}", item)
+        if not m:
+            return None, f"guarded-paths: unterminated or invalid quote in {item!r}"
+        val = m.group(1).strip()
+    else:
+        if allow_inline_comment:
+            item = re.sub(r"[ \t]+#.*$", "", item).strip()
+        if item.startswith(("{", "}", "]", "- ", "-\t")) or item == "-":
+            return None, f"guarded-paths: invalid pattern {item!r}"
+        if (
+            item.startswith("[")
+            and item.endswith("]")
+            and (item == "[]" or any(ch in item for ch in (",", "/", " ", "\t", '"', "'")))
+        ):
+            return None, f"guarded-paths: YAML flow list {item!r} is not supported"
+        val = item
+    if not val:
+        return None, "guarded-paths: empty pattern"
+    if val.startswith("/"):
+        return None, f"guarded-paths: pattern {val!r} must be repository-relative (no leading '/')"
+    while val.startswith("./"):
+        val = val[2:]
+    if not val or val == "." or not val.strip("/"):
+        return None, f"guarded-paths: invalid pattern {item!r}"
+    if val.endswith("/"):
+        val = re.sub(r"/+$", "/", val)
+    return val, None
+
+
+def parse_guarded_paths(raw: str | None) -> tuple[list[str], list[str]]:
+    """Parse and validate an optional LOOP.md guarded-paths value.
+
+    Accepts a comma-separated line, 'none', or a YAML '-' list. An unreadable or empty value
+    produces findings instead of silently guarding nothing."""
+    if raw is None:
+        return [], []
+    stripped = raw.strip()
+    if not stripped:
+        return [], ["guarded-paths: empty value (use 'none' to guard nothing)"]
+
+    patterns: list[str] = []
+    findings: list[str] = []
+    if "\n" in raw:
+        for line in raw.splitlines():
+            item = line.strip()
+            if not item or item.startswith("#"):
+                continue
+            m = re.match(r"^-(?:[ \t]+(.*))?$", item)
+            if not m:
+                findings.append(
+                    f"guarded-paths: invalid list entry {item!r} "
+                    "(expected '- <path>' per line or a single comma-separated line)"
+                )
+                continue
+            val_raw = (m.group(1) or "").strip()
+            if not val_raw:
+                findings.append("guarded-paths: empty list entry '-'")
+                continue
+            val, err = _parse_guarded_item(val_raw, allow_inline_comment=True)
+            if err:
+                findings.append(err)
+                continue
+            assert val is not None
+            if val.lower() == "none":
+                findings.append(
+                    "guarded-paths: use 'guarded-paths: none' on one line to guard nothing"
+                )
+                continue
+            if "," in val:
+                findings.append(
+                    f"guarded-paths: list entry {val!r} contains ',' (put one pattern per '-' line)"
+                )
+                continue
+            patterns.append(val)
+        if not patterns and not findings:
+            findings.append("guarded-paths: empty list (use 'none' to guard nothing)")
+        return ([] if findings else patterns), findings
+
+    if stripped.lower() == "none":
+        return [], []
+    if re.fullmatch(r"[|>][+-]?\d*", stripped):
+        return [], [
+            (
+                f"guarded-paths: unsupported YAML block scalar {stripped!r} "
+                "(use comma-separated patterns or a '-' list)"
+            )
+        ]
+    if stripped == "[]":
+        return [], ["guarded-paths: empty list '[]' (use 'none' to guard nothing)"]
+    if stripped.startswith(("{", "}", "- ", "-\t")) or stripped == "-":
+        return [], [
+            (
+                f"guarded-paths: invalid value {stripped!r} "
+                "(expected comma-separated patterns or a '-' list)"
+            )
+        ]
+    if (
+        stripped.startswith("[")
+        and stripped.endswith("]")
+        and any(ch in stripped for ch in (",", "/", " ", "\t", '"', "'"))
+    ):
+        return [], [
+            (
+                f"guarded-paths: YAML flow list {stripped!r} is not supported "
+                "(use comma-separated patterns or a '-' list)"
+            )
+        ]
+
+    parts = [part.strip() for part in stripped.split(",")]
+    non_empty = [part for part in parts if part]
+    if not non_empty:
+        return [], ["guarded-paths: empty value (use 'none' to guard nothing)"]
+    for part in non_empty:
+        val, err = _parse_guarded_item(part, allow_inline_comment=False)
+        if err:
+            findings.append(err)
+            continue
+        assert val is not None
+        if val.lower() == "none":
+            findings.append("guarded-paths: 'none' cannot be combined with other patterns")
+            continue
+        patterns.append(val)
+    return ([] if findings else patterns), findings
+
+
 def parse_loop_md(text: str) -> dict[str, Any]:
-    """Parse LOOP.md keys and validate optional structured keys such as mutation-gate."""
+    """Parse LOOP.md keys and validate optional structured keys such as mutation-gate and guarded-paths."""
     keys = loop_key_lines(text)
+    findings: list[str] = []
     gate = None
     if "mutation-gate" in keys:
-        gate, findings = parse_mutation_gate(keys["mutation-gate"])
-        if findings:
-            raise Fail("; ".join(findings), "invalid-loop-md", REFUSED)
-    return {"keys": keys, "mutation_gate": gate}
+        gate, gate_findings = parse_mutation_gate(keys["mutation-gate"])
+        findings.extend(gate_findings)
+    guards: list[str] = []
+    if "guarded-paths" in keys:
+        guards, guard_findings = parse_guarded_paths(keys["guarded-paths"])
+        findings.extend(guard_findings)
+    if findings:
+        raise Fail("; ".join(findings), "invalid-loop-md", REFUSED)
+    return {"keys": keys, "mutation_gate": gate, "guarded_paths": guards}
 
 
 def evaluate_mutation_gate(
@@ -774,16 +986,46 @@ def evaluate_mutation_gate(
 
 
 def globs(value):
-    items = [g.strip() for g in (value or "").split(",") if g.strip()]
+    if not value:
+        return []
+    if "\n" in value:
+        items = []
+        for line in value.splitlines():
+            item = line.strip()
+            if not item or item.startswith("#"):
+                continue
+            m = re.match(r"^-[ \t]+(.+)$", item)
+            if m:
+                val = _unquote_loop_value(m.group(1).strip())
+                if val:
+                    items.append(val)
+            else:
+                items.append(item)
+        return [] if items in ([], ["none"]) else items
+    items = [g.strip() for g in value.split(",") if g.strip()]
     return [] if items in ([], ["none"]) else items
 
 
+def _guarded_match(path: str, pattern: str) -> bool:
+    g = pattern.strip()
+    while g.startswith("./"):
+        g = g[2:]
+    if not g:
+        return False
+    if g.endswith("/"):
+        g = re.sub(r"/+$", "/", g)
+        if g == "/":
+            return False
+        return fnmatch.fnmatchcase(path, g + "*")
+    if fnmatch.fnmatchcase(path, g):
+        return True
+    if not any(ch in g for ch in "*?[") and path.startswith(g + "/"):
+        return True
+    return "/" not in g and fnmatch.fnmatchcase(os.path.basename(path), g)
+
+
 def guarded(path, patterns):
-    return any(
-        fnmatch.fnmatchcase(path, g)
-        or ("/" not in g and fnmatch.fnmatchcase(os.path.basename(path), g))
-        for g in patterns
-    )
+    return any(_guarded_match(path, g) for g in patterns)
 
 
 def diff_path(text):
@@ -806,11 +1048,13 @@ class FileDiff(TypedDict):
     deleted: bool
     added: list[str]
     removed: list[str]
+    hunks: list[tuple[list[str], list[str]]]
+    raw: list[str]
 
 
 def parse_diff(text):
     """Per file of a unified diff: its paths, the old and new path (None for the side that does not exist),
-    whether deleted, and its added and removed lines."""
+    whether deleted, its added and removed lines, per-hunk (old, new) lines, and raw diff lines."""
     files: list[FileDiff] = []
     cur: FileDiff | None = None
     hunk = False
@@ -827,31 +1071,103 @@ def parse_diff(text):
                 "deleted": False,
                 "added": [],
                 "removed": [],
+                "hunks": [],
+                "raw": [line],
             }
             files.append(cur)
             hunk = False
         elif cur is None:
             continue
         elif line.startswith("@@ "):
+            cur["raw"].append(line)
+            cur["hunks"].append(([], []))
             hunk = True
         elif hunk:
+            cur["raw"].append(line)
             if line.startswith("+"):
                 cur["added"].append(line[1:])
+                cur["hunks"][-1][1].append(line[1:])
             elif line.startswith("-"):
                 cur["removed"].append(line[1:])
+                cur["hunks"][-1][0].append(line[1:])
+            elif line.startswith(" "):
+                cur["hunks"][-1][0].append(line[1:])
+                cur["hunks"][-1][1].append(line[1:])
         elif line.startswith("deleted file mode"):
+            cur["raw"].append(line)
             cur["deleted"] = True
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            cur["raw"].append(line)
             _, side, path = line.split(" ", 2)
             path = diff_path(path)
             cur["paths"].add(path)
             cur["old" if side == "from" else "new"] = path
         elif line.startswith(("--- ", "+++ ")):
+            cur["raw"].append(line)
             path = diff_path(line[4:].removesuffix("\t"))
             if path.startswith(("a/", "b/")):
                 cur["paths"].add(path[2:])
                 cur["old" if line.startswith("--- ") else "new"] = path[2:]
+        else:
+            cur["raw"].append(line)
     return files
+
+
+def _count_python_swallowed(lines: list[str]) -> int:
+    count = 0
+    n = len(lines)
+    for i, line in enumerate(lines):
+        code = line.split("#", 1)[0]
+        if PY_BROAD_SUPPRESS.search(code):
+            count += 1
+        m = PY_BROAD_EXCEPT.match(line)
+        if not m:
+            continue
+        indent_len = len(m.group(1))
+        rest = m.group(2).split("#", 1)[0].strip()
+        if rest in ("pass", "..."):
+            count += 1
+            continue
+        if rest:
+            continue
+        j = i + 1
+        while j < n:
+            stripped = lines[j].strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            j += 1
+        if j >= n:
+            continue
+        body_indent = len(lines[j]) - len(lines[j].lstrip(" \t"))
+        if body_indent <= indent_len:
+            continue
+        stmt = lines[j].split("#", 1)[0].strip()
+        if stmt not in ("pass", "..."):
+            continue
+        k = j + 1
+        while k < n:
+            stripped = lines[k].strip()
+            if stripped and not stripped.startswith("#"):
+                break
+            k += 1
+        if k >= n or (len(lines[k]) - len(lines[k].lstrip(" \t"))) <= indent_len:
+            count += 1
+    return count
+
+
+def count_swallowed_errors(path: str, lines: list[str]) -> int:
+    if not lines:
+        return 0
+    if path.endswith(".py") or "." not in os.path.basename(path):
+        return _count_python_swallowed(lines)
+    text = "\n".join(lines)
+    if path.endswith(JS_EXTS):
+        return len(JS_EMPTY_CATCH.findall(text)) + len(JS_EMPTY_PROMISE_CATCH.findall(text))
+    if path.endswith(".go"):
+        return len(GO_EMPTY_ERR.findall(text))
+    if path.endswith(".rs"):
+        return len(RS_EMPTY_ERR.findall(text))
+    return 0
 
 
 def refusals(diff_text, guard_globs):
@@ -872,11 +1188,139 @@ def refusals(diff_text, guard_globs):
                     old = sum(bool(marker.search(l)) for l in f["removed"])
                     if new > old:
                         hits.append(f"test-skipped: {path} ({new - old} new skip marker(s))")
+        target = f["new"]
+        if target and not f["deleted"]:
+            old_sw = sum(count_swallowed_errors(target, old_h) for old_h, _ in f["hunks"])
+            new_sw = sum(count_swallowed_errors(target, new_h) for _, new_h in f["hunks"])
+            if new_sw > old_sw:
+                hits.append(f"error-swallowed: {target} ({new_sw - old_sw} new swallowed error(s))")
         # A rename arrives as a rename, not a deletion: out of test discovery it still removes the test.
         old, new = f["old"], f["new"]
         if old and new and old != new and TEST_FILE.search(old) and not TEST_FILE.search(new):
             hits.append(f"test-deleted: {old} (renamed out of test discovery to {new})")
     return list(dict.fromkeys(hits))
+
+
+def normalize_proof_test(raw: str) -> str:
+    text = raw.strip()
+    if "::" in text:
+        text = text.split("::", 1)[0].strip()
+    while text.startswith("./"):
+        text = text[2:]
+    if text in (".", "..."):
+        return ""
+    text = text.removesuffix("/...").rstrip("/")
+    if not text:
+        return ""
+    if text.startswith("/") or ".." in text.split("/"):
+        raise Fail(f"--proof-test must be a repository-relative path: {raw!r}", "usage")
+    return text
+
+
+def compare_proof_tests(
+    repo: str, comparator: str, head: str, proof_tests: list[str] | tuple[str, ...] = ()
+) -> tuple[list[str], list[str]]:
+    """Compare proving test files between the red comparator commit and the fix head."""
+    targets = [normalize_proof_test(p) for p in proof_tests]
+    for label, sha in (("comparator", comparator), ("head", head)):
+        if git(
+            repo, "--no-replace-objects", "cat-file", "-e", f"{sha}^{{commit}}", check=False
+        ).returncode:
+            git(repo, "fetch", "--no-tags", "origin", sha, check=False)
+        kind = git(repo, "--no-replace-objects", "cat-file", "-t", sha, check=False)
+        if kind.returncode != 0 or kind.stdout.strip() != "commit":
+            return [f"proof-test-changed: cannot verify {label} commit {sha}"], []
+
+    hits: list[str] = []
+    missing_targets: set[str] = set()
+    for target in targets:
+        if not target:
+            continue
+        in_comp = (
+            git(
+                repo,
+                "--no-replace-objects",
+                "cat-file",
+                "-e",
+                f"{comparator}:{target}",
+                check=False,
+            ).returncode
+            == 0
+        )
+        in_head = (
+            git(
+                repo, "--no-replace-objects", "cat-file", "-e", f"{head}:{target}", check=False
+            ).returncode
+            == 0
+        )
+        if not in_comp and not in_head:
+            missing_targets.add(target)
+            hits.append(f"proof-test-changed: {target} (not found in comparator or head)")
+
+    active_targets = [t for t in targets if t not in missing_targets]
+    if targets and not active_targets:
+        return list(dict.fromkeys(hits)), []
+
+    pathspec = (
+        [t for t in active_targets if t] if active_targets and "" not in active_targets else []
+    )
+    patch = git(
+        repo,
+        "--no-replace-objects",
+        "diff",
+        "--patch",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--text",
+        "--word-diff=none",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "--submodule=short",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+        "--find-renames=50%",
+        "-l0",
+        comparator,
+        head,
+        "--",
+        *pathspec,
+    ).stdout
+
+    diff_lines: list[str] = []
+    for f in parse_diff(patch):
+        paths = f["paths"]
+        if not active_targets or "" in active_targets:
+            matched = any(TEST_FILE.search(p) for p in paths)
+        else:
+            matched = any(
+                (t in paths) or any(p.startswith(t + "/") and TEST_FILE.search(p) for p in paths)
+                for t in active_targets
+                if t
+            )
+        if not matched:
+            continue
+        old, new = f["old"], f["new"]
+        if old and new and old != new:
+            display = f"{old} -> {new}"
+        else:
+            display = new or old or min(paths)
+        hits.append(f"proof-test-changed: {display}")
+        raw = [line for line in f["raw"] if line or diff_lines]
+        while raw and raw[-1] == "":
+            raw.pop()
+        diff_lines.extend(raw)
+
+    if len(diff_lines) > PROOF_DIFF_LINE_CAP:
+        omitted = len(diff_lines) - PROOF_DIFF_LINE_CAP
+        diff_lines = [
+            *diff_lines[:PROOF_DIFF_LINE_CAP],
+            f"... ({omitted} more proving-test diff line(s) omitted)",
+        ]
+    return list(dict.fromkeys(hits)), diff_lines
 
 
 def current_rows(rows):
@@ -948,6 +1392,7 @@ def gate_rows(repo, pr, named, *, all_rows=None, required=None):
 
 
 CI_SCRATCH = re.compile(r"^renovate/|never-merge|red-proof|scratch", re.IGNORECASE)
+CI_BUDGET_DEFAULT_DAYS = 14
 CI_BUDGET_DRIFT = 0.20
 CI_BUDGET_FLOOR_MIN = 5
 CI_RUN_FIELDS = "id,name,workflow_id,head_sha,head_branch,event,status,conclusion,run_attempt,created_at,updated_at"
@@ -1074,6 +1519,13 @@ def required_workflows(slug, runs, patterns):
     return found or None
 
 
+def measure_ci_window(slug, days, patterns):
+    runs = ci_api_runs(slug, days)
+    workflows = required_workflows(slug, runs, patterns) if patterns else None
+    samples, left_out = ci_wall_times(runs, workflows)
+    return runs, workflows, samples, left_out
+
+
 def ci_budget(a):
     slug = a.repo
     keys = {}
@@ -1092,15 +1544,25 @@ def ci_budget(a):
         )
         keys = loop_key_lines(shown.stdout) if shown.returncode == 0 else {}
     patterns = a.required or globs(keys.get("ci-required"))
-    runs = ci_api_runs(slug, a.days)
-    workflows = required_workflows(slug, runs, patterns) if patterns else None
+    used_days = a.days
+    runs, workflows, samples, left_out = measure_ci_window(slug, used_days, patterns)
+    initial_samples = len(samples)
+    fallback_days = a.fallback_days if a.fallback_days is not None else CI_BUDGET_DEFAULT_DAYS
+    expanded = False
+    if a.min_samples and initial_samples < a.min_samples and fallback_days > used_days:
+        used_days = fallback_days
+        runs, workflows, samples, left_out = measure_ci_window(slug, used_days, patterns)
+        expanded = True
     gate = (
         f"workflows with a job matching {', '.join(patterns)}"
         if workflows
         else "every pull_request workflow (no ci-required job matched)"
     )
-    samples, left_out = ci_wall_times(runs, workflows)
-    a.lines.append(f"{slug}: {len(samples)} sample(s) over {a.days} days, gate = {gate}")
+    a.lines.append(f"{slug}: {len(samples)} sample(s) over {used_days} days, gate = {gate}")
+    if expanded:
+        a.lines.append(
+            f"expanded from {a.days} days: fewer than {a.min_samples} qualifying samples ({initial_samples})"
+        )
     if len(runs) >= CI_API_CAP:
         a.lines.append(
             f"warning: {len(runs)} runs is the API cap: the window may be cut short; lower --days"
@@ -1111,7 +1573,9 @@ def ci_budget(a):
         )
     data = {
         "repo": slug,
-        "days": a.days,
+        "days": used_days,
+        "requested_days": a.days,
+        "expanded": expanded,
         "samples": len(samples),
         "left_out": left_out,
         "gate": gate,
@@ -1165,17 +1629,18 @@ LOG_LEAD_TS = re.compile(
 )
 REFILL_KEYED_4 = re.compile(
     r"\blive\s*[=:]?\s*(\d+)\s*[/,;]\s*ceiling\s*[=:]?\s*(\d+|none|null|off|-)\s*[/,;]\s*"
-    r"runnable\s*[=:]?\s*(\d+)(?:\s*[/,;]\s*held(?:_tasks)?\s*[=:]?\s*(\d+))?",
+    r"runnable\s*[=:]?\s*(\d+|unknown|none|null|\?|-)(?:\s*[/,;]\s*held(?:_tasks)?\s*[=:]?\s*(\d+))?",
     re.IGNORECASE,
 )
 REFILL_KEYED_3 = re.compile(
-    r"\blive\s*[=:]?\s*(\d+)\s*[/,;]\s*runnable\s*[=:]?\s*(\d+)\s*[/,;]\s*"
+    r"\blive\s*[=:]?\s*(\d+)\s*[/,;]\s*runnable\s*[=:]?\s*(\d+|unknown|none|null|\?|-)\s*[/,;]\s*"
     r"held(?:_tasks)?\s*[=:]?\s*(\d+)",
     re.IGNORECASE,
 )
 REFILL_POS_4 = re.compile(
     r"(?:live\s*/\s*ceiling\s*/\s*runnable\s*/\s*held(?:_tasks)?|"
-    r"refill(?:\s+[\w.-]+)?)\s*[:=]\s*(\d+)\s*/\s*(\d+|none|null|off|-)\s*/\s*(\d+)\s*/\s*(\d+)",
+    r"refill(?:\s+[\w.-]+)?)\s*[:=]\s*(\d+)\s*/\s*(\d+|none|null|off|-)\s*/\s*"
+    r"(\d+|unknown|none|null|\?|-)\s*/\s*(\d+)",
     re.IGNORECASE,
 )
 REFILL_POS_3 = re.compile(
@@ -1340,6 +1805,10 @@ def parse_ceiling_token(token):
     return None if token.lower() in ("none", "null", "off", "-") else int(token)
 
 
+def parse_runnable_token(token):
+    return None if token.lower() in ("unknown", "none", "null", "?", "-") else int(token)
+
+
 def parse_log_refill_line(line, order):
     lead = LOG_LEAD_TS.match(line)
     if not lead:
@@ -1364,7 +1833,7 @@ def parse_log_refill_line(line, order):
             live=int(m[1]),
             ceiling=ceiling,
             band=band,
-            runnable=int(m[3]),
+            runnable=parse_runnable_token(m[3]),
         )
     if m := REFILL_POS_4.search(rest):
         ceiling = parse_ceiling_token(m[2])
@@ -1377,7 +1846,7 @@ def parse_log_refill_line(line, order):
             live=int(m[1]),
             ceiling=ceiling,
             band=band,
-            runnable=int(m[3]),
+            runnable=parse_runnable_token(m[3]),
         )
     if m := REFILL_KEYED_3.search(rest):
         return StateEvent(
@@ -1386,7 +1855,7 @@ def parse_log_refill_line(line, order):
             source="log",
             live=int(m[1]),
             band=band,
-            runnable=int(m[2]),
+            runnable=parse_runnable_token(m[2]),
         )
     if m := REFILL_POS_3.search(rest):
         return StateEvent(
@@ -2198,45 +2667,77 @@ def oversized_diff(repo, number, pr, *, verify_rest=True):
         raise Fail(f"cannot verify the local diff: {e}") from e
 
 
-def land(a):
-    repo = os.path.abspath(a.repo)
+def evaluate_land(
+    *,
+    repo,
+    pr_number,
+    head,
+    lines,
+    signed_off=None,
+    local_checked=None,
+    comparator=None,
+    proof_test=None,
+    pr_snapshot=None,
+    all_checks=None,
+    required_checks=None,
+    latest_out=None,
+):
+    if not SHA.fullmatch(head) or pr_number < 1:
+        raise Fail(
+            "--head must be a full 40-character commit SHA and --pr must be positive", "usage"
+        )
+    if proof_test and not comparator:
+        raise Fail("--proof-test requires --comparator", "usage")
+    if comparator is not None:
+        if not SHA.fullmatch(comparator):
+            raise Fail("--comparator must be a full 40-character commit SHA", "usage")
+        if comparator == head:
+            raise Fail("--comparator must differ from --head", "usage")
+    repo = os.path.abspath(repo)
+
+    def check_pr_row(row):
+        if not isinstance(row, dict) or not isinstance(row.get("state"), str):
+            raise Fail("gh pr view did not return a pull request")
+        if row.get("baseRefName") != "main":
+            raise Fail(
+                f"cannot land #{pr_number}: expected base main, got {row.get('baseRefName')}",
+                "base-mismatch",
+                REFUSED,
+            )
+        return row
 
     def view():
         row = gh_json(
             repo,
             "pr",
             "view",
-            str(a.pr),
+            str(pr_number),
             "--json",
-            "headRefOid,baseRefOid,baseRefName,state,changedFiles,additions,deletions,url",
+            "headRefOid,baseRefOid,baseRefName,state,changedFiles,additions,deletions,url,mergeStateStatus",
         )
-        if not isinstance(row, dict) or not isinstance(row.get("state"), str):
-            raise Fail("gh pr view did not return a pull request")
-        if row.get("baseRefName") != "main":
-            raise Fail(
-                f"cannot land #{a.pr}: expected base main, got {row.get('baseRefName')}",
-                "base-mismatch",
-                REFUSED,
-            )
-        return row
+        return check_pr_row(row)
 
-    pr = view()
+    pr = check_pr_row(pr_snapshot) if pr_snapshot is not None else view()
     if pr.get("state") != "OPEN":
-        raise Fail(f"pull request #{a.pr} is {pr.get('state')}", "pr-not-open", NOT_READY)
-    if pr.get("headRefOid") != a.head:
+        raise Fail(f"pull request #{pr_number} is {pr.get('state')}", "pr-not-open", NOT_READY)
+    if pr.get("headRefOid") != head:
         raise Fail(
-            f"not ready: head is {pr.get('headRefOid')}, not {a.head}", "head-mismatch", NOT_READY
+            f"not ready: head is {pr.get('headRefOid')}, not {head}", "head-mismatch", NOT_READY
         )
     keys = loop_keys(repo)
+    loop_findings: list[str] = []
     if "mutation-gate" in keys:
         _, gate_findings = parse_mutation_gate(keys.get("mutation-gate"))
-        if gate_findings:
-            a.lines.extend(gate_findings)
-            raise Fail(
-                f"{len(gate_findings)} invalid LOOP.md finding(s)", "invalid-loop-md", REFUSED
-            )
+        loop_findings.extend(gate_findings)
+    guard_patterns: list[str] = []
+    if "guarded-paths" in keys:
+        guard_patterns, guard_findings = parse_guarded_paths(keys.get("guarded-paths"))
+        loop_findings.extend(guard_findings)
+    if loop_findings:
+        lines.extend(loop_findings)
+        raise Fail(f"{len(loop_findings)} invalid LOOP.md finding(s)", "invalid-loop-md", REFUSED)
     gate = keys.get("local-gate")
-    if gate not in (None, "", "none") and a.local_checked != f"{a.head}:{gate}":
+    if gate not in (None, "", "none") and local_checked != f"{head}:{gate}":
         raise Fail(
             "run the current LOOP.md local-gate on this head; attest --local-checked HEAD:GATE",
             "local-gate-unverified",
@@ -2245,19 +2746,25 @@ def land(a):
     proactive = large_diff(pr)
     local = proactive
     if not local:
-        result = run(["gh", "pr", "diff", str(a.pr), "--color", "never"], cwd=repo, check=False)
+        result = run(
+            ["gh", "pr", "diff", str(pr_number), "--color", "never"], cwd=repo, check=False
+        )
         if result.returncode and not re.search(r"\(HTTP 406\)\s*$", result.stderr):
             raise Fail(f"gh pr diff failed: {(result.stderr or result.stdout).strip()[:300]}")
         local = bool(result.returncode)
         patch = result.stdout
     if local:
         try:
-            patch = oversized_diff(repo, a.pr, pr, verify_rest=not proactive)
+            patch = oversized_diff(repo, pr_number, pr, verify_rest=not proactive)
         except Fail as err:
             raise Fail(str(err), "diff-too-large", REFUSED) from err
-    hits = refusals(patch, globs(keys.get("guarded-paths")))
+    hits = refusals(patch, guard_patterns)
+    proof_diff_lines: list[str] = []
+    if comparator:
+        proof_hits, proof_diff_lines = compare_proof_tests(repo, comparator, head, proof_test or ())
+        hits.extend(proof_hits)
     waiting, seen, named = [], set(), globs(keys.get("ci-required"))
-    for c in gate_rows(repo, a.pr, named):
+    for c in gate_rows(repo, pr_number, named, all_rows=all_checks, required=required_checks):
         seen.add(c.get("name"))
         if c.get("bucket") not in ("pass", "skipping"):
             waiting.append(f"check {c.get('name')}: {c.get('bucket')} ({c.get('state')})")
@@ -2265,22 +2772,90 @@ def land(a):
         if name not in seen:
             waiting.append(f"check {name}: not reported (named by LOOP.md ci-required)")
     latest = view()
-    if latest.get("headRefOid") != a.head:
+    if latest_out is not None:
+        latest_out["latest"] = latest
+    if latest.get("headRefOid") != head:
         raise Fail("the head moved while checking", "head-mismatch", NOT_READY)
     if latest.get("state") != "OPEN":
-        raise Fail(f"pull request #{a.pr} is {latest.get('state')}", "pr-not-open", NOT_READY)
+        raise Fail(f"pull request #{pr_number} is {latest.get('state')}", "pr-not-open", NOT_READY)
     if local and latest.get("baseRefOid") != pr["baseRefOid"]:
         raise Fail("the base moved while checking the local diff", "base-mismatch", NOT_READY)
-    a.lines.extend(hits)
-    if hits and a.signed_off:
-        a.lines.append(f"signed off: {a.signed_off}")
-    needs_signoff = hits and not a.signed_off
-    a.lines.extend(f"not ready: {w}" for w in (waiting if needs_signoff else waiting[1:]))
+    lines.extend(hits)
+    if proof_diff_lines:
+        lines.append("proof-test-diff:")
+        lines.extend(proof_diff_lines)
+    if hits and signed_off:
+        lines.append(f"signed off: {signed_off}")
+    needs_signoff = hits and not signed_off
+    lines.extend(f"not ready: {w}" for w in (waiting if needs_signoff else waiting[1:]))
     if needs_signoff:
         raise Fail(f"{len(hits)} hit(s); a merge needs --signed-off", "needs-signed-off", REFUSED)
     if waiting:
         raise Fail(f"not ready: {waiting[0]}", "checks-not-ready", NOT_READY)
-    a.lines.append(f"clear: #{a.pr} at {a.head}")
+    lines.append(f"clear: #{pr_number} at {head}")
+    return latest
+
+
+def land_in_process(
+    *,
+    repo,
+    pr_number,
+    head,
+    signed_off=None,
+    local_checked=None,
+    comparator=None,
+    proof_test=None,
+    pr_snapshot=None,
+    all_checks=None,
+    required_checks=None,
+):
+    """Run the landing check in-process with pre-read snapshots while re-reading the final head live."""
+    lines: list[str] = []
+    latest_box: dict[str, Any] = {}
+    try:
+        evaluate_land(
+            repo=repo,
+            pr_number=pr_number,
+            head=head,
+            lines=lines,
+            signed_off=signed_off,
+            local_checked=local_checked,
+            comparator=comparator,
+            proof_test=proof_test,
+            pr_snapshot=pr_snapshot,
+            all_checks=all_checks,
+            required_checks=required_checks,
+            latest_out=latest_box,
+        )
+        return CLEAR, tuple(lines), latest_box.get("latest")
+    except Limited:
+        raise
+    except (Fail, OSError, UnicodeError) as caught:
+        err = caught if isinstance(caught, Fail) else Fail(str(caught))
+        message = " ".join(str(err).splitlines())
+        status = getattr(err, "status", ERROR)
+        if status in (ERROR, REFUSED) and _friction_ctx is not None:
+            _log_tool_friction(
+                _friction_ctx[0],
+                tool="run-check",
+                verb="land",
+                cause=err.code,
+                lane=_friction_ctx[3],
+            )
+        return status, (f"refused: {err.code}: {message}", *lines), latest_box.get("latest")
+
+
+def land(a):
+    evaluate_land(
+        repo=a.repo,
+        pr_number=a.pr,
+        head=a.head,
+        lines=a.lines,
+        signed_off=a.signed_off,
+        local_checked=a.local_checked,
+        comparator=a.comparator,
+        proof_test=a.proof_test,
+    )
 
 
 def on_run(branch, prefix):
@@ -2796,6 +3371,25 @@ AUTHORITY_CAP, RUN_LOG_CAP = 32 * 1024, 256 * 1024
 FRICTION_CAP, FRICTION_LINE_CAP = 256 * 1024, 4096
 FRICTION_KINDS = ("tool", "hook", "rule", "ci", "permission", "env")
 FRICTION_KEYS = frozenset({"ts", "run", "harness", "repo", "lane", "kind", "summary", "evidence"})
+FRICTION_CAUSE = re.compile(r"^[a-z][a-z0-9-]*$")
+FRICTION_AUTH_ROOT = re.compile(r"^Root:[ \t]*(\S[^\r\n]*?)[ \t]*$", re.IGNORECASE)
+FRICTION_AUTH_REPO = re.compile(r"^# Authority:[ \t]*(\S+)[ \t]+run-\d{8}-\d+[ \t]*$")
+CHECK_VERBS = frozenset(
+    {
+        "land",
+        "reap",
+        "close",
+        "census",
+        "recipe",
+        "setup",
+        "folder",
+        "return",
+        "loop-md",
+        "ci-budget",
+        "lanes",
+    }
+)
+_friction_ctx: tuple[str, str, str | None, str | None] | None = None
 RUN_FOLDER_NAME = re.compile(r"^run-\d{8}-\d+$")
 PLAN_PATH_TOKEN = re.compile(r"^[\w.*@-]+(?:/[\w.*@-]+)*/?$")
 PLAN_SEP_CELL = re.compile(r"^:?-+:?$")
@@ -2803,6 +3397,7 @@ ROOT_LINE = re.compile(r"^Root:[ \t]*\S", re.IGNORECASE)
 CLOSEOUT_REQUIRED_SECTIONS = ("Landed", "Parked", "Decisions needed", "Spend by role")
 LANE_RETURN_CAP_UTF16 = 1800
 LANE_RETURN_STATUSES = ("complete", "candidate", "partial", "blocked", "failed")
+LANE_RETURN_VERDICTS = ("PASS", "FAIL")
 LANE_RETURN_PRIORITIES = ("p1", "p2", "p3")
 LANE_RETURN_BLOCK = re.compile(
     r"^```lane-return[ \t]*\r?\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL
@@ -2819,6 +3414,7 @@ RUN_FILES = {
     "carry-log.jsonl",
     "AUTHORITY.md",
     "AUTHORITY-HISTORY.md",
+    "CHECKPOINT.md",
     "CLOSEOUT.md",
     "COORDINATOR.md",
     "COORDINATOR.log",
@@ -2832,6 +3428,8 @@ RUN_FILES = {
     "PLAN.md",
     "RESUME.md",
     "UNATTENDED",
+    "renovate-held",
+    "renovate-released",
     "coordinator.json",
     "coordinator.json.lock",
     "coordinator.stop",
@@ -2842,6 +3440,7 @@ RUN_FILES = {
     "state.json.lock",
     "status.json",
     "sweep.json",
+    "census.json",
     "census.md",
     "census.csv",
     "sessions.json",
@@ -2948,7 +3547,32 @@ def _plan_paths_overlap(token_a: str, token_b: str) -> bool:
     return bool(concrete_b and len(segs_a) > len(segs_b) and segs_a[: len(segs_b)] == segs_b)
 
 
-def lint_plan_text(text: str) -> list[str]:
+def _load_plan_queue_lanes(run_dir: str) -> dict[str, dict[str, Any]] | None:
+    path = os.path.join(run_dir, "scratch", "plan", "queue.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError, ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("lanes"), list):
+        return None
+    return {
+        str(lane["id"]): lane for lane in data["lanes"] if isinstance(lane, dict) and lane.get("id")
+    }
+
+
+def _canonical_plan_repo(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip().strip("`").strip()
+    if not cleaned or cleaned.casefold() in ("-", "none", "unknown", "n/a"):
+        return None
+    return cleaned.casefold()
+
+
+def lint_plan_text(text: str, *, queue_lanes: dict[str, dict[str, Any]] | None = None) -> list[str]:
     """Ported from run-mods/hooks/lint.ts: check lane tables for a check column and file overlaps."""
     lines = text.splitlines()
     found: list[str] = []
@@ -2963,13 +3587,17 @@ def lint_plan_text(text: str) -> list[str]:
             continue
         head = [c.lower() for c in _md_cells(line)]
         lane_idx = head.index("lane")
+        repo_idx = next(
+            (idx for idx, c in enumerate(head) if re.fullmatch(r"repo(?:sitory)?", c)), -1
+        )
         check_idx = next((idx for idx, c in enumerate(head) if "check" in c), -1)
         files_idx = next((idx for idx, c in enumerate(head) if "files" in c), -1)
         if check_idx < 0:
             found.append(
                 "PLAN.md: the lane table has no check column: each lane needs its proving check"
             )
-        owned: list[tuple[str, str]] = []
+        owned: list[tuple[str, str | None, str]] = []
+        reported: set[tuple[str, str, str]] = set()
         i += 1
         while i < len(lines) and lines[i].strip().startswith("|"):
             row = _md_cells(lines[i])
@@ -2981,9 +3609,22 @@ def lint_plan_text(text: str) -> list[str]:
                 found.append(f"PLAN.md: lane {name} has no check")
             if files_idx < 0:
                 continue
+            q_entry = queue_lanes.get(name) if queue_lanes else None
+            repo_key = (
+                _canonical_plan_repo(row[repo_idx])
+                if repo_idx >= 0 and repo_idx < len(row)
+                else None
+            )
+            if repo_key is None and q_entry is not None:
+                repo_key = _canonical_plan_repo(str(q_entry.get("repo") or ""))
             cell = row[files_idx] if files_idx < len(row) else ""
-            for raw in re.split(r"[,;]", cell):
-                token = raw.strip().replace("`", "")
+            raw_tokens = [raw.strip().replace("`", "") for raw in re.split(r"[,;]", cell)]
+            if q_entry is not None:
+                for extra in (*(q_entry.get("files") or ()), *(q_entry.get("generated") or ())):
+                    tok = str(extra).strip().replace("`", "")
+                    if tok and tok not in raw_tokens:
+                        raw_tokens.append(tok)
+            for token in raw_tokens:
                 if not (PLAN_PATH_TOKEN.fullmatch(token) and ("/" in token or "." in token)):
                     continue
                 path = _plan_path_base(token)
@@ -2992,14 +3633,17 @@ def lint_plan_text(text: str) -> list[str]:
                 other = next(
                     (
                         o_lane
-                        for o_lane, o_token in owned
-                        if o_lane != name and _plan_paths_overlap(o_token, token)
+                        for o_lane, o_repo, o_token in owned
+                        if o_lane != name
+                        and (o_repo is None or repo_key is None or o_repo == repo_key)
+                        and _plan_paths_overlap(o_token, token)
                     ),
                     None,
                 )
-                if other is not None:
+                if other is not None and (other, name, path) not in reported:
+                    reported.add((other, name, path))
                     found.append(f"PLAN.md: lanes {other} and {name} both own {path}")
-                owned.append((name, token))
+                owned.append((name, repo_key, token))
     return found
 
 
@@ -3007,7 +3651,7 @@ def run_protocol(text: str) -> str:
     return text.partition("\n")[2].partition("\n")[0].strip()
 
 
-PROTOCOL_LINES = ("protocol: v5", "protocol: v5.5")
+PROTOCOL_LINES = ("protocol: v5", "protocol: v5.5", "protocol: v5.6")
 
 
 def lint_run_doc_header(filename: str, word: str, text: str, run_name: str) -> list[str]:
@@ -3022,7 +3666,11 @@ def lint_run_doc_header(filename: str, word: str, text: str, run_name: str) -> l
     elif RUN_FOLDER_NAME.fullmatch(run_name) and m[1] != run_name:
         found.append(f"{filename}: the first line names {m[1]}, but the folder is {run_name}")
     if run_protocol(text) not in PROTOCOL_LINES:
-        found.append(f'{filename}: the second line must be "protocol: v5" or "protocol: v5.5"')
+        found.append(
+            f"{filename}: the second line must be "
+            + ", ".join(f'"{line}"' for line in PROTOCOL_LINES[:-1])
+            + f' or "{PROTOCOL_LINES[-1]}"'
+        )
     return found
 
 
@@ -3125,7 +3773,8 @@ def lint_run_docs(run_dir: str, *, protocol_only: bool = False) -> list[str]:
 
     plan = read_doc("PLAN.md")
     if plan is not None:
-        found.extend(f"run folder: {msg}" for msg in lint_plan_text(plan))
+        queue_lanes = _load_plan_queue_lanes(run_dir)
+        found.extend(f"run folder: {msg}" for msg in lint_plan_text(plan, queue_lanes=queue_lanes))
 
     return found
 
@@ -3200,9 +3849,93 @@ def lint_friction_jsonl(run_dir: str) -> list[str]:
         evidence = rec.get("evidence")
         if evidence is not None and not isinstance(evidence, str):
             add(f"{lineno}: evidence must be a string or null")
+        cause = rec.get("cause")
+        if cause is not None and (
+            not isinstance(cause, str) or not FRICTION_CAUSE.fullmatch(cause)
+        ):
+            add(f"{lineno}: cause must be a lowercase code or null")
     if omitted:
         found.append(f"run folder: FRICTION.jsonl: {omitted} additional finding(s) omitted")
     return found
+
+
+def _extract_run_arg(argv: list[str]) -> str | None:
+    for i, arg in enumerate(argv):
+        if arg == "--run" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--run="):
+            return arg.partition("=")[2]
+    return None
+
+
+def _friction_meta(run_dir: str) -> tuple[str, str]:
+    harness, repo = "unknown", ""
+    try:
+        with open(os.path.join(run_dir, "AUTHORITY.md"), encoding="utf-8") as fh:
+            if m := FRICTION_AUTH_REPO.match(fh.readline()):
+                repo = m.group(1)
+            for line in fh:
+                if m := FRICTION_AUTH_ROOT.match(line):
+                    harness = m.group(1)[:120]
+                    break
+    except OSError, UnicodeError:
+        pass
+    if not repo:
+        parent = os.path.dirname(run_dir)
+        if os.path.basename(parent) == "codex":
+            parent = os.path.dirname(parent)
+        repo = os.path.basename(parent) or "unknown"
+    return harness, repo
+
+
+def _log_tool_friction(
+    run_dir: str | None,
+    *,
+    tool: str,
+    verb: str | None,
+    cause: str,
+    lane: str | None = None,
+    duration_s: int | None = None,
+) -> None:
+    """Best-effort structured append to <run>/FRICTION.jsonl; never fails the caller."""
+    if not run_dir:
+        return
+    try:
+        abs_run = os.path.abspath(run_dir)
+        if not os.path.isdir(abs_run):
+            return
+        safe_cause = cause if FRICTION_CAUSE.fullmatch(cause) else "tool-error"
+        prefix = f"{tool} {verb}" if verb else tool
+        suffix = f" ({duration_s}s)" if duration_s is not None else ""
+        harness, repo = _friction_meta(abs_run)
+        entry = {
+            "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "run": os.path.basename(abs_run) or "unknown",
+            "harness": harness,
+            "repo": repo,
+            "lane": lane,
+            "kind": "tool",
+            "tool": tool,
+            "verb": verb,
+            "cause": safe_cause,
+            "summary": f"{prefix}: {safe_cause}{suffix}",
+            "evidence": None,
+        }
+        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        path = os.path.join(abs_run, "FRICTION.jsonl")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                if os.fstat(fd).st_size + len(line) <= FRICTION_CAP:
+                    os.write(fd, line)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001
+        return
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -3246,6 +3979,12 @@ def validate_lane_return(text: str) -> tuple[dict[str, Any] | None, list[str]]:
     status = rec.get("status")
     if status not in LANE_RETURN_STATUSES:
         found.append(f"status must be one of {', '.join(LANE_RETURN_STATUSES)}")
+    if (
+        "verdict" in rec
+        and rec["verdict"] is not None
+        and (not isinstance(rec["verdict"], str) or rec["verdict"] not in LANE_RETURN_VERDICTS)
+    ):
+        found.append("verdict must be PASS or FAIL")
 
     for key in ("lane", "task", "base", "worktree", "patch", "patch_sha256", "check", "tail"):
         if key in ("patch", "patch_sha256") and rec.get(key) is None:
@@ -3270,7 +4009,7 @@ def validate_lane_return(text: str) -> tuple[dict[str, Any] | None, list[str]]:
     if "exit" in rec and rec["exit"] is not None:
         if type(rec["exit"]) is not int:
             found.append("exit must be an integer or null")
-        elif status == "complete" and rec["exit"] != 0:
+        elif status == "complete" and rec["exit"] != 0 and rec.get("verdict") != "FAIL":
             found.append("status is complete but exit is non-zero")
     tail = rec.get("tail")
     if isinstance(tail, str) and len(tail.splitlines()) > 40:
@@ -3333,6 +4072,8 @@ def check_return(a):
         "status": rec["status"],
         "followups": len(rec.get("followups", [])),
     }
+    if rec.get("verdict") is not None:
+        a.data["verdict"] = rec["verdict"]
 
 
 def check_loop_md(a):
@@ -3378,6 +4119,7 @@ def run_folder_findings(run_dir, checkpoint=False):
             f"run folder: {len(snaps)} sweep-*.json snapshots; keep one rolling sweep.json"
         )
     caps = [
+        ("CHECKPOINT.md", RESUME_CAP, "regenerate with run-drive sweep"),
         ("RESUME.md", RESUME_CAP, "move history to LOG.md"),
         ("COORDINATOR.log", RUN_LOG_CAP, "archive older entries outside the active run folder"),
         ("FRICTION.jsonl", FRICTION_CAP, "trim or archive old friction entries"),
@@ -3498,6 +4240,24 @@ def probe_bwrap_sandbox() -> dict[str, str]:
     }
 
 
+def setup(a):
+    bwrap_status = probe_bwrap_sandbox()
+    warnings: list[str] = []
+    if bwrap_status["status"] == "unavailable" and (
+        sys.platform.startswith("linux") or "path" in bwrap_status
+    ):
+        warnings.append(f"bwrap sandbox unavailable ({bwrap_status['reason']})")
+    a.data = {
+        "warnings": warnings,
+        "sandbox": {
+            "bwrap": bwrap_status,
+        },
+    }
+    for warning in warnings:
+        a.lines.append(f"warning: {warning}")
+    a.lines.append("clear: setup")
+
+
 def folder(a):
     found = run_folder_findings(a.run, checkpoint=True)
     snapshot = os.path.join(a.run, "status.json")
@@ -3511,21 +4271,7 @@ def folder(a):
         if result.returncode:
             detail = result.stderr.strip() or "run-status could not validate status.json"
             found.append(f"run folder: {detail}")
-    bwrap_status = probe_bwrap_sandbox()
-    warnings: list[str] = []
-    if bwrap_status["status"] == "unavailable" and (
-        sys.platform.startswith("linux") or "path" in bwrap_status
-    ):
-        warnings.append(f"bwrap sandbox unavailable ({bwrap_status['reason']})")
-    a.data = {
-        "warnings": warnings,
-        "sandbox": {
-            "bwrap": bwrap_status,
-        },
-    }
     a.lines.extend(found)
-    for warning in warnings:
-        a.lines.append(f"warning: {warning}")
     if found:
         raise Fail(f"{len(found)} run folder finding(s)", "folder-findings", REFUSED)
     a.lines.append("clear: run folder")
@@ -4025,6 +4771,68 @@ def release_claims(a, repos):
 
 
 CENSUS_LEDGERS = ("published", "armed", "closed", "carry-log")
+CENSUS_ACTIVITY_LEDGERS = (*CENSUS_LEDGERS, "lifecycle")
+CENSUS_CI_FAIL = frozenset(
+    {"FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
+)
+CENSUS_CI_RANK = {
+    "skipped": 0,
+    "pass": 1,
+    "pending": 2,
+    "cancelled": 3,
+    "unknown": 4,
+    "fail": 5,
+}
+CENSUS_STATE_KEYS = frozenset(
+    {
+        "lane",
+        "status",
+        "delivery",
+        "checks",
+        "observed_head",
+        "observed_at",
+        "head",
+        "adopted",
+        "branch",
+        "inherited",
+    }
+)
+CENSUS_ACTIVITY_KEYS = (
+    "at",
+    "arm_requested_at",
+    "arm_ack_at",
+    "verdict_at",
+    "released_at",
+    "held_at",
+)
+CENSUS_JOB_ID = re.compile(r"/job/(\d+)(?:\D|$)")
+
+
+def _merge_census_entry(base, incoming):
+    """Merge ledger entries that resolved to the same repository and number."""
+    merged = dict(base)
+    repos = set(base.get("recorded_repos") or ()) | set(incoming.get("recorded_repos") or ())
+    merged["recorded_repos"] = repos
+    merged["in_state"] = bool(base.get("in_state") or incoming.get("in_state"))
+    if not merged.get("opening_repo") and incoming.get("opening_repo"):
+        merged["opening_repo"] = incoming["opening_repo"]
+    merged["unrecorded"] = bool(base.get("unrecorded") and incoming.get("unrecorded"))
+    base_state = bool(base.get("in_state"))
+    inc_state = bool(incoming.get("in_state"))
+    for key, value in incoming.items():
+        if key in {"recorded_repos", "in_state", "opening_repo", "unrecorded"} or value is None:
+            continue
+        if (
+            key in CENSUS_STATE_KEYS
+            and base_state
+            and not inc_state
+            and merged.get(key) is not None
+        ):
+            continue
+        if key == "returned_at" and merged.get(key):
+            continue
+        merged[key] = value
+    return merged
 
 
 def census_ledger(folder):
@@ -4035,7 +4843,7 @@ def census_ledger(folder):
     owns, owned = cleanup_ownership(folder, folder.name)
     rows = {}
 
-    def add(repo, kind, number, entry):
+    def add(repo, kind, number, entry, *, in_state=False, published=False):
         if (
             not isinstance(repo, str)
             or not SLUG.fullmatch(repo)
@@ -4043,13 +4851,18 @@ def census_ledger(folder):
             or number < 1
         ):
             raise Fail("invalid repository or number in run ledger", "invalid-state", REFUSED)
-        rows.setdefault((repo.casefold(), kind, number), {}).update(entry)
+        slug = repo.casefold()
+        key = (slug, kind, number)
+        incoming = {**entry, "recorded_repos": {slug}, "in_state": in_state}
+        if published:
+            incoming["opening_repo"] = slug
+        rows[key] = _merge_census_entry(rows[key], incoming) if key in rows else incoming
 
     for lane, pr in state["prs"].items():
         if pr["url"].casefold() in owned:
-            add(pr.get("repo"), "pr", pr.get("pr"), {"lane": lane, **pr})
+            add(pr.get("repo"), "pr", pr.get("pr"), {"lane": lane, **pr}, in_state=True)
     for claim in state.get("claims", {}).values():
-        add(claim.get("repo"), "issue", claim.get("number"), claim)
+        add(claim.get("repo"), "issue", claim.get("number"), claim, in_state=True)
     for name in CENSUS_LEDGERS:
         source = folder / f"{name}.jsonl"
         if not source.exists():
@@ -4069,8 +4882,8 @@ def census_ledger(folder):
             if name == "closed":
                 extra["close_reason"] = event.get("reason")
                 extra["action"] = event.get("action") or ("closed" if kind == "pr" else None)
-            add(event.get("repo"), kind, event[kind], extra)
-    return state, rows, owns
+            add(event.get("repo"), kind, event[kind], extra, published=(name == "published"))
+    return state, rows, owns, owned
 
 
 def census_github(folder, repo, entries, owns):
@@ -4097,7 +4910,7 @@ def census_github(folder, repo, entries, owns):
         for pr in pulls:
             key = ("pr", pr["number"])
             if key not in entries and owns(pr):
-                entries[key] = {"unrecorded": True}
+                entries[key] = {"unrecorded": True, "recorded_repos": {repo}, "in_state": False}
     # Batch direct reads. Search is eventually consistent and misses adopted or renamed branches.
     owner, name = repo.split("/")
     for batch in batched(sorted(entries), 40):
@@ -4105,18 +4918,32 @@ def census_github(folder, repo, entries, owns):
         for kind, number in batch:
             selection = "pullRequest" if kind == "pr" else "issue"
             extra = (
-                "mergedAt headRefName isCrossRepository"
+                "mergedAt headRefName headRefOid isCrossRepository "
+                "commits(last:1){nodes{commit{oid statusCheckRollup{state "
+                "contexts(first:100){pageInfo{hasNextPage} nodes{__typename "
+                "... on CheckRun{databaseId name status conclusion startedAt completedAt detailsUrl checkSuite{createdAt}} "
+                "... on StatusContext{context state targetUrl createdAt}}}}}}}"
                 if kind == "pr"
                 else "labels(first:100){nodes{name}}"
             )
             parts.append(
                 f"{kind}{number}:{selection}(number:{number}){{number state createdAt closedAt {extra}}}"
             )
-        query = f'query{{repository(owner:"{owner}",name:"{name}"){{{" ".join(parts)}}}}}'
+        query = (
+            f'query{{repository(owner:"{owner}",name:"{name}")'
+            f"{{databaseId nameWithOwner {' '.join(parts)}}}}}"
+        )
         response = gh_json(
             folder, "api", "graphql", "--hostname", "github.com", "-f", f"query={query}"
         )
         live = (response.get("data") or {}).get("repository") or {}
+        repo_id = live.get("databaseId") if type(live.get("databaseId")) is int else None
+        canonical = live.get("nameWithOwner")
+        canonical_repo = (
+            canonical.casefold()
+            if isinstance(canonical, str) and SLUG.fullmatch(canonical)
+            else repo
+        )
         for kind, number in batch:
             obj = live.get(f"{kind}{number}")
             if (
@@ -4126,53 +4953,300 @@ def census_github(folder, repo, entries, owns):
                 or obj.get("isCrossRepository")
             ):
                 raise Fail(f"cannot reconcile {repo}#{number} against GitHub")
-            yield kind, number, obj
+            yield kind, number, obj, repo_id, canonical_repo
+
+
+def census_original_ci(rec):
+    """Preserve the original CI observation recorded in state.json."""
+    delivery = rec.get("delivery") if isinstance(rec.get("delivery"), dict) else {}
+    checks = rec.get("checks") if isinstance(rec.get("checks"), dict) else {}
+    raw_state = delivery.get("checks")
+    state = raw_state if raw_state in {"pass", "pending", "fail"} else "unknown"
+    out = {
+        "state": state,
+        "head": rec.get("observed_head") or rec.get("head"),
+        "observed_at": rec.get("observed_at"),
+    }
+    for key in ("failing", "pending"):
+        vals = [str(x) for x in (checks.get(key) or ()) if x]
+        if vals:
+            out[key] = sorted(set(vals))
+    return out
+
+
+def _ci_attempt_meta(node):
+    if node.get("__typename") == "StatusContext":
+        name = node.get("context") or ""
+        conclusion = (node.get("state") or "").upper()
+        done = conclusion in {"SUCCESS", "FAILURE", "ERROR"}
+        created_at = parse_utc_ts(node.get("createdAt"))
+        event_at = created_at
+        suite_at = None
+        attempt_id = None
+    else:
+        name = node.get("name") or ""
+        status = (node.get("status") or "").upper()
+        conclusion = (node.get("conclusion") or "").upper()
+        done = status == "COMPLETED" and bool(conclusion)
+        created_at = parse_utc_ts(node.get("createdAt"))
+        event_at = parse_utc_ts(node.get("completedAt")) or parse_utc_ts(node.get("startedAt"))
+        suite = node.get("checkSuite") if isinstance(node.get("checkSuite"), dict) else {}
+        suite_at = parse_utc_ts(suite.get("createdAt"))
+        db_id = node.get("databaseId")
+        if type(db_id) is int:
+            attempt_id = ("db", db_id)
+        elif match := CENSUS_JOB_ID.search(node.get("detailsUrl") or ""):
+            attempt_id = ("job", int(match[1]))
+        else:
+            attempt_id = None
+    if not name:
+        return None
+    if not done:
+        outcome = "pending"
+    elif conclusion == "SUCCESS":
+        outcome = "pass"
+    elif conclusion in CENSUS_CI_FAIL:
+        outcome = "fail"
+    elif conclusion == "CANCELLED":
+        outcome = "cancelled"
+    elif conclusion in {"SKIPPED", "NEUTRAL"}:
+        outcome = "skipped"
+    else:
+        outcome = "unknown"
+    return {
+        "name": name,
+        "outcome": outcome,
+        "done": done,
+        "created_at": created_at,
+        "event_at": event_at,
+        "suite_at": suite_at,
+        "attempt_id": attempt_id,
+    }
+
+
+def _ci_attempt_newer(prev, curr):
+    pid, cid = prev["attempt_id"], curr["attempt_id"]
+    if pid and cid and pid[0] == cid[0] and pid[1] != cid[1]:
+        return cid[1] > pid[1]
+    p_created, c_created = prev["created_at"], curr["created_at"]
+    if p_created and c_created and p_created != c_created:
+        return c_created > p_created
+    p_suite, c_suite = prev["suite_at"], curr["suite_at"]
+    if p_suite and c_suite and p_suite != c_suite:
+        return c_suite > p_suite
+    # An unstarted rerun without an ordering ID or distinct creation time may supersede a completion.
+    p_unstarted = not prev["done"] and prev["event_at"] is None and prev["created_at"] is None
+    c_unstarted = not curr["done"] and curr["event_at"] is None and curr["created_at"] is None
+    if c_unstarted and prev["done"]:
+        return True
+    if p_unstarted and curr["done"]:
+        return False
+    floor = datetime.min.replace(tzinfo=UTC)
+    prev_rank = (
+        prev["event_at"] or prev["suite_at"] or floor,
+        1 if prev["done"] else 0,
+        CENSUS_CI_RANK[prev["outcome"]],
+    )
+    curr_rank = (
+        curr["event_at"] or curr["suite_at"] or floor,
+        1 if curr["done"] else 0,
+        CENSUS_CI_RANK[curr["outcome"]],
+    )
+    return curr_rank >= prev_rank
+
+
+def census_final_ci(obj):
+    """Reduce the final PR commit's checks by latest attempt per check name."""
+    if "commits" not in obj:
+        return None
+    nodes = (obj.get("commits") or {}).get("nodes") or []
+    if not nodes:
+        return {
+            "state": "none",
+            "head": obj.get("headRefOid"),
+            "rollup_state": None,
+            "truncated": False,
+        }
+    commit = (nodes[-1] or {}).get("commit") or {}
+    head = commit.get("oid") or obj.get("headRefOid")
+    rollup = commit.get("statusCheckRollup")
+    if rollup is None:
+        return {"state": "none", "head": head, "rollup_state": None, "truncated": False}
+    rollup_state = rollup.get("state")
+    contexts = rollup.get("contexts") or {}
+    truncated = bool((contexts.get("pageInfo") or {}).get("hasNextPage"))
+    latest = {}
+    for node in contexts.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        meta = _ci_attempt_meta(node)
+        if meta is None:
+            continue
+        prev = latest.get(meta["name"])
+        if prev is None or _ci_attempt_newer(prev, meta):
+            latest[meta["name"]] = meta
+    counts = Counter(meta["outcome"] for meta in latest.values())
+    if not latest:
+        state = "unknown" if truncated else "none"
+    elif counts["pending"]:
+        state = "pending"
+    elif counts["fail"]:
+        state = "fail"
+    elif counts["cancelled"]:
+        state = "cancelled"
+    elif counts["unknown"] or truncated:
+        state = "unknown"
+    elif counts["pass"]:
+        state = "pass"
+    else:
+        state = "skipped"
+    out = {"state": state, "head": head, "rollup_state": rollup_state, "truncated": truncated}
+    for key in ("failing", "pending", "cancelled"):
+        target = "fail" if key == "failing" else key
+        names = sorted(name for name, meta in latest.items() if meta["outcome"] == target)
+        if names:
+            out[key] = names
+    return out
 
 
 def census_rows(folder, state, ledger, owns, findings):
     repos = {slug.casefold() for slug in state.get("repositories", {})} | {k[0] for k in ledger}
     if not repos or any(not SLUG.fullmatch(repo) for repo in repos):
         raise Fail("missing or invalid census repository")
+    combined = {}
+    repo_meta = {}
     for repo in sorted(repos):
         entries = {(k, n): data for (r, k, n), data in ledger.items() if repo == r}
-        for kind, number, obj in census_github(folder, repo, entries, owns):
+        for kind, number, obj, repo_id, canonical_repo in census_github(
+            folder, repo, entries, owns
+        ):
             rec = entries[kind, number]
-            result = obj["state"].lower()
-            reason = ""
-            ref = f"{repo}#{number}"
-            if rec.get("unrecorded"):
-                findings.append(f"{ref} missing from ledger")
-            if kind == "issue" and result == "open":
-                labels = {label["name"] for label in obj["labels"]["nodes"]} & STATUS
-                if len(labels) == 1 and not (labels & CLAIM_STATUS):
-                    result, reason = "released", labels.pop()
-                else:
-                    findings.append(f"{ref} still open without a clear release")
-            actual = reason if result == "released" else result
-            if rec.get("action") and rec["action"] != actual:
-                findings.append(f"{ref} closed.jsonl {rec['action']}, GitHub {actual}")
-            if kind == "pr":
-                if result == "closed":
-                    reason = rec.get("close_reason") or (
-                        "red proof" if obj["headRefName"].endswith("-red-never-merge") else ""
-                    )
-                    if not reason:
-                        findings.append(f"{ref} missing close reason in closed.jsonl")
-                if rec.get("status") and rec["status"] != result:
-                    findings.append(f"{ref} ledger {rec['status']}, GitHub {result}")
-            yield {
+            stable_repo = f"id:{repo_id}" if repo_id is not None else f"repo:{canonical_repo}"
+            meta = repo_meta.setdefault(
+                stable_repo, {"repo_id": repo_id, "repo": canonical_repo, "aliases": set()}
+            )
+            meta["repo"] = canonical_repo
+            meta["aliases"].update(rec.get("recorded_repos") or {repo})
+            key = (stable_repo, kind, number)
+            if key in combined:
+                prev_rec, _prev_obj, prev_id, prev_repo = combined[key]
+                combined[key] = (
+                    _merge_census_entry(prev_rec, rec),
+                    obj,
+                    repo_id if repo_id is not None else prev_id,
+                    canonical_repo or prev_repo,
+                )
+            else:
+                combined[key] = (rec, obj, repo_id, canonical_repo)
+    rows = []
+    for (_, kind, number), (rec, obj, repo_id, repo) in sorted(
+        combined.items(), key=lambda item: (item[1][3], item[0][1], item[0][2])
+    ):
+        result = obj["state"].lower()
+        reason = ""
+        ref = f"{repo}#{number}"
+        head_ref = obj.get("headRefName") or rec.get("branch") or ""
+        if rec.get("unrecorded"):
+            findings.append(f"{ref} missing from ledger")
+        if kind == "issue" and result == "open":
+            labels = {label["name"] for label in obj["labels"]["nodes"]} & STATUS
+            if len(labels) == 1 and not (labels & CLAIM_STATUS):
+                result, reason = "released", labels.pop()
+            else:
+                findings.append(f"{ref} still open without a clear release")
+        actual = reason if result == "released" else result
+        if rec.get("action") and rec["action"] != actual:
+            findings.append(f"{ref} closed.jsonl {rec['action']}, GitHub {actual}")
+        if kind == "pr":
+            if result == "closed":
+                reason = rec.get("close_reason") or (
+                    "red proof" if head_ref.endswith("-red-never-merge") else ""
+                )
+                if not reason:
+                    findings.append(f"{ref} missing close reason in closed.jsonl")
+            if rec.get("status") and rec["status"] != result:
+                findings.append(f"{ref} ledger {rec['status']}, GitHub {result}")
+        aliases = sorted(slug for slug in (rec.get("recorded_repos") or set()) if slug != repo)
+        opening_repo = rec.get("opening_repo") or (aliases[0] if aliases else repo)
+        opening_owner = opening_repo.split("/")[0]
+        closing_owner = repo.split("/")[0]
+        original_ci = census_original_ci(rec) if kind == "pr" and result == "merged" else None
+        final_ci = census_final_ci(obj) if kind == "pr" and result == "merged" else None
+        rows.append(
+            {
+                "repo_id": repo_id,
                 "repo": repo,
+                "opening_owner": opening_owner,
+                "closing_owner": closing_owner,
                 "kind": kind,
                 "number": number,
                 "lane": rec.get("lane", ""),
+                "branch_prefix": head_ref.split("/", 1)[0] if "/" in head_ref else "",
+                "head_ref": head_ref,
                 "ledger": rec.get("action") or rec.get("status", ""),
                 "github": result,
                 "reason": reason,
+                "in_state": bool(rec.get("in_state")),
+                "inherited": bool(rec.get("inherited")),
+                "classification": "",
                 "returned_at": rec.get("returned_at"),
                 "opened_at": obj["createdAt"],
                 "merged_at": obj.get("mergedAt"),
                 "closed_at": obj["closedAt"],
+                "original_ci": original_ci,
+                "final_ci": final_ci,
             }
+        )
+    repo_records = [
+        {
+            "repo_id": meta["repo_id"],
+            "repo": meta["repo"],
+            "aliases": sorted(slug for slug in meta["aliases"] if slug != meta["repo"]),
+        }
+        for meta in sorted(repo_meta.values(), key=lambda m: (m["repo"], m["repo_id"] or 0))
+    ]
+    return rows, repo_records
+
+
+def _classify_lane_kind(row, seen_lanes):
+    lane = row.get("lane") or row.get("id") or row.get("session_id") or ""
+    raw_kind = str(row.get("kind") or row.get("role") or "").strip().casefold()
+    explicit_resumed = bool(row.get("resumed") or row.get("resume_of")) or (
+        type(row.get("attempt")) is int and row["attempt"] > 1
+    )
+    if explicit_resumed or (lane and lane in seen_lanes):
+        return "resumed"
+    if raw_kind in {"scout", "explore", "research"}:
+        return "scout"
+    if raw_kind in {"proof", "red-proof", "comparator", "verify"}:
+        return "proof"
+    if raw_kind in {"", "worker", "senior", "build", "builder"}:
+        return "build"
+    return "other"
+
+
+def census_lane_status(row, ended):
+    """Effective lane status for census counts; a reviewer returning PASS/FAIL finished its review."""
+    kind = row.get("kind") or row.get("role") or row.get("agent")
+    is_reviewer = isinstance(kind, str) and kind.strip().lower() == "reviewer"
+    raw_status = row.get("status")
+    status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+    raw_verdict = row.get("verdict")
+    verdict = (
+        raw_verdict.strip().upper()
+        if isinstance(raw_verdict, str) and raw_verdict.strip()
+        else None
+    )
+    if is_reviewer:
+        if status and status.upper() in LANE_RETURN_VERDICTS:
+            return "complete"
+        if verdict in LANE_RETURN_VERDICTS and (
+            status is None or status.lower() in ("complete", "failed")
+        ):
+            return "complete"
+    if status is not None:
+        return status.lower()
+    return "complete" if ended is not None else None
 
 
 def census_sessions(folder, override, notes):
@@ -4185,40 +5259,178 @@ def census_sessions(folder, override, notes):
         data = data.get("sessions", data.get("lanes"))
     if data is None and not override:
         notes.append("No lane history. Supply --sessions-json for lanes per merge.")
-        return None
+        return None, None
     if not isinstance(data, list):
         raise Fail(f"{history} needs an array of lane intervals")
     if history.name == "lane-history.json" and lane_history_capped(data):
         notes.append("Lane history capped. Supply --sessions-json for lanes per merge.")
-        return None
-    intervals = {}
+        return None, history.name
+    dedup = {}
     for i, row in enumerate(data):
         lane, start, end = extract_interval(row, i, history.name)
-        key = lane, start
-        intervals[key] = end or intervals.get(key)
-    return [(lane, start, end) for (lane, start), end in intervals.items()]
+        key = (lane, start)
+        prev = dedup.get(key)
+        if prev is None:
+            dedup[key] = (end, row)
+        else:
+            merged_row = {**prev[1], **{k: v for k, v in row.items() if v is not None}}
+            dedup[key] = (end or prev[0], merged_row)
+    seen_lanes = set()
+    intervals = []
+    for (lane, start), (end, row) in sorted(
+        dedup.items(), key=lambda item: (item[0][1], item[0][0])
+    ):
+        kind = _classify_lane_kind(row, seen_lanes)
+        status = census_lane_status(row, end)
+        seen_lanes.add(lane)
+        intervals.append((lane, start, end, kind, status))
+    return intervals, history.name
 
 
-def census_activity(folder):
+def _status_activity(status):
+    capacity = status.get("capacity") if isinstance(status.get("capacity"), dict) else {}
+    runnable = capacity.get("runnable")
+    if not is_nonneg_int(runnable):
+        runnable = status.get("runnable")
+    if not is_nonneg_int(runnable):
+        return None
+    live = capacity.get("live")
+    if not is_nonneg_int(live):
+        raw_live = status.get("live")
+        live = len(raw_live) if isinstance(raw_live, list) else None
+    ceiling = capacity.get("effective_ceiling")
+    if not is_nonneg_int(ceiling):
+        raw_ceiling = status.get("ceiling")
+        ceiling = raw_ceiling if is_nonneg_int(raw_ceiling) else None
+    has_slot = (live < ceiling) if (live is not None and ceiling is not None) else None
+    return (runnable, has_slot)
+
+
+def _census_anchor_events(folder):
+    """Read LOG*.md and status.json observations once for both launch clock and gap checks."""
     events = {}
+    refills = 0
     for path in sorted(folder.glob("LOG*.md")):
         for line in path.read_text(encoding="utf-8").splitlines():
             if (lead := LOG_LEAD_TS.match(line)) and (at := parse_utc_ts(lead[1])):
                 refill = parse_log_refill_line(line, 0)
-                events[at] = refill.runnable if refill else events.get(at)
+                if refill is not None and refill.runnable is not None:
+                    has_slot = (
+                        (refill.live < refill.ceiling)
+                        if (refill.live is not None and refill.ceiling is not None)
+                        else None
+                    )
+                    events[at] = (refill.runnable, has_slot)
+                    refills += 1
+                elif refill is not None:
+                    events[at] = None
+                    refills += 1
+                else:
+                    events.setdefault(at, None)
     status = read_json_optional(folder / "status.json") or {}
     if at := parse_utc_ts(status.get("at")):
-        events.setdefault(at, status.get("runnable"))
-    return events
+        obs = _status_activity(status)
+        if obs is not None and events.get(at) is None:
+            events[at] = obs
+            refills += 1
+        else:
+            events.setdefault(at, None)
+    return events, refills
 
 
-def census_speed(folder, state, rows, sessions):
-    """Attribute durations to completion events, lanes to starts and gaps to recorded refills."""
-    events = census_activity(folder)
-    times = list(events)
-    if start := parse_utc_ts(state.get("started_at")):
-        times.append(start)
-    times += [t for _, started, ended in sessions or () for t in (started, ended) if t]
+def census_activity(folder, state, sessions, owned, *, launch_at=None, base_events=None):
+    """Add in-run ledger, owned state and session timestamps without leaking pre-launch PR history."""
+    if base_events is None:
+        events, refills = _census_anchor_events(folder)
+    else:
+        events, refills = dict(base_events), 0
+
+    def record(at):
+        if at is not None and (launch_at is None or at >= launch_at):
+            events.setdefault(at, None)
+
+    if isinstance(state, dict):
+        for pr in (state.get("prs") or {}).values():
+            if not isinstance(pr, dict) or pr.get("inherited"):
+                continue
+            url = pr.get("url")
+            if not isinstance(url, str) or url.casefold() not in owned:
+                continue
+            for key in ("opened_at", "mergedAt", "merged_seen", "observed_at"):
+                record(parse_utc_ts(pr.get(key)))
+            auto_merge = pr.get("auto_merge")
+            if isinstance(auto_merge, dict):
+                record(parse_utc_ts(auto_merge.get("at")))
+            for ask in pr.get("asks") or ():
+                if isinstance(ask, dict):
+                    record(parse_utc_ts(ask.get("at")))
+            lifecycle = pr.get("lifecycle")
+            if isinstance(lifecycle, dict):
+                for key in CENSUS_ACTIVITY_KEYS:
+                    record(parse_utc_ts(lifecycle.get(key)))
+    for name in CENSUS_ACTIVITY_LEDGERS:
+        source = folder / f"{name}.jsonl"
+        if not source.exists():
+            continue
+        for line in source.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            for key in CENSUS_ACTIVITY_KEYS:
+                record(parse_utc_ts(event.get(key)))
+    for _, started, ended, _, _ in sessions or ():
+        record(started)
+        if ended:
+            record(ended)
+    return events, refills
+
+
+def _classify_pr(row, launch_at):
+    head_ref = row.get("head_ref") or ""
+    if head_ref.endswith(("-red-never-merge", "-never-merge")) or (
+        row["github"] == "closed" and row["reason"] in {"red proof", "comparison"}
+    ):
+        return "comparison"
+    if head_ref.startswith("release-please"):
+        return "release"
+    opened = parse_utc_ts(row["opened_at"])
+    if row["inherited"] or (launch_at is not None and opened is not None and opened < launch_at):
+        return "inherited"
+    if row["in_state"]:
+        return "opened_here"
+    return "unknown"
+
+
+def _round_seconds(value):
+    return round(value, 3) if value is not None else None
+
+
+def census_speed(folder, state, rows, sessions, owned):
+    """Measure from launch to final close, keep inherited PRs apart and detect evidenced gaps."""
+    base_events, refills = _census_anchor_events(folder)
+    launch_times = list(base_events)
+    if started := parse_utc_ts(state.get("started_at")):
+        launch_times.append(started)
+    for _, started, ended, _, _ in sessions or ():
+        launch_times.append(started)
+        if ended:
+            launch_times.append(ended)
+    if not launch_times:
+        for row in rows:
+            if row["kind"] == "pr" and not row["inherited"]:
+                for key in ("opened_at", "merged_at", "closed_at"):
+                    if at := parse_utc_ts(row[key]):
+                        launch_times.append(at)
+    if not launch_times:
+        raise Fail("no run timestamps for speed measurements")
+    start = min(launch_times)
+    events, _ = census_activity(
+        folder, state, sessions, owned, launch_at=start, base_events=base_events
+    )
+    end_times = [*launch_times, *events]
     merges, opens = [], []
     for row in rows:
         if row["kind"] != "pr":
@@ -4226,31 +5438,34 @@ def census_speed(folder, state, rows, sessions):
         opened, merged = parse_utc_ts(row["opened_at"]), parse_utc_ts(row["merged_at"])
         if not opened or (row["github"] == "merged" and (not merged or merged < opened)):
             raise Fail(f"invalid GitHub timing for {row['repo']}#{row['number']}")
-        times.append(opened)
+        row["classification"] = _classify_pr(row, start)
+        if row["classification"] != "inherited":
+            end_times.append(opened)
         if closed := parse_utc_ts(row["closed_at"]):
-            times.append(closed)
+            end_times.append(closed)
         if merged:
-            times.append(merged)
-            merges.append((merged, (merged - opened).total_seconds()))
+            end_times.append(merged)
+            if row["in_state"] and row["classification"] == "opened_here":
+                merges.append((merged, (merged - opened).total_seconds()))
         returned = parse_utc_ts(row["returned_at"])
-        if not row["returned_at"] and row["lane"]:
+        if not row["returned_at"] and row["lane"] and row["classification"] != "inherited":
             returned = max(
                 (
-                    end
-                    for lane, _, end in sessions or ()
-                    if lane == row["lane"] and end and end <= opened
+                    ended
+                    for lane, _, ended, _, _ in sessions or ()
+                    if lane == row["lane"] and ended and ended <= opened
                 ),
                 default=None,
             )
         if row["returned_at"] and (not returned or returned > opened):
             raise Fail(f"invalid return timestamp for {row['repo']}#{row['number']}")
-        if returned:
+        if returned and row["classification"] != "inherited":
             row["returned_at"] = iso_utc(returned)
-            times.append(returned)
-            opens.append((opened, (opened - returned).total_seconds()))
-    if not times:
-        raise Fail("no run timestamps for speed measurements")
-    start, stop = min(times), max(times)
+            end_times.append(returned)
+            if row["in_state"] and row["classification"] == "opened_here":
+                opens.append((opened, (opened - returned).total_seconds()))
+    stop = max(end_times)
+    delivery_end = max((t for t, _ in merges), default=None)
     duration = min(stop - start, timedelta(hours=3))
     merged_at = sorted(t for t, _ in merges)
     # Count completions in (end - 3h, end]. The earliest tie wins.
@@ -4267,20 +5482,54 @@ def census_speed(folder, state, rows, sessions):
             return left < at <= right or at == left == start
 
         elapsed = (right - left).total_seconds()
+        win_merges = [(t, s) for t, s in merges if inside(t)]
+        win_delivery_end = max((t for t, _ in win_merges), default=None)
+        delivery_elapsed = (win_delivery_end - left).total_seconds() if win_delivery_end else None
         opened = [s for t, s in opens if inside(t)]
-        landed = [s for t, s in merges if inside(t)]
-        lanes = sum(inside(t) for _, t, _ in sessions) if sessions is not None else None
+        landed = [s for _, s in win_merges]
+        if sessions is not None:
+            in_window = [row for row in sessions if inside(row[1])]
+            by_kind = {"build": 0, "scout": 0, "proof": 0, "resumed": 0, "other": 0}
+            for _, _, _, kind, _ in in_window:
+                by_kind[kind] += 1
+            lanes = by_kind["build"]
+            lanes_total = sum(by_kind.values())
+            completed_lanes = sum(
+                status in ("complete", "candidate") for _, _, _, _, status in in_window
+            )
+            failed_lanes = sum(status == "failed" for _, _, _, _, status in in_window)
+        else:
+            by_kind = None
+            lanes = None
+            lanes_total = None
+            completed_lanes = None
+            failed_lanes = None
         gaps = []
         known = False
-        runnable = None
+        unknown_intervals = 0
         for a, b in pairwise(sorted(events)):
-            if events[a] is not None:
-                runnable = events[a]
             since, until = max(a, left), min(b, right)
-            if since < until and runnable is not None:
-                known = True
-                if runnable > 0 and (until - since).total_seconds() > 600:
-                    gaps.append([iso_utc(since), iso_utc(until)])
+            if since >= until:
+                continue
+            ev = events[a]
+            if ev is None:
+                unknown_intervals += 1
+                continue
+            runnable, has_slot = ev
+            if runnable > 0 and has_slot is None:
+                unknown_intervals += 1
+                continue
+            known = True
+            if runnable > 0 and has_slot and (until - since).total_seconds() > 600:
+                gaps.append([iso_utc(since), iso_utc(until)])
+        if not known:
+            gap_status = "unknown"
+        elif gaps:
+            gap_status = "gap"
+        elif unknown_intervals:
+            gap_status = "partial"
+        else:
+            gap_status = "ok"
         ratio = lanes / len(landed) if lanes is not None and landed else None
         lead = median(landed) if landed else None
         missed = []
@@ -4295,55 +5544,351 @@ def census_speed(folder, state, rows, sessions):
         return {
             "start": iso_utc(left),
             "end": iso_utc(right),
+            "delivery_end": iso_utc(win_delivery_end) if win_delivery_end else None,
+            "elapsed_s": _round_seconds(elapsed),
+            "delivery_elapsed_s": _round_seconds(delivery_elapsed),
             "merges": len(landed),
             "merges_per_hour": round(len(landed) * 3600 / elapsed, 3) if elapsed else None,
+            "delivery_merges_per_hour": (
+                round(len(landed) * 3600 / delivery_elapsed, 3)
+                if delivery_elapsed and delivery_elapsed > 0
+                else None
+            ),
             "return_samples": len(opened),
             "return_to_pr_median_s": median(opened) if opened else None,
             "return_to_pr_max_s": max(opened, default=None),
             "open_to_merge_median_s": lead,
             "root_gaps": gaps if known else None,
+            "root_gaps_status": gap_status,
+            "root_gaps_unknown_intervals": unknown_intervals,
             "lanes": lanes,
+            "lanes_total": lanes_total,
+            "lanes_by_kind": by_kind,
+            "completed_lanes": completed_lanes,
+            "failed_lanes": failed_lanes,
             "lanes_per_merge": round(ratio, 3) if ratio is not None else None,
             "missed": missed,
         }
 
-    return {"whole": window(start, stop), "busiest": window(peak - duration, peak)}
+    times = {
+        "launched_at": iso_utc(start),
+        "delivery_end_at": iso_utc(delivery_end) if delivery_end else None,
+        "final_close_at": iso_utc(stop),
+        "elapsed_s": _round_seconds((stop - start).total_seconds()),
+        "delivery_elapsed_s": (
+            _round_seconds((delivery_end - start).total_seconds()) if delivery_end else None
+        ),
+    }
+    speed = {"whole": window(start, stop), "busiest": window(peak - duration, peak)}
+    return speed, times, refills, len(events)
+
+
+def _census_ci_section(rows):
+    orig_counts = {"pass": 0, "pending": 0, "fail": 0, "unknown": 0}
+    final_counts = {
+        "pass": 0,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "pending": 0,
+        "unknown": 0,
+        "none": 0,
+    }
+    resolved_from_pending = 0
+    resolved_from_fail = 0
+    mismatched_heads = 0
+    truncated = 0
+    entries = []
+    queried = False
+    for row in rows:
+        if row["kind"] != "pr" or row["github"] != "merged":
+            continue
+        orig = row["original_ci"] or {"state": "unknown", "head": None, "observed_at": None}
+        final = row["final_ci"]
+        orig_counts[orig["state"]] = orig_counts.get(orig["state"], 0) + 1
+        head_match = None
+        if final is not None:
+            queried = True
+            final_counts[final["state"]] = final_counts.get(final["state"], 0) + 1
+            if orig["state"] == "pending" and final["state"] in {
+                "pass",
+                "fail",
+                "cancelled",
+                "skipped",
+            }:
+                resolved_from_pending += 1
+            if orig["state"] == "fail" and final["state"] == "pass":
+                resolved_from_fail += 1
+            if final.get("truncated"):
+                truncated += 1
+            if orig.get("head") and final.get("head"):
+                head_match = orig["head"] == final["head"]
+                if not head_match:
+                    mismatched_heads += 1
+        else:
+            final_counts["unknown"] += 1
+        entries.append(
+            {
+                "repo_id": row["repo_id"],
+                "repo": row["repo"],
+                "pr": row["number"],
+                "head": (final or {}).get("head") or orig.get("head"),
+                "head_match": head_match,
+                "original": orig,
+                "final": final,
+            }
+        )
+    summary = {
+        "merged_prs": len(entries),
+        "original": orig_counts,
+        "final": final_counts,
+        "resolved_from_pending": resolved_from_pending,
+        "resolved_from_fail": resolved_from_fail,
+        "mismatched_heads": mismatched_heads,
+        "truncated": truncated,
+    }
+    return {"summary": summary, "entries": entries}, queried or not entries
+
+
+def build_census_receipt(
+    folder,
+    state,
+    repo_records,
+    rows,
+    times,
+    speed,
+    sessions_source,
+    sessions_complete,
+    refills,
+    activity_events,
+    missed_causes,
+    notes,
+    findings,
+):
+    """Build the versioned census.json receipt that human summaries render from."""
+    repo_counts = {}
+    inherited_prs = []
+    unmatched_rows = []
+    launch_at = parse_utc_ts(times["launched_at"])
+    pr_opened_here_merged = 0
+    pr_inherited_merged = 0
+    pr_unmatched_merged = 0
+    pr_closed_unmerged = 0
+    pr_comparison = 0
+    pr_release = 0
+    pr_open = 0
+    issue_closed = 0
+    issue_released = 0
+    issue_open = 0
+    for row in rows:
+        repo_counts.setdefault(row["repo"], Counter())[f"{row['kind']}_{row['github']}"] += 1
+        if row["kind"] == "issue":
+            if row["github"] == "closed":
+                issue_closed += 1
+            elif row["github"] == "released":
+                issue_released += 1
+            elif row["github"] == "open":
+                issue_open += 1
+            continue
+        cls = row["classification"]
+        if cls == "comparison":
+            pr_comparison += 1
+        elif cls == "release":
+            pr_release += 1
+        if cls == "inherited":
+            opened = parse_utc_ts(row["opened_at"])
+            age_s = (
+                _round_seconds((launch_at - opened).total_seconds())
+                if launch_at and opened and opened < launch_at
+                else 0
+            )
+            inherited_prs.append(
+                {
+                    "repo_id": row["repo_id"],
+                    "repo": row["repo"],
+                    "opening_owner": row["opening_owner"],
+                    "closing_owner": row["closing_owner"],
+                    "number": row["number"],
+                    "branch_prefix": row["branch_prefix"],
+                    "github": row["github"],
+                    "ledger": row["ledger"],
+                    "reason": row["reason"],
+                    "in_state": row["in_state"],
+                    "opened_at": row["opened_at"],
+                    "merged_at": row["merged_at"],
+                    "closed_at": row["closed_at"],
+                    "age_at_launch_s": age_s,
+                }
+            )
+            if row["github"] == "merged":
+                pr_inherited_merged += 1
+        if not row["in_state"]:
+            unmatched_rows.append(
+                {
+                    "repo_id": row["repo_id"],
+                    "repo": row["repo"],
+                    "kind": row["kind"],
+                    "number": row["number"],
+                    "lane": row["lane"],
+                    "github": row["github"],
+                    "ledger": row["ledger"],
+                    "classification": cls,
+                    "reason": "not_in_state",
+                }
+            )
+            if row["github"] == "merged":
+                pr_unmatched_merged += 1
+        if row["github"] == "merged" and row["in_state"] and cls == "opened_here":
+            pr_opened_here_merged += 1
+        elif row["github"] == "closed":
+            pr_closed_unmerged += 1
+        elif row["github"] == "open":
+            pr_open += 1
+    ci, ci_queried = _census_ci_section(rows)
+    run_id = state.get("run_id") if isinstance(state.get("run_id"), str) else None
+    whole = speed["whole"]
+    payload = {
+        "version": 1,
+        "run": {
+            "name": folder.name,
+            "id": run_id,
+            "prefix": folder.name,
+            "repositories": repo_records,
+        },
+        "times": times,
+        "counts": {
+            "merges": whole["merges"],
+            "merges_per_hour": whole["merges_per_hour"],
+            "delivery_merges_per_hour": whole["delivery_merges_per_hour"],
+            "pr_opened_here_merged": pr_opened_here_merged,
+            "pr_inherited_merged": pr_inherited_merged,
+            "pr_inherited_total": len(inherited_prs),
+            "pr_unmatched_merged": pr_unmatched_merged,
+            "pr_unmatched_total": len(unmatched_rows),
+            "pr_closed_unmerged": pr_closed_unmerged,
+            "pr_comparison": pr_comparison,
+            "pr_release": pr_release,
+            "pr_open": pr_open,
+            "issue_closed": issue_closed,
+            "issue_released": issue_released,
+            "issue_open": issue_open,
+        },
+        "repositories": {repo: dict(sorted(c.items())) for repo, c in sorted(repo_counts.items())},
+        "speed": speed,
+        "inherited_prs": inherited_prs,
+        "unmatched_rows": unmatched_rows,
+        "ci": ci,
+        "coverage": {
+            "sessions_source": sessions_source,
+            "sessions_complete": sessions_complete,
+            "refill_observations": refills,
+            "activity_events": activity_events,
+            "github_ci_queried": ci_queried,
+            "repo_ids_complete": all(r["repo_id"] is not None for r in repo_records),
+            "reconciled": not findings,
+        },
+        "findings": findings,
+        "notes": notes,
+        "missed_causes": missed_causes,
+    }
+    digest = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
+    return {**payload, "generated_at": iso_utc(datetime.now(UTC)), "digest": digest}
+
+
+def render_census_md_lines(receipt):
+    """Render human-readable census summary lines strictly from the receipt."""
+    lines = []
+    for repo, results in sorted(receipt["repositories"].items()):
+        lines.append(repo + " " + ", ".join(f"{k}={v}" for k, v in sorted(results.items())))
+    for label, w in receipt["speed"].items():
+        ngaps = len(w["root_gaps"]) if w["root_gaps"] is not None else None
+        delivery = f", delivery end {w['delivery_end']}" if w.get("delivery_end") else ""
+        lanes_note = ""
+        if by_kind := w.get("lanes_by_kind"):
+            extras = ", ".join(
+                f"{k}={by_kind[k]}" for k in ("scout", "proof", "resumed", "other") if by_kind[k]
+            )
+            if extras:
+                lanes_note = f" (build={by_kind['build']}, {extras})"
+        lines.append(
+            f"{label} {w['start']} to {w['end']} · {w['merges']} merges "
+            f"({w['merges_per_hour']}/h){delivery}, return to PR median/max "
+            f"{w['return_to_pr_median_s']}/{w['return_to_pr_max_s']} s "
+            f"({w['return_samples']} samples), open to merge median "
+            f"{w['open_to_merge_median_s']} s, root log gaps {ngaps}, "
+            f"lanes per merge {w['lanes_per_merge']}{lanes_note}, "
+            f"completed {w['completed_lanes']}, failed {w['failed_lanes']}".replace(
+                "None", "unknown"
+            )
+        )
+    if receipt["inherited_prs"]:
+        lines.append(
+            f"inherited PRs: {len(receipt['inherited_prs'])} "
+            f"(merged={receipt['counts']['pr_inherited_merged']}, excluded from launch rate)"
+        )
+    if receipt["unmatched_rows"]:
+        lines.append(
+            f"unmatched rows: {len(receipt['unmatched_rows'])} "
+            f"(merged={receipt['counts']['pr_unmatched_merged']}, not counted as merges)"
+        )
+    ci_summary = receipt["ci"]["summary"]
+    if ci_summary["merged_prs"] and receipt["coverage"]["github_ci_queried"]:
+        fin = ci_summary["final"]
+        lines.append(
+            f"final CI ({ci_summary['merged_prs']} merged): "
+            f"pass={fin['pass']}, fail={fin['fail']}, cancelled={fin['cancelled']}, "
+            f"skipped={fin['skipped']}, pending={fin['pending']}, unknown={fin['unknown']}, "
+            f"resolved_from_pending={ci_summary['resolved_from_pending']}, "
+            f"resolved_from_fail={ci_summary['resolved_from_fail']}"
+        )
+    for metric, cause in sorted(receipt["missed_causes"].items()):
+        lines.append(f"Miss {metric} - {cause}")
+    lines += receipt["notes"] + receipt["findings"]
+    return lines
 
 
 def census(a):
     folder = Path(a.run).resolve()
     notes, findings = [], []
     try:
-        state, ledger, owns = census_ledger(folder)
-        rows = list(census_rows(folder, state, ledger, owns, findings))
-        sessions = census_sessions(folder, a.sessions_json, notes)
-        speed = census_speed(folder, state, rows, sessions)
+        state, ledger, owns, owned = census_ledger(folder)
+        rows, repo_records = census_rows(folder, state, ledger, owns, findings)
+        sessions, sessions_source = census_sessions(folder, a.sessions_json, notes)
+        speed, times, refills, activity_events = census_speed(folder, state, rows, sessions, owned)
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         raise Fail(f"invalid census input: {e}") from e
-    counts = {}
-    for row in rows:
-        counts.setdefault(row["repo"], Counter())[f"{row['kind']}_{row['github']}"] += 1
-    for repo, results in counts.items():
-        a.lines.append(repo + " " + ", ".join(f"{k}={v}" for k, v in sorted(results.items())))
-    for label, w in speed.items():
-        ngaps = len(w["root_gaps"]) if w["root_gaps"] is not None else None
-        a.lines.append(
-            f"{label} {w['start']} to {w['end']} · {w['merges']} merges "
-            f"({w['merges_per_hour']}/h), return to PR median/max "
-            f"{w['return_to_pr_median_s']}/{w['return_to_pr_max_s']} s "
-            f"({w['return_samples']} samples), open to merge median "
-            f"{w['open_to_merge_median_s']} s, root log gaps {ngaps}, "
-            f"lanes per merge {w['lanes_per_merge']}".replace("None", "unknown")
-        )
     closeout = folder / "CLOSEOUT.md"
     text = closeout.read_text(encoding="utf-8") if closeout.exists() else ""
+    missed_causes = {}
     for metric in sorted({m for w in speed.values() for m in w["missed"]}):
         if reason := re.search(rf"^- {metric}:[ \t]*(\S.*)$", text, re.MULTILINE):
-            a.lines.append(f"Miss {metric} - {reason[1]}")
+            missed_causes[metric] = reason[1]
         else:
             findings.append(f"add '- {metric}: cause' to CLOSEOUT.md")
-    a.lines += notes + findings
-    a.data = {"repositories": counts, "speed": speed, "findings": findings, "notes": notes}
+    receipt = build_census_receipt(
+        folder,
+        state,
+        repo_records,
+        rows,
+        times,
+        speed,
+        sessions_source,
+        sessions is not None,
+        refills,
+        activity_events,
+        missed_causes,
+        notes,
+        findings,
+    )
+    receipt_path = folder / "census.json"
+    receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    a.lines.extend(render_census_md_lines(receipt))
+    a.data = {**receipt, "receipt_path": str(receipt_path)}
     with (folder / "census.csv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(
             f,
@@ -4359,10 +5904,41 @@ def census(a):
                 "opened_at",
                 "merged_at",
                 "closed_at",
+                "repo_id",
+                "opening_owner",
+                "closing_owner",
+                "branch_prefix",
+                "in_state",
+                "classification",
+                "ci_original",
+                "ci_final",
             ],
         )
         writer.writeheader()
-        writer.writerows(rows)
+        for row in rows:
+            writer.writerow(
+                {
+                    "repo": row["repo"],
+                    "kind": row["kind"],
+                    "number": row["number"],
+                    "lane": row["lane"],
+                    "ledger": row["ledger"],
+                    "github": row["github"],
+                    "reason": row["reason"],
+                    "returned_at": row["returned_at"],
+                    "opened_at": row["opened_at"],
+                    "merged_at": row["merged_at"],
+                    "closed_at": row["closed_at"],
+                    "repo_id": "" if row["repo_id"] is None else row["repo_id"],
+                    "opening_owner": row["opening_owner"],
+                    "closing_owner": row["closing_owner"],
+                    "branch_prefix": row["branch_prefix"],
+                    "in_state": "true" if row["in_state"] else "false",
+                    "classification": row["classification"],
+                    "ci_original": (row["original_ci"] or {}).get("state", ""),
+                    "ci_final": (row["final_ci"] or {}).get("state", ""),
+                }
+            )
     (folder / "census.md").write_text("\n\n".join(a.lines) + "\n", encoding="utf-8")
     if findings:
         raise Fail(f"{len(findings)} census finding(s)", "close-blocked", REFUSED)
@@ -4565,6 +6141,17 @@ def parser():
         metavar="HEAD:GATE",
         help="attest that the current default branch local-gate command passed on this exact head",
     )
+    l.add_argument(
+        "--comparator",
+        metavar="SHA",
+        help="full commit SHA of the red comparator commit to check proving-test immutability against --head",
+    )
+    l.add_argument(
+        "--proof-test",
+        action="append",
+        metavar="PATH",
+        help="repository-relative proving test file or package path (repeatable; requires --comparator)",
+    )
     r = verb(
         "reap",
         "Find merged lane worktrees",
@@ -4611,12 +6198,16 @@ def parser():
     report = verb(
         "census",
         "Reconcile the run with GitHub after close and report speed",
-        "Writes census.csv and census.md in the run folder. Reads state.json and optional "
-        "published, armed, closed and carry-log JSONL ledgers (repo, pr or issue, lane, "
-        "returned_at for a candidate, reason for a closed PR). Rechecks GitHub for each number. "
+        "Writes census.json, census.csv and census.md in the run folder. Reads state.json and optional "
+        "published, armed, closed, carry-log and lifecycle JSONL ledgers (repo, pr or issue, lane, "
+        "returned_at for a candidate, reason for a closed PR). Rechecks GitHub by stable repository id "
+        "and number and reads final commit CI in one batch per repository. Measures from launch to final "
+        "close with delivery end separate, lists inherited and unmatched rows without counting them as "
+        "merges, counts build lanes apart from scouts/proofs/resumed lanes, and proves root activity "
+        "from ledger and state writes (missing data is unknown). "
         "Report the cause of each miss as a '- metric: cause' line in CLOSEOUT.md. "
         "Targets: return_to_pr <120s for each timed return, open_to_merge median <1200s, "
-        "root_gaps none over 10min between timestamped LOG entries after a runnable refill, "
+        "root_gaps none over 10min after a fresh runnable refill with a free slot, "
         "lanes_per_merge <2. Unknowns are not passes. The whole observed span and busiest rolling "
         "three hours use completion times for durations and starts for lanes. Short runs use their own span.",
         "--run codex/run-20300101-1 --json",
@@ -4639,13 +6230,18 @@ def parser():
     )
     live.add_argument("--run", required=True, help=RUN_HELP)
     live.add_argument("--command", required=True, help="exact approved just command")
+    verb(
+        "setup",
+        "Check host run setup including bubblewrap sandbox availability",
+        "Read-only. Reports bwrap sandbox availability (active vs unavailable with reason) without refusing when unavailable.",
+        "--json",
+    )
     f = verb(
         "folder",
         "Check run folder size, loose entries, run-file headers, PLAN.md lanes and status.json",
-        "Read-only. Caps in bytes: RESUME.md 12000, AUTHORITY.md 32768, LOG.md and COORDINATOR.log 262144 each, "
+        "Read-only. Caps in bytes: CHECKPOINT.md and RESUME.md 12000 each, AUTHORITY.md 32768, LOG.md and COORDINATOR.log 262144 each, "
         "other .log files 65536. Lints AUTHORITY.md and CLOSEOUT.md headers and PLAN.md lane tables for missing "
-        "checks and overlapping owned files. Validates status.json when run-status is installed beside run-check. "
-        "Reports bwrap sandbox availability (active vs unavailable with reason) without refusing when unavailable.",
+        "checks and overlapping owned files. Validates status.json when run-status is installed beside run-check.",
         "--run codex/run-20300101-1 --json",
     )
     f.add_argument("--run", required=True, help="run folder to inspect")
@@ -4679,11 +6275,30 @@ def parser():
         "and it has a run of every required workflow; pull_request runs only, no renovate, red-proof, never-merge "
         "or scratch branches. The required gate is the workflows with a job matching LOOP.md ci-required. Prints p50, "
         "p90 (nearest rank), the sample count and the suggested 'ci-budget: <N>m' line (p90 rounded up, at least 5m); "
-        "with --checkout it compares that with the LOOP.md value (update when it differs by more than 20%).",
+        "with --checkout it compares that with the LOOP.md value (update when it differs by more than 20%). "
+        "The default 14-day window suits the slower-moving LOOP.md ci-budget; pass --days 2 or --days 3 for a "
+        "short check, adding --min-samples 10 (and optional --fallback-days) to expand only when too few heads qualify.",
         "--repo OWNER/REPO --days 14 --checkout .",
     )
     b.add_argument("--repo", required=True, metavar="OWNER/REPO")
-    b.add_argument("--days", type=int, default=14, help="look-back window (default 14)")
+    b.add_argument(
+        "--days",
+        type=int,
+        default=CI_BUDGET_DEFAULT_DAYS,
+        help="look-back window (default 14; use 2 or 3 for a short speed-up check)",
+    )
+    b.add_argument(
+        "--min-samples",
+        type=int,
+        default=0,
+        help="expand to --fallback-days (default 14) when fewer qualifying heads are found (0 disables)",
+    )
+    b.add_argument(
+        "--fallback-days",
+        type=int,
+        default=None,
+        help="look-back window to expand to with --min-samples (default 14 when --days < 14)",
+    )
     b.add_argument(
         "--checkout",
         help="the repository checkout: read ci-required and ci-budget from its LOOP.md",
@@ -4723,21 +6338,42 @@ def parser():
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
+    global _friction_ctx
+    argv = sys.argv[1:] if argv is None else list(argv)
     a, lines, refusal, status = None, [], None, CLEAR
     try:
         a = parser().parse_args(argv)
         a.lines = lines
+        if getattr(a, "run", None):
+            _friction_ctx = (a.run, "run-check", a.verb, None)
         if a.verb == "land" and (not SHA.fullmatch(a.head) or a.pr < 1):
             raise Fail(
                 "--head must be a full 40-character commit SHA and --pr must be positive", "usage"
             )
+        if a.verb == "land":
+            if a.proof_test and not a.comparator:
+                raise Fail("--proof-test requires --comparator", "usage")
+            if a.comparator is not None:
+                if not SHA.fullmatch(a.comparator):
+                    raise Fail("--comparator must be a full 40-character commit SHA", "usage")
+                if a.comparator == a.head:
+                    raise Fail("--comparator must differ from --head", "usage")
         if getattr(a, "run", None) and not os.path.isdir(a.run):
             raise Fail(f"no such run folder: {a.run}", "usage")
         if a.verb == "close" and any(not SLUG.fullmatch(slug) for slug in a.tracker_repo):
             raise Fail("--tracker-repo must be OWNER/REPO", "usage")
-        if a.verb == "ci-budget" and (not SLUG.fullmatch(a.repo) or not 1 <= a.days <= 90):
-            raise Fail("--repo must be OWNER/REPO and --days between 1 and 90", "usage")
+        if a.verb == "ci-budget":
+            if not SLUG.fullmatch(a.repo) or not 1 <= a.days <= 90:
+                raise Fail("--repo must be OWNER/REPO and --days between 1 and 90", "usage")
+            if a.min_samples < 0:
+                raise Fail("--min-samples must be non-negative", "usage")
+            if a.fallback_days is not None and (
+                not a.min_samples or not a.days <= a.fallback_days <= 90
+            ):
+                raise Fail(
+                    "--fallback-days requires --min-samples and must be between --days and 90",
+                    "usage",
+                )
         if a.verb == "lanes":
             if a.lane_dir and not os.path.isdir(a.lane_dir):
                 raise Fail(f"no such lane directory: {a.lane_dir}", "usage")
@@ -4749,6 +6385,7 @@ def main(argv=None):
             "close": close,
             "census": census,
             "recipe": recipe,
+            "setup": setup,
             "folder": folder,
             "return": check_return,
             "loop-md": check_loop_md,
@@ -4761,6 +6398,11 @@ def main(argv=None):
         else:
             e = caught if isinstance(caught, Fail) else Fail(str(caught))
         status, refusal = e.status, {"code": e.code, "text": str(e)}
+        run_dir = getattr(a, "run", None) if a is not None else _extract_run_arg(argv)
+        verb = a.verb if a is not None else (argv[0] if argv and argv[0] in CHECK_VERBS else None)
+        _log_tool_friction(run_dir, tool="run-check", verb=verb, cause=e.code)
+    finally:
+        _friction_ctx = None
     json_mode = a.json if a is not None else "--json" in argv
     stream = sys.stderr if json_mode or status == ERROR else sys.stdout
     if refusal:

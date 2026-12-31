@@ -29,7 +29,9 @@ Appendix to `run.md`.
   reference. Use `wait-until` for other checks. For lane returns use `collaboration.wait_agent` with
   `timeout_ms`. Announce the event and deadline before waiting. Keep the turn open during bounded
   waits; nothing wakes you after the turn ends.
-- **Continuity.** Before compaction update `RESUME.md` with agent IDs, waits and next actions.
-  On resuming, check live files, agents, processes and PRs before repeating any write. Near 400k
-  tokens (auto-compaction starts at about 450k) finish or account for live lanes and waits and yield ownership before a fresh session
-  takes over. If no handover is available, leave the checkpoint and report the blocker.
+- **Continuity.** Stay in the session and compact in place rather than handing over for context size.
+  Before compaction update `RESUME.md` with agent IDs, waits and next actions. After compaction, read
+  `AUTHORITY.md`, `CHECKPOINT.md`, `RESUME.md` and `state.json`, and check live files, agents, processes
+  and PRs before repeating any write. Hand over through Orca only when this root is stuck or the owner
+  asks: account for live lanes and waits and yield ownership before a fresh session takes over; if no
+  handover is available, leave the checkpoint and report the blocker.

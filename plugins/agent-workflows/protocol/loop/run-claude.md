@@ -9,10 +9,13 @@ Appendix to `run.md`.
   the run folder. For a wholly unattended session append `--disallowedTools AskUserQuestion`.
 - **Unattended.** Pair a progress update with the next action in the same turn. End a turn only for
   completion, a real blocker or an armed wait with its event and deadline. Keep the hook and retry limit.
-- **Hand over** near 320k tokens (auto-compaction starts at about 367k). Write the next `RESUME.md` revision with live lane IDs and outstanding
-  waits. Yield ownership before the fresh Claude session reads it, checks the run state and takes over.
-  Hand over through Orca; if none is available, leave the checkpoint and report the blocker. Do not start the
-  fresh session yourself: a second root duplicates the run.
+- **Compaction and handover.** Stay in the session and compact in place rather than handing over for
+  context size. After compaction, read `AUTHORITY.md`, `CHECKPOINT.md`, `RESUME.md` and `state.json`,
+  and check live state before repeating a write. Keep an Orca handover only when this root is stuck or
+  the owner asks: write the next `RESUME.md` revision with live lane IDs and outstanding waits, then
+  yield ownership before a fresh Claude session takes over. Hand over through Orca; if none is available,
+  leave the checkpoint and report the blocker. Do not start the fresh session yourself: a second root
+  duplicates the run.
 - **Lanes** are the pinned role agents: `agent-workflows:worker`, `agent-workflows:senior`,
   `agent-workflows:senior-escalation`, `agent-workflows:reviewer` and `agent-workflows:scout`. The pin fixes model and effort: pass no `model`. Dispatch
   unnamed, in the background, with a `description` of `<lane> <task>`. A return arrives as a task notification;
@@ -27,10 +30,11 @@ Appendix to `run.md`.
 - **Worktrees.** Make each lane's worktree yourself with `git worktree add` (`isolation: "worktree"` branches from the
   default branch, not your base). Keep your shell at the repository checkout and reach worktrees with
   `git -C` and absolute paths, so later commands do not run in a lane's tree.
-- **Waits.** Start `run-drive drain` as one Bash task with `run_in_background`, outside the REPL.
-  Fall back to `run-drive wait` if unavailable. Use `wait-until` for other checks (`run-reference.md#waits`).
-  Its exit wakes you. The foreground ceiling defaults to 10 minutes. Use the
-  wait command’s own deadline; unattended background Bash also has a harness limit.
+- **Waits.** Start `run-drive drain --run <run folder> --timeout 20m --json` as one Bash task with
+  `run_in_background`, outside the REPL (20 minutes stays below Claude's background command limit).
+  When it ends on timeout (exit 124) with work still pending, start `run-drive drain` again for another
+  20 minutes. Fall back to `run-drive wait` if unavailable. Use `wait-until` for other checks (`run-reference.md#waits`).
+  Its exit wakes you. The foreground ceiling defaults to 10 minutes.
 - **Code mode stays on**, including when resuming. Scripts batch waits instead of burning model turns. Never unset it
   or enable native tracing: a Code Mode session resumes only with it on.
 

@@ -2,14 +2,15 @@
 """Observe lane returns without blocking them.
 
 For workers, seniors and senior escalations, both SubagentStop (`last_assistant_message`) and PreToolUse on SubagentHandback
-count missing v3 statuses and missing check evidence in handback-gaps.jsonl. Keep the report private.
+count missing v3 statuses, missing check evidence and sha/prose commit conflicts in handback-gaps.jsonl. Keep the report private.
 
-SubagentStop reads the status from a leading fenced lane-return v3 block, or from a legacy `Status:` line. Branch and
-commit come from the prose, not the block. Append them, one JSON line per stop, to
-`<state>/lane-returns/<session>.jsonl` (state is `$AGENT_LOOPS_STATE_DIR`, else `~/.local/state/agent-loops`).
-The root reads the return itself and repairs what it needs; the hook never sends a lane back over the
-shape of its return. A return with no recognised status is recorded with a null status. It acts only on
-the five agent-workflows roles; any fault, malformed input included, lets the stop through.
+SubagentStop reads the status and structured `sha` from a leading fenced lane-return v3 block, falling back to
+a legacy `Status:` line and prose commit when absent or invalid. When a valid non-base v3 `sha` disagrees with
+the prose commit, the v3 `sha` wins and the conflict is recorded. Branch comes from prose. Append one JSON line
+per stop to `<state>/lane-returns/<session>.jsonl` (state is `$AGENT_LOOPS_STATE_DIR`, else
+`~/.local/state/agent-loops`). The root reads the return itself and repairs what it needs; the hook never sends
+a lane back over the shape of its return. A return with no recognised status is recorded with a null status. It
+acts only on the five agent-workflows roles; any fault, malformed input included, lets the stop through.
 """
 
 import datetime
@@ -37,11 +38,17 @@ STATUS = re.compile(
     r"^[\s>*_`#-]*status[*_`]*\s*:[*_`\s]*(complete|partial|blocked|failed)\b",
     re.IGNORECASE | re.MULTILINE,
 )
+HEX40 = re.compile(r"[0-9a-fA-F]{40}")
 FULL_SHA = re.compile(r"(?<![0-9a-fA-F])([0-9a-f]{40})(?![0-9a-fA-F])")
 SHORT_SHA = re.compile(
     r"\bcommit(?:ted)?\b[\s:`*]*(?:as\s+|at\s+)?([0-9a-f]{7,40})\b", re.IGNORECASE
 )
 SHORT_SHA_BEFORE = re.compile(r"\bcommit(?:ted)?\s+`?([0-9a-f]{7,40})\b", re.IGNORECASE)
+COMMIT_LINE = re.compile(
+    r"^[\s>*_`#-]*commit[*_`]*\s*:[*_`\s]*`?([0-9a-f]{7,40})\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+COMPARATOR_PREFIX = re.compile(r"\bcomparator\s+$", re.IGNORECASE)
 NAMED_COMMIT = re.compile(
     r"\bcommit(?:ted)?\b[\s:`*]*(?:as\s+|at\s+)?`?([0-9a-f]{7,40})\b", re.IGNORECASE
 )
@@ -69,33 +76,66 @@ def parse_return(message):
     return block, text[closing.end() :]
 
 
+def _hex40(value):
+    return value.lower() if isinstance(value, str) and HEX40.fullmatch(value) else ""
+
+
+def _prose_commits(text, base, comparator):
+    def excluded(sha):
+        low = sha.lower()
+        return (bool(base) and base.startswith(low)) or (
+            bool(comparator) and comparator.startswith(low)
+        )
+
+    explicit = [m.group(1) for m in COMMIT_LINE.finditer(text) if not excluded(m.group(1))]
+    if explicit:
+        return explicit
+    return [
+        m.group(1)
+        for m in NAMED_COMMIT.finditer(text)
+        if not excluded(m.group(1))
+        and not COMPARATOR_PREFIX.search(text, max(0, m.start() - 32), m.start())
+    ]
+
+
 def extract(message):
     block, text = parse_return(message)
-    status, base = None, ""
+    status, base, comparator, block_sha = None, "", "", None
     if block is not None:
         if block.get("status") in V3_STATUSES:
             status = block["status"]
-        raw_base = block.get("base")
-        if isinstance(raw_base, str) and re.fullmatch(r"[0-9a-fA-F]{40}", raw_base):
-            base = raw_base.lower()
+        base = _hex40(block.get("base"))
+        comparator = _hex40(block.get("comparator"))
+        raw_sha = _hex40(block.get("sha"))
+        if raw_sha and raw_sha != base:
+            block_sha = raw_sha
     if status is None:
         legacy_status = STATUS.search(text)
         status = legacy_status.group(1).lower() if legacy_status else None
+    conflict_prose = None
     if block is not None:
-        # Even when the prose names its base commit, that is not the lane's commit.
-        commit = next(
-            (m for m in NAMED_COMMIT.finditer(text) if not base.startswith(m.group(1).lower())),
-            None,
-        )
+        prose_commits = _prose_commits(text, base, comparator)
+        if block_sha is not None:
+            commit_value = block_sha
+            conflict_prose = next(
+                (c for c in prose_commits if not block_sha.startswith(c.lower())), None
+            )
+        else:
+            commit_value = prose_commits[0] if prose_commits else None
     else:
         # Legacy prose also used bare full SHAs, with precedence over named short commits.
         commit = FULL_SHA.search(text) or SHORT_SHA.search(text) or SHORT_SHA_BEFORE.search(text)
+        commit_value = commit.group(1) if commit else None
     branch = BRANCH.search(text)
-    return {
+    result = {
         "status": status,
         "branch": branch.group(1) if branch else None,
-        "commit": commit.group(1) if commit else None,
+        "commit": commit_value,
     }
+    if conflict_prose is not None:
+        result["commit_conflict"] = True
+        result["prose_commit"] = conflict_prose
+    return result
 
 
 def state_directory():
@@ -127,6 +167,7 @@ def observe_gap(payload, message):
     block, _ = parse_return(message)
     block = block or {}
     status = block.get("status")
+    reason = None
     if status not in V3_STATUSES:
         reason = "missing_status"
         status = None
@@ -139,15 +180,17 @@ def observe_gap(payload, message):
             and "exit" in block
             and block["exit"] is None
         ):
-            return
-        result = block.get("exit")
-        if isinstance(check, str) and check.strip() and type(result) is int:
-            if result == 0 or status == "candidate":
-                return
-            reason = "failed_check"
+            pass
         else:
-            reason = "missing_check"
-    else:
+            result = block.get("exit")
+            if isinstance(check, str) and check.strip() and type(result) is int:
+                if result != 0 and status != "candidate":
+                    reason = "failed_check"
+            else:
+                reason = "missing_check"
+    if reason is None and extract(message).get("commit_conflict"):
+        reason = "commit_conflict"
+    if reason is None:
         return
     entry = {
         "at": datetime.datetime.now(datetime.UTC).isoformat(timespec="milliseconds"),

@@ -5,7 +5,7 @@
   line and preserved across compaction, `/resume`, and `loop-pi --resume`), while lanes keep the effort pinned in their
   agent files. Write `Root: pi` in `AUTHORITY.md`.
 - **Launch.** pi has no `/loop` or run command: a launch prompt is plain text with no leading `/`, opening
-  `Run protocol v5.5: read <plugin root>/protocol/loop/run.md and run-pi.md, then <goal> in codex/run-<YYYYMMDD>-<n>/.`
+  `Run protocol v5.6: read <plugin root>/protocol/loop/run.md and run-pi.md, then <goal> in codex/run-<YYYYMMDD>-<n>/.`
   Include exactly one run path so the idle nudge sees closeout. Error recovery uses `LOOP_PI_RUN_DIR`.
 - **Lanes.** In managed pi homes, only roots dispatch or resume lanes. Roots dispatch independent work directly. No
   inherited root context. Writers use async `subagent {agent, task, worktree: true, options:{baseRef:"origin/main"}}`; the
@@ -35,8 +35,8 @@
   minutes; neither limit extends the root wait. End the turn without a status line once a timer (`wake_at`), watcher or
   running lane can wake it. Process returns first. An idle stop gets one nudge. `PAUSED: <reason>` only if deliberate.
 - **Compaction.** pi compacts in place. Stay in this session rather than handing over for size. Lanes and watches survive;
-  ids may not. Afterwards reread only `AUTHORITY.md` and `RESUME.md` (can lag): check live state before repeating a
-  write. Search the ledgers rather than reading them whole.
+  ids may not. Afterwards reread `AUTHORITY.md`, `CHECKPOINT.md`, `RESUME.md` (can lag) and `state.json`: check live
+  state before repeating a write. Search the ledgers rather than reading them whole.
 - **Freedom.** Act on the goal's intent and `AUTHORITY.md`; approval covers ordinary steps, even replacing a guard that
   only blocks the approved outcome with an equal or stronger one. Never weaken a real-behaviour test: it is the proof of the outcome. Settle and record
   reversible choices. Phases order dispatch only. Resume `blocked` or `partial` lanes once unblocked, except permission

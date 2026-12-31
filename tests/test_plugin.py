@@ -25,37 +25,42 @@ CARRY_REVIEW_POLICY = """\
 
 A clear verdict may carry to a new head only when one of these holds:
 
-- base: the base branch moved and left the reviewed change untouched.
-- tests: the new head only changes tests, and weakens, skips or
-  deletes none.
-- fix: the new head is a small fix to a review finding, or changes about
-  ten lines or fewer.
+- Same diff: the base branch moved and left the reviewed change untouched.
+- Small update after a clear verdict: 50 changed lines or fewer since that
+  verdict (outside generated and lock files), touching no guarded path or
+  must-review class and weakening no test.
 
-Never carry for:
+Never carry:
 
-- guarded work: guarded paths, authentication or permissions, secrets,
-  privacy, migrations or destructive data changes, deployment or release.
-- a large refactor, or a large change whose fix departs from the
-  reviewer's suggestion.
+- after a verdict with findings.
+- for a change over 50 lines since the last clear verdict.
+- for guarded work: a guarded path or any must-review class (authentication,
+  authorisation, secrets, redaction, a migration or destructive data
+  operation, or release and signing).
 
 Those need a fresh verdict on the new head. The one exception is a diff
 that `run-drive` itself found identical to the reviewed one: it carries,
-guarded paths included, because the reviewed change is the same.
+guarded work included, because the reviewed change is the same.
 
 When a new head follows a clear verdict, `run-drive` compares the two:
 
 - Only main moved and the pull request's own diff is the same: it carries
-  the verdict, logs it and does not ask.
-- About ten lines or fewer changed, leaving out what came from main, and no
-  guarded path: it does not ask, and does not arm. `needs_you` gives you two
-  commands. Read the change, then carry the verdict or ask.
-- Anything else, an unresolved thread, an earlier verdict that is not clear,
-  or any doubt: it asks.
+  the verdict, logs both commits and does not ask.
+- 50 changed lines or fewer since the clear verdict, leaving out what came
+  from main, with no guarded path, must-review match or weakened test: it
+  carries the verdict, logs both commits and does not ask, without waiting
+  for the root. Because `run-drive` checks paths and patterns rather than
+  meaning, if a small change touches a must-review class outside
+  `guarded-paths:`, the root still asks Codex rather than letting auto-carry
+  land it.
+- Anything else, an unresolved thread, an earlier verdict with findings,
+  an unreadable or empty guard list, or any doubt: it asks Codex.
 
-For a carry you attest yourself, compare both diffs before
-attesting. If you cannot show that carry applies, ask for a new review.
-A `run-drive sweep` carry hint is a suggestion, not attestation: check the carry kind and scope yourself first.
-Record it with run-drive carry-review and a reason safe to publish.
+For a manual carry you attest yourself (such as a base-only rebase), compare
+both diffs before attesting. If you cannot show that carry applies, ask for
+a new review. A `run-drive sweep` carry hint is a suggestion, not
+attestation: check the carry kind and scope yourself first. Record it with
+`run-drive carry-review` and a reason safe to publish.
 Required checks must still pass on the exact new head.
 """
 
@@ -477,18 +482,17 @@ class LoopSkill(unittest.TestCase):
         for rel in paths:
             self.assertTrue(os.path.isfile(os.path.join(PLUGIN, rel)), rel)
 
-    def test_new_runs_use_v55_and_existing_v5_runs_keep_their_version(self):
+    def test_new_runs_use_v56_and_existing_runs_keep_their_version(self):
         skill = " ".join(read(PLUGIN, "skills", "loop", "SKILL.md").split())
         brief = " ".join(read(PLUGIN, "protocol", "loop", "run.md").split())
-        self.assertIn("`protocol: v5.5`, `Root: Claude Code`", skill)
+        self.assertIn("`protocol: v5.6`, `Root: Claude Code`", skill)
         self.assertIn(
-            "`# Closeout: <repo> run-<YYYYMMDD>-<n>`, "
-            "`protocol: v5.5` (v5 runs keep `protocol: v5`)",
+            "`# Closeout: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.6` (v5/v5.5 keep theirs)",
             skill,
         )
         for header in ("Authority", "Closeout"):
-            self.assertIn(f"`# {header}: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.5`", brief)
-        self.assertIn("For an existing v5 run, copy the v5 marker from `AUTHORITY.md`", brief)
+            self.assertIn(f"`# {header}: <repo> run-<YYYYMMDD>-<n>`, `protocol: v5.6`", brief)
+        self.assertIn("For an existing v5 or v5.5 run, copy its marker from `AUTHORITY.md`", brief)
 
     def test_codex_is_documentation_only_in_the_claude_plugin(self):
         appendix = read(PLUGIN, "protocol", "loop", "run-codex.md")
@@ -514,15 +518,23 @@ class LoopSkill(unittest.TestCase):
         self.assertIn("Start only when the owner asks", skill)
 
     def test_the_lane_agents_return_a_v3_block(self):
+        brief = " ".join(read(PROTOCOL, "run.md").split())
+        self.assertIn("narrowest test", brief)
+        self.assertNotIn("Run no test suites", brief)
         for name in ("worker", "senior", "reviewer", "scout"):
             with self.subTest(agent=name):
                 text = read(PLUGIN, "agents", name + ".md")
                 block = re.search(r"```lane-return\n(.*?)\n```", text, re.DOTALL)
                 if block is None:
                     self.fail(f"missing lane-return block in {name}.md")
-                self.assertEqual(json.loads(block.group(1))["v"], 3)
+                parsed = json.loads(block.group(1))
+                self.assertEqual(parsed["v"], 3)
+                self.assertIn("sha", parsed)
                 self.assertIn("`candidate`", text)
                 self.assertIn("Never read the root's Orca inbox", text)
+                if name in ("worker", "senior"):
+                    self.assertIn("narrowest test", text)
+                    self.assertNotIn("Run no test suites", text)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,8 @@ and command details. The `loop` skill points the root at the brief and the Claud
 session at it by absolute path, and that session joins the run with `run-coordinator`. The brief and
 `run-drive carry-review --help` point to [the carry-review rules](loop/carry-review.md).
 
-New runs write `protocol: v5.5` on line two of `AUTHORITY.md`. Keep the marker when resuming
-and copy it to line two of `CLOSEOUT.md`. Existing v5 runs keep `protocol: v5` throughout.
+New runs write `protocol: v5.6` on line two of `AUTHORITY.md`. Keep the marker when resuming
+and copy it to line two of `CLOSEOUT.md`. Existing v5 and v5.5 runs keep their starting marker throughout.
 
 ## Programs
 
