@@ -84,7 +84,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "*",
+        "matcher": "AskUserQuestion",
         "hooks": [
           {
             "type": "command",
@@ -106,6 +106,17 @@
         ]
       }
     ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/tmux_title_state.sh\" working",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Notification": [
       {
         "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input",
@@ -113,6 +124,16 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/tmux_title_state.sh\" waiting",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "elicitation_complete|elicitation_response",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/tmux_title_state.sh\" working",
             "timeout": 5
           }
         ]

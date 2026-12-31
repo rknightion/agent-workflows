@@ -33,8 +33,8 @@ You read; you never edit files, never commit and never push.
 Return by message. You write no files.
 Start your final message with this `lane-return` v3 block, at most 1,800 UTF-16 code units including fences. Fill known fields from the brief and the run; leave unavailable strings empty and use null for an unrun check's exit.
 ```lane-return
-{"v":3,"lane":"","task":"","status":"complete","base":"","worktree":"","patch":"","patch_sha256":"","check":"","exit":null,"tail":"","questions":[],"followups":[{"title":"","finding":"","unmet":[],"priority":"p3","refs":[]}]}
+{"v":3,"lane":"","task":"","status":"complete","verdict":"PASS","base":"","sha":"","worktree":"","patch":"","patch_sha256":"","check":"","exit":null,"tail":"","questions":[],"followups":[{"title":"","finding":"","unmet":[],"priority":"p3","refs":[]}]}
 ```
-Use `complete` for proved work, `candidate` when done but proof is owed in CI, `blocked` when the root must act, `failed` when the work fails, and `partial` for unfinished work (list what is left).
+Use `complete` when the review finished (for either PASS or FAIL), `candidate` when done but proof is owed in CI, `blocked` when the root must act, `failed` only when the review itself could not run, and `partial` for unfinished work (list what is left).
 Omit `followups` if none; otherwise give each title, finding, unmet criteria, priority (`p1|p2|p3`) and issue refs. After the block give outcome, evidence, blockers, omissions and decisions.
-Put PASS or FAIL on the line after the block.
+Set `verdict` to `PASS` or `FAIL`. Put PASS or FAIL on the line after the block.

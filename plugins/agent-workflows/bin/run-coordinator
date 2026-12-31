@@ -104,23 +104,64 @@ from dataclasses import replace as dc_replace
 from enum import StrEnum
 from typing import Any
 
+_rd = None
+
 
 def run_drive():
-    """bin/run-drive, loaded as it loads run-check: one State class and one state.json lock, not a copy."""
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "run-drive")
-    loader = importlib.machinery.SourceFileLoader("run_drive_shared", path)
-    # Typeshed's loader protocol still requires load_module, which Python 3.15 removed.
-    spec = importlib.util.spec_from_loader(loader.name, loader)  # ty: ignore[invalid-argument-type]
-    if spec is None:
-        raise ImportError(f"cannot load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+    """bin/run-drive, loaded lazily: one State class and one state.json lock, not a copy."""
+    global _rd
+    if _rd is None:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "run-drive")
+        loader = importlib.machinery.SourceFileLoader("run_drive_shared", path)
+        # Typeshed's loader protocol still requires load_module, which Python 3.15 removed.
+        spec = importlib.util.spec_from_loader(loader.name, loader)  # ty: ignore[invalid-argument-type]
+        if spec is None:
+            raise ImportError(f"cannot load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _rd = mod
+    return _rd
 
 
-rd = run_drive()
-Fail, now, iso = rd.Fail, rd.now, rd.iso
+class Fail(Exception):
+    """A usage or tool error: exit 2."""
+
+    def __init__(self, message, code="tool-error"):
+        super().__init__(message)
+        self.code = code
+
+
+def now():
+    return dt.datetime.now(dt.UTC)
+
+
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def when(s):
+    return (
+        dt.datetime.fromisoformat(s.replace("Z", "+00:00"))  # noqa: FURB162
+        if s
+        else dt.datetime.min.replace(tzinfo=dt.UTC)
+    )
+
+
+DUR = re.compile(r"(\d+)\s*([smh])")
+
+
+def duration(text):
+    m = DUR.fullmatch(text.strip())
+    if not m:
+        raise Fail(f"not a duration (use 90s, 10m or 1h): {text}", "usage")
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
 AUTHORITY = re.compile(r"# Authority: \S+ run-\d{8}-\d+\s*")
+FRICTION_CAP = 256 * 1024
+FRICTION_CAUSE = re.compile(r"^[a-z][a-z0-9-]*$")
+FRICTION_AUTH_ROOT = re.compile(r"^Root:[ \t]*(\S[^\r\n]*?)[ \t]*$", re.IGNORECASE)
+FRICTION_AUTH_REPO = re.compile(r"^# Authority:[ \t]*(\S+)[ \t]+run-\d{8}-\d+[ \t]*$")
 ORCA_RUN = re.compile(r"run_[A-Za-z0-9_-]+")
 HEADING = re.compile(r"(#{1,6})\s+(.*?)\s*#*\s*$")
 TTL, TTL_MAX_S = "60m", 2 * 3600
@@ -200,7 +241,7 @@ class Lease:
             until = raw["until"]
             at = raw.get("at", "")
             # Validate timestamp grammar and timezone awareness eagerly so corrupt leases fail consistently.
-            parsed_until = rd.when(until)
+            parsed_until = when(until)
             if parsed_until.tzinfo is None:
                 raise ValueError("lease timestamp must include a timezone offset")
             if not holder:
@@ -212,7 +253,7 @@ class Lease:
             raise Fail(f"{source} has an unreadable lease") from err
 
     def is_fresh(self, now_at: dt.datetime) -> bool:
-        return rd.when(self.until) > now_at
+        return when(self.until) > now_at
 
     def to_dict(self) -> dict[str, str]:
         return {"holder": self.holder, "at": self.at, "until": self.until}
@@ -869,7 +910,7 @@ def cmd_attach(a):
     next_state = transition_attach(
         rec.state(),
         holder=holder,
-        ttl_seconds=rd.duration(a.ttl),
+        ttl_seconds=duration(a.ttl),
         now_at=now(),
         orca_run=a.orca_run,
         automation=a.automation,
@@ -887,7 +928,7 @@ def cmd_reclaim(a):
     next_state, previous = transition_reclaim(
         rec.state(),
         holder=holder,
-        ttl_seconds=rd.duration(a.ttl),
+        ttl_seconds=duration(a.ttl),
         now_at=now(),
         session=current_session(),
         closed=run_closed(rec.run),
@@ -903,7 +944,7 @@ def cmd_renew(a):
     next_state = transition_renew(
         rec.state(),
         holder=holder,
-        ttl_seconds=rd.duration(a.ttl),
+        ttl_seconds=duration(a.ttl),
         now_at=now(),
         closed=run_closed(rec.run),
         stopped=rec.stopped(),
@@ -1126,15 +1167,16 @@ def cmd_resume(a):
 
 def cmd_handover(a):
     # Keep the same owner for the whole lane operation, including its push and review request.
+    drive = run_drive()
     try:
-        with rd.lane_operation(a.run, a.lane):
+        with drive.lane_operation(a.run, a.lane):
             rec = Record(a.run)
-            with rd.State(a.run) as st:
+            with drive.State(a.run) as st:
                 return handover_lane(a, rec, st)
-    except Fail as e:
+    except (Fail, drive.Fail) as e:
         if e.code in ("lock-held", "lane-conflict"):
             raise Refused(RefusalCode.LOCK_HELD, str(e)) from e
-        raise
+        raise Fail(str(e), e.code) from e
 
 
 def handover_lane(a, rec, st):
@@ -1204,20 +1246,40 @@ def fold(lines):
     return " ".join(" ".join(lines).split())
 
 
+def authority_history(run_dir):
+    path = os.path.join(run_dir, "AUTHORITY-HISTORY.md")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError, UnicodeError:
+        raise Fail(f"cannot read {path}")
+    return path, text
+
+
 def cmd_decision(a):
     path, text = authority(a.run)
     inside, outside = split_decisions(text)
-    entries = decisions(inside)
+    entries = [(i, path, n, t) for i, n, t in decisions(inside)]
+    sources = path
+    if history := authority_history(a.run):
+        hist_path, hist_text = history
+        entries.extend(
+            (i, hist_path, n, t)
+            for i, n, t in decisions(list(enumerate(hist_text.splitlines(), 1)))
+        )
+        sources = f"{path} and {hist_path}"
     mine = [e for e in entries if e[0] == a.id]
     if len(mine) != 1:
         raise Refused(
             "decision-missing",
-            f'{a.id} is recorded {len(mine)} times under "Coordinator decisions" in {path}, not once',
+            f'{a.id} is recorded {len(mine)} times under "Coordinator decisions" in {sources}, not once',
         )
-    _, line, said = mine[0]
+    _, entry_path, line, said = mine[0]
     replaced = [
         i
-        for i, _, t in entries
+        for i, _, _, t in entries
         if i != a.id
         and (m := re.search(r"\bReplaces:\s*([D\d, ]+)", t))
         and a.id in re.findall(r"D\d+", m[1])
@@ -1240,7 +1302,7 @@ def cmd_decision(a):
                 f'{a.id} limit "{q}" is not in {path} outside Coordinator decisions, '
                 f"or is under {QUOTE_MIN} characters",
             )
-    return {"id": a.id, "file": path, "line": line, "text": said, "limit": limit}
+    return {"id": a.id, "file": entry_path, "line": line, "text": said, "limit": limit}
 
 
 def said(value):
@@ -1268,16 +1330,42 @@ def held_lanes(run_dir):
         raise Fail(f"{state} has an unreadable PR ledger")
     needs = (load(sweep) or {}).get("needs_you", [])
     if not isinstance(needs, list) or any(
-        not isinstance(row, dict) or not said(row.get("lane")) or not said(row.get("what"))
+        not isinstance(row, dict)
+        or not said(row.get("lane"))
+        or not said(row.get("what"))
+        or (row.get("repo") is not None and not isinstance(row.get("repo"), str))
+        or (row.get("head") is not None and not isinstance(row.get("head"), str))
+        or (row.get("ledger_head") is not None and not isinstance(row.get("ledger_head"), str))
         for row in needs
     ):
         raise Fail(f"{sweep} has an unreadable needs_you list")
+    by_repo_pr = {
+        (pr["repo"].casefold(), pr["pr"]): (lane, pr)
+        for lane, pr in prs.items()
+        if said(pr.get("repo")) and type(pr.get("pr")) is int
+    }
     holds = {}
     for row in needs:
-        lane = row["lane"]
-        pr = prs.get(lane)
-        if pr and pr.get("status") != "merged" and pr.get("pr") == row.get("pr"):
-            holds.setdefault(lane, {})[row["what"]] = None
+        row_repo = row.get("repo")
+        row_pr = row.get("pr")
+        if row_repo is not None:
+            if not said(row_repo) or type(row_pr) is not int:
+                continue
+            matched = by_repo_pr.get((row_repo.casefold(), row_pr))
+            if matched is None:
+                continue
+            lane, pr = matched
+        else:
+            lane = row["lane"]
+            pr = prs.get(lane)
+            if not pr or pr.get("pr") != row_pr:
+                continue
+        if pr.get("status") in ("merged", "closed"):
+            continue
+        row_head = row.get("ledger_head") if row.get("ledger_head") is not None else row.get("head")
+        if row_head is not None and pr.get("head") != row_head:
+            continue
+        holds.setdefault(lane, {})[row["what"]] = None
     return [{"lane": lane, "reason": "; ".join(reasons)} for lane, reasons in sorted(holds.items())]
 
 
@@ -1353,7 +1441,79 @@ def cmd_status(a):
     return {**lease_notice(lease), **snapshot}
 
 
+def _extract_run_arg(argv: list[str]) -> str | None:
+    for i, arg in enumerate(argv):
+        if arg == "--":
+            break
+        if arg == "--run" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--run="):
+            return arg.partition("=")[2]
+    return None
+
+
+def _friction_meta(run_dir: str) -> tuple[str, str]:
+    harness, repo = "unknown", ""
+    try:
+        with open(os.path.join(run_dir, "AUTHORITY.md"), encoding="utf-8") as fh:
+            for idx, line in enumerate(fh):
+                if idx == 0 and (m := FRICTION_AUTH_REPO.match(line)):
+                    repo = m.group(1)
+                if harness == "unknown" and (m := FRICTION_AUTH_ROOT.match(line)):
+                    harness = m.group(1)[:120]
+    except OSError, UnicodeError:
+        pass
+    if not repo:
+        parent = os.path.dirname(run_dir)
+        if os.path.basename(parent) == "codex":
+            parent = os.path.dirname(parent)
+        repo = os.path.basename(parent) or "unknown"
+    return harness, repo
+
+
+def _log_tool_friction(run_dir: str | None, *, verb: str | None, cause: str) -> None:
+    """Best-effort structured append to <run>/FRICTION.jsonl; never fails the caller."""
+    if not run_dir:
+        return
+    try:
+        abs_run = os.path.abspath(run_dir)
+        if not os.path.isdir(abs_run):
+            return
+        safe_cause = cause if FRICTION_CAUSE.fullmatch(cause) else "tool-error"
+        prefix = f"run-coordinator {verb}" if verb else "run-coordinator"
+        harness, repo = _friction_meta(abs_run)
+        entry = {
+            "ts": iso(now()),
+            "run": os.path.basename(abs_run) or "unknown",
+            "harness": harness,
+            "repo": repo,
+            "lane": None,
+            "kind": "tool",
+            "tool": "run-coordinator",
+            "verb": verb,
+            "cause": safe_cause,
+            "summary": f"{prefix}: {safe_cause}",
+            "evidence": None,
+        }
+        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        path = os.path.join(abs_run, "FRICTION.jsonl")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                if os.fstat(fd).st_size + len(line) <= FRICTION_CAP:
+                    os.write(fd, line)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001
+        return
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--run", required=True, help="the run folder")
     common.add_argument(
@@ -1438,7 +1598,8 @@ def main(argv=None):
         "decision": (
             "check a decision and its limit",
             (
-                "One unreplaced entry under Coordinator decisions in AUTHORITY.md. "
+                "One unreplaced entry under Coordinator decisions in AUTHORITY.md "
+                "(or rolled over to AUTHORITY-HISTORY.md). "
                 f"Each Limit quote must be at least {QUOTE_MIN} characters and occur outside that section."
             ),
         ),
@@ -1451,8 +1612,8 @@ def main(argv=None):
                 "For refill observations, include the original launch ceiling and up to 32 short "
                 "hold reasons (160 characters each). They never set a control target. "
                 "Live lanes come from lanes.json when present, else caller-supplied live; legacy held "
-                "input is ignored (derived from sweep.json joined to state.json); ceiling is preserved "
-                "from coordinator lanes --target. "
+                "input is ignored (derived from sweep.json joined to state.json by repo, PR and head); "
+                "ceiling is preserved from coordinator lanes --target. "
                 "A missing or expired lease is reported without blocking the root from publishing."
             ),
         ),
@@ -1513,11 +1674,18 @@ def main(argv=None):
     s["handover"].add_argument("--why")
     s["decision"].add_argument("--id", required=True, help="D<n>")
     s["status"].add_argument("--file", required=True, help="the JSON to publish, or - for stdin")
-    a = p.parse_args(argv)
-    if getattr(a, "orca_run", None) and not ORCA_RUN.fullmatch(a.orca_run):
-        p.error("--orca-run must be an Orca Run id, run_...")
-    if a.verb == "decision" and not re.fullmatch(r"D[1-9]\d*", a.id):
-        p.error("--id must be D<n>")
+    try:
+        a = p.parse_args(argv)
+        if getattr(a, "orca_run", None) and not ORCA_RUN.fullmatch(a.orca_run):
+            p.error("--orca-run must be an Orca Run id, run_...")
+        if a.verb == "decision" and not re.fullmatch(r"D[1-9]\d*", a.id):
+            p.error("--id must be D<n>")
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            verb = argv[0] if argv and argv[0] in verbs else None
+            if verb != "precheck":
+                _log_tool_friction(_extract_run_arg(argv), verb=verb, cause="usage")
+        raise
     a.run = os.path.abspath(a.run)
     try:
         if not os.path.isdir(a.run):
@@ -1526,12 +1694,18 @@ def main(argv=None):
         result = command(a)
         print(json.dumps(result) if a.verb == "ceiling" else json.dumps(result, indent=1))
     except Refused as e:
+        if a.verb != "precheck":
+            _log_tool_friction(a.run, verb=a.verb, cause=e.code)
         message = " ".join(str(e).splitlines())
         print(f"refused: {e.code}: {message}", file=sys.stderr, flush=True)
         if a.json:
             print(json.dumps({"refusal": {"code": e.code, "text": message}, "exit": 1}))
         return 1
     except (Fail, OSError) as e:
+        if a.verb != "precheck":
+            _log_tool_friction(
+                a.run, verb=a.verb, cause=e.code if isinstance(e, Fail) else "tool-error"
+            )
         print(f"run-coordinator: {e}", file=sys.stderr)
         if a.json:
             print(json.dumps({"error": str(e), "exit": 2}))

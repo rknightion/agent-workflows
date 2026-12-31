@@ -1,8 +1,8 @@
 """Resolve the actual plugin manifest and hook registry, then invoke the lane-return hook over Claude JSON on stdin.
 
-The hook never blocks a lane over the shape of its return. It records the v3 or legacy status and the
-branch and commit from prose. The same file runs from the public tree's tests/ directory;
-no provider or live session is used.
+The hook never blocks a lane over the shape of its return. It records the v3 or legacy status,
+prefers a valid non-base v3 `sha` (reporting conflicts with prose), and reads the branch from prose.
+The same file runs from the public tree's tests/ directory; no provider or live session is used.
 """
 
 import datetime
@@ -20,6 +20,8 @@ PLUGIN = (
 ROLES = ("worker", "senior", "senior-escalation", "reviewer", "scout")
 SCRIPT = "scripts/lane_return.py"
 SHA = "0123456789abcdef0123456789abcdef01234567"
+COMP_SHA = "1111111111111111111111111111111111111111"
+OTHER_SHA = "2222222222222222222222222222222222222222"
 
 BASE_SHA = "a" * 40
 
@@ -338,6 +340,65 @@ class LaneReturnHook(unittest.TestCase):
                     (record["status"], record["branch"], record["commit"]),
                     ("candidate", "fix/parser", commit),
                 )
+
+    def test_v3_sha_returns_fix_commit_when_comparator_is_named_first(self):
+        self.lane(
+            v3_return(
+                sha=SHA,
+                comparator=COMP_SHA,
+                prose=f"Branch `fix/parser`\nComparator commit `{COMP_SHA}`.\nCommit: `{SHA}`",
+            )
+        )
+        record = self.records()[-1]
+        self.assertEqual((record["branch"], record["commit"]), ("fix/parser", SHA))
+        self.assertNotIn("commit_conflict", record)
+        self.assertFalse((self.state / "handback-gaps.jsonl").exists())
+
+        # Without comparator in the block, structured sha still beats a comparator mentioned first.
+        self.lane(
+            v3_return(
+                sha=SHA,
+                prose=f"Comparator commit `{COMP_SHA}`.\nBranch `fix/parser`\nCommit: `{SHA}`",
+            ),
+            agent_id="lane-2",
+        )
+        record2 = self.records()[-1]
+        self.assertEqual((record2["branch"], record2["commit"]), ("fix/parser", SHA))
+        self.assertNotIn("commit_conflict", record2)
+
+        # Structured sha works even when prose omits a commit line.
+        self.lane(v3_return(sha=SHA, prose="Branch `fix/parser`."), agent_id="lane-3")
+        record3 = self.records()[-1]
+        self.assertEqual((record3["branch"], record3["commit"]), ("fix/parser", SHA))
+        self.assertNotIn("commit_conflict", record3)
+
+    def test_v3_sha_reports_conflict_when_prose_names_different_commit(self):
+        self.lane(
+            v3_return(
+                sha=SHA,
+                prose=f"Branch `fix/parser`\nCommit: `{OTHER_SHA}`",
+            )
+        )
+        record = self.records()[-1]
+        self.assertEqual(record["commit"], SHA)
+        self.assertTrue(record.get("commit_conflict"))
+        self.assertEqual(record.get("prose_commit"), OTHER_SHA)
+        (gap_line,) = (self.state / "handback-gaps.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(gap_line)["reason"], "commit_conflict")
+
+    def test_v3_sha_falls_back_to_prose_when_sha_is_absent_malformed_or_base(self):
+        for bad_sha in ("", "not-a-sha", BASE_SHA):
+            with self.subTest(sha=bad_sha):
+                self.lane(
+                    v3_return(
+                        sha=bad_sha,
+                        comparator=COMP_SHA,
+                        prose=f"Comparator commit `{COMP_SHA}`.\nBranch `fix/parser`\nCommit: `{SHA}`",
+                    )
+                )
+                record = self.records()[-1]
+                self.assertEqual((record["branch"], record["commit"]), ("fix/parser", SHA))
+                self.assertNotIn("commit_conflict", record)
 
     def test_malformed_leading_block_falls_back_to_prose_not_metadata(self):
         self.lane(

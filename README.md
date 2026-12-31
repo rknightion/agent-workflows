@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/rknightion/agent-workflows/actions/workflows/ci.yml/badge.svg)](https://github.com/rknightion/agent-workflows/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-rob--knight.com%2Floop-003f40)](https://rob-knight.com/loop/)
-[![Protocol](https://img.shields.io/badge/protocol-Loop%20v5.5-003f40)](https://rob-knight.com/loop/protocol/)
+[![Protocol](https://img.shields.io/badge/protocol-Loop%20v5.6-003f40)](https://rob-knight.com/loop/protocol/)
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 
 `agent-workflows` is a Claude Code plugin marketplace for long-running, autonomous coding loops
-built on the Loop v5.5 protocol. One session, the root, owns a run: it does small tasks itself,
+built on the Loop v5.6 protocol. One session, the root, owns a run: it does small tasks itself,
 dispatches the rest to pinned subagent lanes in isolated git worktrees, reads every diff, lands
 pull requests through automated review and CI checks, and writes a closeout.
 
@@ -152,8 +152,8 @@ log. To have them, copy each skill's folder into your project's `.claude/skills/
   folder, never on a subagent, a session listed under `sessions`
   in the run's `coordinator.json`, or any session of a run whose `AUTHORITY.md` names `Root: pi`,
   `Root: agy`, `Root: Codex` or `Root: other (<harness>)`. Both allow the call or stop on any fault of their own.
-  `scripts/lane_return.py` (SubagentStop, the five roles only) records the status from a fenced `lane-return` v3 block
-  or a legacy `Status:` line, plus the branch and commit from prose. It never sends a lane back over the shape of its return.
+  `scripts/lane_return.py` (SubagentStop, the five roles only) records the status and structured `sha` from a fenced `lane-return` v3 block
+  (falling back to a legacy `Status:` line and prose commit, and marking any `sha`/prose conflict), plus the branch from prose. It never sends a lane back over the shape of its return.
 - `scripts/tmux_title_state.sh`: hooks that put the session's state (working, waiting, done,
   failed) in a tmux pane option, `@cc_state`, for a tmux title to show. Outside tmux they do
   nothing.
@@ -171,7 +171,7 @@ PATH, so the skill, the root and the lanes run these programs by name:
 | `bin/run-status` | Read-only JSON summary of a checkout's newest run (`run-status --json <checkout>`): run files, what needs you, parked items, landing queue, coordinator record, and (on GitHub origins) last merge and default-branch checks. Never writes. Launcher uses Homebrew Python 3.15 (`/opt/homebrew/bin` or `/home/linuxbrew/.linuxbrew/bin`), or invoke `python3.15 <plugin root>/bin/run-status`. |
 | `bin/wait-until` | Bounded wait: runs a test command until exit 0 or timeout (exits 124 on timeout), so a root or lane never waits without a deadline. |
 | `tools/tracker/` | Thin `gh` shim (`tracker`) for GitHub issues and labels: `queue` lists open `ready` issues; `create`, `claim`, `status`, `handoff`, `tick` and `close` (posts evidence comment before closing) write as your `gh` login. See [`protocol/README.md`](plugins/agent-workflows/protocol/README.md) and [`tools/tracker/README.md`](plugins/agent-workflows/tools/tracker/README.md). |
-| `protocol/` | The Loop v5.5 run brief (`loop/run.md`), reference (`loop/run-reference.md`), Claude Code, Codex and pi appendices, and the optional coordinator brief (`loop/run-coordinator.md`). See [`protocol/README.md`](plugins/agent-workflows/protocol/README.md). |
+| `protocol/` | The Loop v5.6 run brief (`loop/run.md`), reference (`loop/run-reference.md`), Claude Code, Codex and pi appendices, and the optional coordinator brief (`loop/run-coordinator.md`). See [`protocol/README.md`](plugins/agent-workflows/protocol/README.md). |
 
 ## Requirements
 
