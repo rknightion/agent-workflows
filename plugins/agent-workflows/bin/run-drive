@@ -3894,7 +3894,7 @@ LOCK_BASENAMES = frozenset(
 )
 GENERATED_PATH = re.compile(
     r"(?:^|/)(?:generated|gen)/|\.pb\.go$|_pb2(?:_grpc)?\.py$|"
-    r"(?:\.|_)(?:gen|generated)\.[^/]+$|(?:^|/)zz_generated\.|\.lock$",
+    r"(?:\.|_)(?:gen|generated)\.[^/]+$|(?:^|/)zz_generated\.",
     re.IGNORECASE,
 )
 GENERATED_MARKER = re.compile(
@@ -4305,9 +4305,19 @@ def is_doc_path(path: str) -> bool:
     return stem in DOC_BASENAMES and (base == stem or base.endswith(".txt"))
 
 
-def is_lock_or_generated_path(path: str) -> bool:
+def is_lock_path(path: str) -> bool:
     base = os.path.basename(path).lower()
-    return base in LOCK_BASENAMES or bool(GENERATED_PATH.search(path))
+    return base in LOCK_BASENAMES or base.endswith(".lock")
+
+
+def is_lock_file(file_diff: dict[str, Any]) -> bool:
+    """Return True when every path in the diff entry is a dependency lock file."""
+    paths = file_diff.get("paths") or set()
+    return bool(paths) and all(is_lock_path(p) for p in paths)
+
+
+def is_lock_or_generated_path(path: str) -> bool:
+    return is_lock_path(path) or bool(GENERATED_PATH.search(path))
 
 
 def file_has_generated_header(wt: str, head: str, path: str) -> bool:
@@ -5128,8 +5138,8 @@ def is_comments_only(
 
 
 def sensitive_match(file_diff: dict[str, Any], *, wt: str = "", head: str = "") -> str | None:
-    """Return the must-review category when a non-doc, non-lock/generated file suggests one."""
-    if is_doc_file(file_diff) or is_lock_or_generated_file(file_diff, wt=wt, head=head):
+    """Return the must-review category when a non-doc, non-lock file suggests one."""
+    if is_doc_file(file_diff) or is_lock_file(file_diff):
         return None
     for path in sorted(file_diff.get("paths") or ()):
         tokens = identifier_tokens(path)
@@ -7174,16 +7184,21 @@ def clear_main_health(repo: str | None = None) -> None:
         _main_health_detail.pop(key, None)
 
 
+_PROOF_MARKER = re.compile(r"\bred[-_\s]?proof\b", re.IGNORECASE)
+
+
 def is_dispatched_proof_node(node: dict[str, Any]) -> bool:
-    """True for workflow_dispatch or red-proof runs that must not mark main red."""
+    """True for red-proof workflow runs that must not mark main red."""
     if node.get("__typename") == "StatusContext":
         return False
     run_ = (node.get("checkSuite") or {}).get("workflowRun") or {}
-    if (run_.get("event") or "").casefold() == "workflow_dispatch":
-        return True
-    path = ((run_.get("file") or {}).get("path") or "").casefold()
-    workflow = ((run_.get("workflow") or {}).get("name") or "").casefold()
-    return "red-proof" in path or "red-proof" in workflow
+    event = (run_.get("event") or "").casefold()
+    path = (run_.get("file") or {}).get("path") or ""
+    workflow = (run_.get("workflow") or {}).get("name") or ""
+    name = node.get("name") or ""
+    if event and event != "workflow_dispatch":
+        return bool(_PROOF_MARKER.search(path) or _PROOF_MARKER.search(workflow))
+    return any(_PROOF_MARKER.search(text) for text in (path, workflow, name))
 
 
 def _is_explicit_ci_none(raw_ci: Any) -> bool:
